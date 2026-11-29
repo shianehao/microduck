@@ -1,0 +1,48 @@
+# Host build of the co-processor core: its unit tests and the pty simulator.
+# The board build is the Arduino sketch in arduino/coproc; see README.md.
+cmake_minimum_required(VERSION 3.16)
+project(microduck_coproc CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# The board builds without exceptions or RTTI; so does the host, so nothing creeps in that only
+# compiles here.
+set(COPROC_FLAGS -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
+
+add_library(coproc_core STATIC core/coproc.cpp)
+target_include_directories(coproc_core PUBLIC core third_party/ArduinoJson)
+target_compile_options(coproc_core PRIVATE ${COPROC_FLAGS})
+
+set(COPROC_TEST_SOURCES
+  test/main.cpp
+  test/test_protocol.cpp
+  test/test_watchdog.cpp
+  test/test_framing.cpp
+  test/test_state_json.cpp
+  test/test_memory.cpp)
+
+# The tests themselves use std::function and friends, so they keep exceptions; the core does not.
+add_executable(coproc_tests ${COPROC_TEST_SOURCES})
+target_link_libraries(coproc_tests PRIVATE coproc_core)
+target_compile_options(coproc_tests PRIVATE -Wall -Wextra -Werror)
+
+# The same core with an arena small enough to exhaust on purpose.
+add_library(coproc_core_small STATIC core/coproc.cpp)
+target_include_directories(coproc_core_small PUBLIC core third_party/ArduinoJson)
+target_compile_definitions(coproc_core_small PUBLIC COPROC_JSON_ARENA_BYTES=4096)
+target_compile_options(coproc_core_small PRIVATE ${COPROC_FLAGS})
+add_executable(coproc_tests_small ${COPROC_TEST_SOURCES})
+target_link_libraries(coproc_tests_small PRIVATE coproc_core_small)
+target_compile_options(coproc_tests_small PRIVATE -Wall -Wextra -Werror)
+
+# The core on a fake body, speaking on a pseudo-terminal: what robotd and coproc_tool.py check
+# run against before the board exists.
+add_executable(coproc_pty host/coproc_pty.cpp)
+target_link_libraries(coproc_pty PRIVATE coproc_core)
+target_compile_options(coproc_pty PRIVATE ${COPROC_FLAGS})
+
+enable_testing()
+add_test(NAME coproc_tests COMMAND coproc_tests)
+add_test(NAME coproc_tests_small_arena COMMAND coproc_tests_small arena_exhaustion)

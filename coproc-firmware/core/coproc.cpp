@@ -1,0 +1,560 @@
+#include "coproc.h"
+
+#include <stdio.h>
+#include <string.h>
+
+namespace coproc {
+
+using ArduinoJson::DeserializationError;
+using ArduinoJson::JsonArray;
+using ArduinoJson::JsonArrayConst;
+using ArduinoJson::JsonDocument;
+using ArduinoJson::JsonObject;
+using ArduinoJson::JsonObjectConst;
+using ArduinoJson::JsonVariantConst;
+
+namespace {
+
+// §3.4.
+constexpr int PARSE_ERROR = -32700;
+constexpr int INVALID_REQUEST = -32600;
+constexpr int METHOD_NOT_FOUND = -32601;
+constexpr int INVALID_PARAMS = -32602;
+constexpr int BUS_ERROR = 1;
+constexpr int BUSY = 2;
+
+constexpr float PI_F = 3.14159265f;
+
+// Signed difference of two wrapping millisecond stamps: `a` is at or after `b` when >= 0. Correct
+// across millis()'s wrap at 49.7 days, which a robot left on a charger reaches.
+int32_t since(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b); }
+
+const char* watchdogName(Watchdog w) {
+  switch (w) {
+    case Watchdog::Hold:
+      return "hold";
+    case Watchdog::Limp:
+      return "limp";
+    case Watchdog::Ok:
+    default:
+      return "ok";
+  }
+}
+
+// A request's params, or an empty object when absent: JSON-RPC lets a request omit them, and a
+// `cmd` with none is a valid "leave everything as it is".
+bool paramsOf(JsonObjectConst request, JsonObjectConst& out, bool& present) {
+  JsonVariantConst p = request["params"];
+  present = !p.isNull();
+  if (!present) return true;
+  if (!p.is<JsonObjectConst>()) return false;
+  out = p.as<JsonObjectConst>();
+  return true;
+}
+
+}  // namespace
+
+Config::Config() {
+  for (size_t i = 0; i < NUM_JOINTS; ++i) {
+    jointMin[i] = -PI_F;
+    jointMax[i] = PI_F;
+  }
+}
+
+Coproc::Coproc(Bus& bus, Imu& imu, Clock& clock, Link& link, const Config& config)
+    : bus_(bus),
+      imu_(imu),
+      clock_(clock),
+      link_(link),
+      cfg_(config),
+      arena_(arenaBuf_, sizeof arenaBuf_) {}
+
+void Coproc::begin() {
+  uint32_t now = clock_.nowMs();
+  lastCmdMs_ = now;
+  nextStateMs_ = now;
+  nextSlowMs_ = now;  // the first frame carries `slow`, so the host has a voltage at once
+  JsonDocument doc(&arena_);
+  doc["method"] = "hello";
+  doc["params"]["protocol"] = PROTOCOL;
+  sendDoc(doc);
+}
+
+void Coproc::receive(const uint8_t* data, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    switch (framer_.push(data[i])) {
+      case LineFramer<MAX_LINE>::Event::Line:
+        handleLine(framer_.line(), framer_.length());
+        break;
+      case LineFramer<MAX_LINE>::Event::Overlong:
+        counters_.overlong = framer_.overlong();
+        sendError(0, PARSE_ERROR, "line too long; discarded");
+        break;
+      case LineFramer<MAX_LINE>::Event::None:
+        break;
+    }
+  }
+}
+
+void Coproc::tick() {
+  uint32_t now = clock_.nowMs();
+  runWatchdog(now);
+  if (since(now, nextStateMs_) >= 0) {
+    streamState(now);
+    nextStateMs_ += cfg_.stateIntervalMs;
+    // Fallen more than a period behind (a long bus transaction, a stalled loop): start again from
+    // now rather than bursting frames to catch up — a burst is only older frames.
+    if (since(now, nextStateMs_) >= 0) nextStateMs_ = now + cfg_.stateIntervalMs;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+
+void Coproc::handleLine(char* line, size_t len) {
+  // A blank line is not a request; it is what a `\r\n` peer or a person at a terminal sends.
+  bool blank = true;
+  for (size_t i = 0; i < len; ++i) {
+    if (line[i] != ' ' && line[i] != '\t') {
+      blank = false;
+      break;
+    }
+  }
+  if (blank) return;
+
+  JsonDocument doc(&arena_);
+  DeserializationError err = ArduinoJson::deserializeJson(doc, line, len);
+  if (err) {
+    ++counters_.garbled;
+    // Give the arena back first: after NoMemory the half-built document holds all of it, and the
+    // answer saying so would not fit.
+    doc.clear();
+    // NoMemory is a line too complex for the arena; to the host it is as unreadable as bad JSON.
+    sendError(0, PARSE_ERROR, err == DeserializationError::NoMemory ? "line too complex" : "parse error");
+    return;
+  }
+  if (!doc.is<JsonObjectConst>()) {
+    sendError(0, INVALID_REQUEST, "not an object");
+    return;
+  }
+  JsonObjectConst request = doc.as<JsonObjectConst>();
+  JsonVariantConst idv = request["id"];
+  // §3.1: a positive integer. Anything else cannot be echoed back usefully, so it is answered
+  // with a null id.
+  uint64_t id = idv.is<uint64_t>() ? idv.as<uint64_t>() : 0;
+  JsonVariantConst method = request["method"];
+  if (!method.is<const char*>()) {
+    sendError(id, INVALID_REQUEST, "no method");
+    return;
+  }
+  if (id == 0) {
+    sendError(0, INVALID_REQUEST, "id must be a positive integer");
+    return;
+  }
+  JsonObjectConst params;
+  bool present = false;
+  if (!paramsOf(request, params, present)) {
+    sendError(id, INVALID_PARAMS, "params must be an object");
+    return;
+  }
+  const char* name = method.as<const char*>();
+  if (strcmp(name, "cmd") == 0) {
+    handleCmd(id, params);
+  } else if (strcmp(name, "hello") == 0) {
+    handleHello(id, params);
+  } else if (strcmp(name, "reboot") == 0) {
+    handleReboot(id, params);
+  } else {
+    sendError(id, METHOD_NOT_FOUND, "method not found");
+  }
+}
+
+void Coproc::handleHello(uint64_t id, JsonObjectConst params) {
+  JsonVariantConst protocol = params["protocol"];
+  JsonVariantConst joints = params["joints"];
+  JsonVariantConst hold = params["watchdog_hold_ms"];
+  JsonVariantConst limp = params["watchdog_limp_ms"];
+
+  // All or nothing: a hello that is wrong anywhere changes nothing, so the watchdog is never left
+  // with one duration from the host and one from the defaults.
+  if (!joints.isNull() && !(joints.is<uint32_t>() && joints.as<uint32_t>() == NUM_JOINTS)) {
+    char msg[64];
+    snprintf(msg, sizeof msg, "this firmware drives %u joints", static_cast<unsigned>(NUM_JOINTS));
+    sendError(id, INVALID_PARAMS, msg);
+    return;
+  }
+  uint32_t newHold = holdMs_, newLimp = limpMs_;
+  if (!hold.isNull()) {
+    if (!hold.is<uint32_t>() || hold.as<uint32_t>() == 0) {
+      sendError(id, INVALID_PARAMS, "watchdog_hold_ms must be a positive integer");
+      return;
+    }
+    newHold = hold.as<uint32_t>();
+  }
+  if (!limp.isNull()) {
+    if (!limp.is<uint32_t>() || limp.as<uint32_t>() == 0) {
+      sendError(id, INVALID_PARAMS, "watchdog_limp_ms must be a positive integer");
+      return;
+    }
+    newLimp = limp.as<uint32_t>();
+  }
+  // Limp before hold would turn torque off on what was meant to be a lost line.
+  if (newLimp <= newHold) {
+    sendError(id, INVALID_PARAMS, "watchdog_limp_ms must exceed watchdog_hold_ms");
+    return;
+  }
+  holdMs_ = newHold;
+  limpMs_ = newLimp;
+  // A different protocol is served, not refused (§3.2.1): named fields fail on their own.
+  hostProtocol_ = protocol.is<uint32_t>() ? protocol.as<uint32_t>() : 0;
+  sendHelloResult(id);
+}
+
+void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
+  // Validate everything before applying anything: a rejected `cmd` changes nothing, not even the
+  // watchdog — a host sending garbage is not a host keeping the robot safe.
+  float targets[NUM_JOINTS];
+  bool hasTargets = false;
+  bool clamped = false;
+  size_t clampedJoint = 0;
+  JsonVariantConst tv = params["targets"];
+  // Absent and null are the same: no pose computed yet (§3.1.2).
+  if (!tv.isNull()) {
+    if (!tv.is<JsonArrayConst>()) {
+      sendError(id, INVALID_PARAMS, "targets must be an array");
+      return;
+    }
+    JsonArrayConst ta = tv.as<JsonArrayConst>();
+    if (ta.size() != NUM_JOINTS) {
+      char msg[64];
+      snprintf(msg, sizeof msg, "targets has %u entries, not %u", static_cast<unsigned>(ta.size()),
+               static_cast<unsigned>(NUM_JOINTS));
+      sendError(id, INVALID_PARAMS, msg);
+      return;
+    }
+    size_t i = 0;
+    for (JsonVariantConst v : ta) {
+      // is<float> is true for integers too: `0` is a valid angle.
+      if (!v.is<float>()) {
+        char msg[64];
+        snprintf(msg, sizeof msg, "targets[%u] is not a number", static_cast<unsigned>(i));
+        sendError(id, INVALID_PARAMS, msg);
+        return;
+      }
+      float x = v.as<float>();
+      if (x < cfg_.jointMin[i] || x > cfg_.jointMax[i]) {
+        x = x < cfg_.jointMin[i] ? cfg_.jointMin[i] : cfg_.jointMax[i];
+        if (!clamped) clampedJoint = i;
+        clamped = true;
+      }
+      targets[i++] = x;
+    }
+    hasTargets = true;
+  }
+
+  JsonVariantConst kpv = params["kp"];
+  if (!kpv.isNull() && !kpv.is<uint16_t>()) {
+    sendError(id, INVALID_PARAMS, "kp must be an integer 0..65535 or null");
+    return;
+  }
+  JsonVariantConst torquev = params["torque"];
+  if (!torquev.isNull() && !torquev.is<bool>()) {
+    sendError(id, INVALID_PARAMS, "torque must be a bool or null");
+    return;
+  }
+  JsonVariantConst pwmv = params["pwm"];
+  bool pwmClamped = false;
+  uint16_t pwm = 0;
+  if (!pwmv.isNull()) {
+    if (!pwmv.is<uint32_t>()) {
+      sendError(id, INVALID_PARAMS, "pwm must be a non-negative integer or null");
+      return;
+    }
+    uint32_t p = pwmv.as<uint32_t>();
+    pwmClamped = p > GOAL_PWM_MAX;
+    pwm = static_cast<uint16_t>(pwmClamped ? GOAL_PWM_MAX : p);
+  }
+
+  // --- Apply. From here the cmd counts: it feeds the watchdog and becomes `applied`. ---
+  lastCmdMs_ = clock_.nowMs();
+  wd_ = Watchdog::Ok;
+  haveApplied_ = true;
+  applied_ = id;
+  bool busFailed = false;
+
+  // null is "not set yet: leave it as it is"; an unchanged value is not re-sent.
+  if (!kpv.isNull()) {
+    uint16_t kp = kpv.as<uint16_t>();
+    if (!haveKp_ || kp_ != kp) {
+      if (bus_.setGain(kp) == BusStatus::Ok) {
+        haveKp_ = true;
+        kp_ = kp;
+      } else {
+        busFailed = true;
+      }
+    }
+  }
+  if (!pwmv.isNull() && (!havePwm_ || pwm_ != pwm)) {
+    if (bus_.setPwmLimit(pwm) == BusStatus::Ok) {
+      havePwm_ = true;
+      pwm_ = pwm;
+    } else {
+      busFailed = true;
+    }
+  }
+
+  // §5: after limp, only an explicit `"torque":true` brings torque back. A new robotd sends null
+  // until someone enables the robot, so a restarted host never re-stiffens a limp robot.
+  Torque want = torque_;
+  if (!torquev.isNull()) {
+    bool on = torquev.as<bool>();
+    if (on) latchedOff_ = false;
+    want = on ? Torque::On : Torque::Off;
+  }
+  if (latchedOff_) want = Torque::Off;
+
+  if (hasTargets) {
+    memcpy(targets_, targets, sizeof targets_);
+    mode_ = Mode::Following;
+  } else if (mode_ == Mode::Following) {
+    // Targets withdrawn — a new host before its first write. Hold where the robot is now, not
+    // where the last host was taking it.
+    if (torque_ == Torque::On && want == Torque::On) {
+      if (capturePose()) {
+        if (bus_.writeGoals(holdPose_) != BusStatus::Ok) busFailed = true;
+      } else {
+        busFailed = true;
+      }
+    }
+    mode_ = Mode::Holding;
+  }
+
+  if (want == Torque::On) {
+    bool turningOn = torque_ != Torque::On;
+    bool goalsReady = true;
+    if (mode_ == Mode::Following) {
+      if (bus_.writeGoals(targets_) != BusStatus::Ok) busFailed = true;
+    } else if (turningOn) {
+      // Holding or untouched, and torque about to come on: the goals must be where the robot is
+      // now, or it snaps to whatever pose it held before it went limp.
+      goalsReady = capturePose() && bus_.writeGoals(holdPose_) == BusStatus::Ok;
+      if (goalsReady) mode_ = Mode::Holding;
+    }
+    if (turningOn) {
+      // Never torque on without goals the core chose; the next cmd tries again.
+      if (goalsReady && bus_.setTorque(true) == BusStatus::Ok) {
+        torque_ = Torque::On;
+      } else {
+        busFailed = true;
+      }
+    }
+  } else if (want == Torque::Off && torque_ != Torque::Off) {
+    if (bus_.setTorque(false) == BusStatus::Ok) {
+      torque_ = Torque::Off;
+    } else {
+      busFailed = true;
+    }
+  }
+
+  // An answer only when something needs saying (§3.1.2): the cmd is still applied as far as it
+  // went, and the next one, carrying the whole state, retries the rest.
+  if (busFailed) {
+    sendError(id, BUS_ERROR, "bus error applying cmd");
+  } else if (clamped) {
+    char msg[64];
+    snprintf(msg, sizeof msg, "targets[%u] outside the joint's limits; clamped",
+             static_cast<unsigned>(clampedJoint));
+    sendError(id, INVALID_PARAMS, msg);
+  } else if (pwmClamped) {
+    sendError(id, INVALID_PARAMS, "pwm above 885; clamped");
+  }
+}
+
+void Coproc::handleReboot(uint64_t id, JsonObjectConst params) {
+  JsonVariantConst servo = params["servo"];
+  if (!servo.is<uint8_t>()) {
+    sendError(id, INVALID_PARAMS, "servo must be a bus id");
+    return;
+  }
+  uint8_t sid = servo.as<uint8_t>();
+  size_t joint = NUM_JOINTS;
+  for (size_t i = 0; i < NUM_JOINTS; ++i) {
+    if (JOINT_IDS[i] == sid) joint = i;
+  }
+  if (joint == NUM_JOINTS) {
+    char msg[32];
+    snprintf(msg, sizeof msg, "no servo %u", static_cast<unsigned>(sid));
+    sendError(id, INVALID_PARAMS, msg);
+    return;
+  }
+  switch (bus_.reboot(joint)) {
+    case BusStatus::Ok:
+      // The servo is back with its RAM defaults — torque off, gain reset. Forget what the bus was
+      // last told so the next cmd, which carries the whole desired state, sends all of it again.
+      haveKp_ = false;
+      havePwm_ = false;
+      torque_ = Torque::Unknown;
+      sendEmptyResult(id);
+      break;
+    case BusStatus::Busy:
+      sendError(id, BUSY, "a reboot is in progress");
+      break;
+    case BusStatus::Error:
+    default:
+      sendError(id, BUS_ERROR, "servo did not answer");
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Watchdog (§5)
+
+void Coproc::runWatchdog(uint32_t now) {
+  int32_t quiet = since(now, lastCmdMs_);
+  if (quiet >= static_cast<int32_t>(limpMs_)) {
+    if (wd_ != Watchdog::Limp) {
+      wd_ = Watchdog::Limp;
+      latchedOff_ = true;
+      // When torque comes back the pose is measured again: the robot will have moved.
+      if (mode_ == Mode::Following) mode_ = Mode::Holding;
+    }
+    // Retried every tick until the bus takes it: limp is the one step that must land.
+    if (torque_ != Torque::Off && bus_.setTorque(false) == BusStatus::Ok) torque_ = Torque::Off;
+    return;
+  }
+  if (quiet >= static_cast<int32_t>(holdMs_) && wd_ == Watchdog::Ok) wd_ = Watchdog::Hold;
+  // Stop following: hold where the robot is. Retried every tick until the bus answers.
+  if (wd_ == Watchdog::Hold && mode_ == Mode::Following) {
+    if (torque_ == Torque::On) {
+      if (capturePose() && bus_.writeGoals(holdPose_) == BusStatus::Ok) mode_ = Mode::Holding;
+    } else {
+      // Torque off or unknown: nothing to write (a goal might switch torque on); the pose is
+      // measured when torque returns.
+      mode_ = Mode::Holding;
+    }
+  }
+}
+
+bool Coproc::capturePose() {
+  JointSample js;
+  if (bus_.readJoints(js) != BusStatus::Ok) return false;
+  memcpy(holdPose_, js.positions, sizeof holdPose_);
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// State (§3.3.1)
+
+void Coproc::streamState(uint32_t now) {
+  // Servos then IMU, back to back: one instant, as near as one pass over the bus allows.
+  JointSample js;
+  if (bus_.readJoints(js) != BusStatus::Ok) {
+    ++counters_.framesSkipped;
+    return;
+  }
+  ImuSample is;
+  if (!imu_.read(is)) {
+    ++counters_.framesSkipped;
+    return;
+  }
+  SlowSample ss;
+  bool haveSlow = false;
+  if (since(now, nextSlowMs_) >= 0) {
+    nextSlowMs_ = now + cfg_.slowIntervalMs;
+    haveSlow = bus_.readSlow(ss) == BusStatus::Ok;
+  }
+
+  JsonDocument doc(&arena_);
+  doc["method"] = "state";
+  JsonObject p = doc["params"].to<JsonObject>();
+  p["seq"] = seq_ + 1;
+  JsonArray positions = p["positions"].to<JsonArray>();
+  JsonArray velocities = p["velocities"].to<JsonArray>();
+  for (size_t i = 0; i < NUM_JOINTS; ++i) {
+    positions.add(js.positions[i]);
+    velocities.add(js.velocities[i]);
+  }
+  // Absent, never zeros: the host reads absence as "no load measurement".
+  if (js.hasCurrents) {
+    JsonArray currents = p["currents_ma"].to<JsonArray>();
+    for (size_t i = 0; i < NUM_JOINTS; ++i) currents.add(js.currents_ma[i]);
+  }
+  JsonObject imu = p["imu"].to<JsonObject>();
+  JsonArray gyro = imu["gyro"].to<JsonArray>();
+  JsonArray gravity = imu["gravity"].to<JsonArray>();
+  JsonArray quat = imu["quat"].to<JsonArray>();
+  for (size_t i = 0; i < 3; ++i) {
+    gyro.add(is.gyro[i]);
+    gravity.add(is.gravity[i]);
+  }
+  for (size_t i = 0; i < 4; ++i) quat.add(is.quat[i]);
+  p["imu_ready"] = is.ready;
+  // Absent until a cmd has landed: the host keeps `applied` as None, which is the truth.
+  if (haveApplied_) p["applied"] = applied_;
+  p["watchdog"] = watchdogName(wd_);
+  if (haveSlow) {
+    JsonObject slow = p["slow"].to<JsonObject>();
+    slow["volts"] = ss.volts;
+    JsonArray temps = slow["temps_c"].to<JsonArray>();
+    for (size_t i = 0; i < NUM_JOINTS; ++i) temps.add(ss.temps_c[i]);
+    if (ss.hasHw) {
+      JsonArray hw = p["hw"].to<JsonArray>();
+      for (size_t i = 0; i < NUM_JOINTS; ++i) hw.add(ss.hw[i]);
+    }
+  }
+  if (doc.overflowed()) {
+    ++counters_.outOverflow;
+    return;
+  }
+  ++seq_;
+  sendDoc(doc);
+  ++counters_.framesSent;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Answers (§3.2)
+
+void Coproc::sendHelloResult(uint64_t id) {
+  JsonDocument doc(&arena_);
+  doc["id"] = id;
+  JsonObject result = doc["result"].to<JsonObject>();
+  result["protocol"] = PROTOCOL;
+  result["firmware"] = cfg_.firmware;
+  sendDoc(doc);
+}
+
+void Coproc::sendEmptyResult(uint64_t id) {
+  JsonDocument doc(&arena_);
+  doc["id"] = id;
+  doc["result"].to<JsonObject>();
+  sendDoc(doc);
+}
+
+void Coproc::sendError(uint64_t id, int code, const char* message) {
+  ++counters_.errorsSent;
+  JsonDocument doc(&arena_);
+  if (id == 0) {
+    doc["id"] = nullptr;
+  } else {
+    doc["id"] = id;
+  }
+  JsonObject error = doc["error"].to<JsonObject>();
+  error["code"] = code;
+  error["message"] = message;
+  sendDoc(doc);
+}
+
+void Coproc::sendDoc(JsonDocument& doc) {
+  // Measured first, so a line is written whole or not at all: half a line would cost the host the
+  // next one too, which it would read glued to this one.
+  size_t n = ArduinoJson::measureJson(doc);
+  if (doc.overflowed() || n + 1 >= sizeof out_) {
+    ++counters_.outOverflow;
+    return;
+  }
+  ArduinoJson::serializeJson(doc, out_, sizeof out_);
+  out_[n] = '\n';
+  link_.write(out_, n + 1);
+}
+
+}  // namespace coproc

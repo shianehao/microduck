@@ -5,8 +5,10 @@ Status: draft · Date: 2026-11-29
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
 Here a **microcontroller owns the servo bus and the body IMU**, fuses orientation itself, and talks
-to `robotd` over one serial link. `duck-control/src/coproc.rs` is the host half; the co-processor's
-firmware is not in this repository, and this page is what it owes.
+to `robotd` over one serial link. `duck-control/src/coproc.rs` is the host half;
+[`coproc-firmware/`](../../coproc-firmware/README.md) is the co-processor half — a portable C++ core,
+its host tests, an Arduino sketch, and a fake co-processor and conformance checker. This page is
+what the co-processor owes; the firmware implements it.
 
 Selected with `robotd --coproc <port> [--coproc-baud <baud>]`, wired the way `--sim` is.
 
@@ -282,9 +284,41 @@ keeps a robot whose host has died from staying stiff and hot. The deadman in `ro
 6. Send an unprompted `hello` when it starts.
 7. Answer requests it cannot honour with `error`, never with silence that looks like success.
 
+### 6.1 Where this page was silent, and what the firmware decided
+
+The first firmware had to choose in places the list above leaves open. These are now the rules:
+
+- **At boot, torque is unknown and the servos are left alone.** A co-processor that resets mid-walk
+  must not drop the robot by switching torque off, nor jerk it by sending goals. The watchdog runs
+  from power-on, so with no host the robot still goes limp at `watchdog_limp_ms`.
+- **No goal is written while torque is off or unknown**, except immediately before turning it on:
+  Feetech servos switch torque on when they receive a goal, so a goal is a torque command.
+- **Hold uses a freshly measured pose**, re-measured whenever torque comes back without targets, so
+  a robot recovering from `limp` does not snap back to where it was before.
+- **A rejected `cmd` changes nothing** — it neither feeds the watchdog nor moves `applied`.
+- **A clamped `cmd` is applied and reported:** a target outside a joint's limits, or a `pwm` above
+  885, is clamped, applied, and answered with `-32602`.
+- **A bad `hello` is all or nothing:** it changes no setting, so the watchdog never runs on one
+  duration from the host and one default.
+- **Unknown members are ignored, and `targets: null` is treated as absent.**
+- **After a servo `reboot`, cached settings are forgotten**, so the next `cmd` writes gain and torque
+  again.
+- **A parse error is answered with `"id":null`**, the JSON-RPC convention, since there is no `id` to
+  echo. (The host does not log these yet — §7.)
+- The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's
+  own 50 Hz and shows up as repeated `seq`.
+
 ## 7. Not covered yet
 
 - `servo_identity` and the impact guard are `None` from this backend; neither is needed to walk.
 - `robotd` has no `[bus]` key for this; `--coproc` on the command line (a systemd drop-in on a
   robot) is the switch until it earns one.
-- The co-processor firmware, and the measurement §4 asks for.
+- The firmware's hardware drivers: the Feetech HD-1910 bus and BMI270 fusion are stubs, and the
+  sketch has not been built for the board yet. `coproc-firmware/README.md` tracks them.
+- The measurement §4 asks for.
+- **The host drops answers with `"id":null`** (parse errors, and invalid requests without an id):
+  `coproc.rs` reads a null `id` as a notification and ignores it, so those errors are never logged.
+- **`state` carries no torque member**, so neither the host nor the checker can see whether torque
+  is on except by moving a joint.
+- The host does not flush the port's input on open, so it may read frames buffered from before it
+  started — harmless on USB CDC, seen on a pty.

@@ -1,0 +1,145 @@
+// The co-processor's side of the link: protocol, desired state and watchdog.
+//
+// `docs/design/coproc.md` owns the mechanism — §3 the wire, §5 the watchdog, §6 what this owes.
+// This file is one implementation of it; where the two disagree, this is the bug.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "coproc_config.h"
+#include "coproc_hal.h"
+#include "coproc_json.h"
+#include "line_framer.h"
+
+namespace coproc {
+
+enum class Watchdog : uint8_t { Ok, Hold, Limp };
+
+// What the core last told the bus about torque. `Unknown` until it has said anything: a
+// co-processor that resets mid-walk must not guess, because the servos may still be holding the
+// robot up (and some servos switch torque on when merely sent a goal).
+enum class Torque : uint8_t { Unknown, On, Off };
+
+// What the goals are following.
+enum class Mode : uint8_t {
+  Untouched,  // nothing written since start: the servos keep whatever they were doing
+  Following,  // the last `cmd`'s targets
+  Holding,    // a pose measured when following stopped (no targets yet, or the watchdog)
+};
+
+struct Config {
+  // 100 Hz, twice the host's loop: streaming at exactly the loop rate beats against it, and every
+  // beat is a tick that reads a repeated `seq` (a stale read). The worst frame is ~700 bytes
+  // (`test_state_json`), 70% of a 1 Mbps UART at 100 Hz; USB CDC carries it easily.
+  uint32_t stateIntervalMs = 10;
+  // §3.3.1: `slow` about once a second is plenty.
+  uint32_t slowIntervalMs = 1000;
+  // Joint limits a target is clamped to, in rad. ±π until the HD-1910 driver knows the real ones.
+  float jointMin[NUM_JOINTS];
+  float jointMax[NUM_JOINTS];
+  // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
+  const char* firmware = "microduck-coproc/0.1";
+
+  Config();
+};
+
+// Counters a person (or a test) reads to see what the link has been through.
+struct Counters {
+  uint32_t garbled = 0;        // lines that were not JSON
+  uint32_t overlong = 0;       // lines longer than MAX_LINE, discarded
+  uint32_t errorsSent = 0;     // error answers of any code
+  uint32_t framesSent = 0;     // `state` notifications written
+  uint32_t framesSkipped = 0;  // ticks where the bus or the IMU had no reading
+  uint32_t outOverflow = 0;    // lines that would not fit MAX_OUT_LINE or the arena
+};
+
+class Coproc {
+ public:
+  Coproc(Bus& bus, Imu& imu, Clock& clock, Link& link, const Config& config = Config());
+
+  // Once, at start: says the unprompted hello (§3.3.2) and starts the watchdog's clock — a
+  // co-processor that starts with no host goes limp on the same schedule as one whose host died.
+  void begin();
+
+  // Bytes from the host, in any chunking.
+  void receive(const uint8_t* data, size_t len);
+
+  // As often as the main loop can: runs the watchdog and streams `state` on its own schedule.
+  void tick();
+
+  // For the sketch's diagnostics and the tests.
+  Watchdog watchdog() const { return wd_; }
+  Torque torque() const { return torque_; }
+  Mode mode() const { return mode_; }
+  bool torqueLatchedOff() const { return latchedOff_; }
+  bool hasApplied() const { return haveApplied_; }
+  uint64_t applied() const { return applied_; }
+  uint32_t holdMs() const { return holdMs_; }
+  uint32_t limpMs() const { return limpMs_; }
+  uint32_t hostProtocol() const { return hostProtocol_; }
+  uint64_t seq() const { return seq_; }
+  const float* holdPose() const { return holdPose_; }
+  const Counters& counters() const { return counters_; }
+  const Arena& arena() const { return arena_; }
+
+ private:
+  struct Error {
+    int code;
+    char message[96];
+  };
+
+  void handleLine(char* line, size_t len);
+  void handleHello(uint64_t id, ArduinoJson::JsonObjectConst params);
+  void handleCmd(uint64_t id, ArduinoJson::JsonObjectConst params);
+  void handleReboot(uint64_t id, ArduinoJson::JsonObjectConst params);
+
+  void runWatchdog(uint32_t now);
+  void streamState(uint32_t now);
+  bool capturePose();
+
+  void sendHelloResult(uint64_t id);
+  void sendEmptyResult(uint64_t id);
+  // `id` 0 is written as `null`: the request had no usable id (a parse error, say).
+  void sendError(uint64_t id, int code, const char* message);
+  void sendDoc(ArduinoJson::JsonDocument& doc);
+
+  Bus& bus_;
+  Imu& imu_;
+  Clock& clock_;
+  Link& link_;
+  Config cfg_;
+
+  uint8_t arenaBuf_[JSON_ARENA_BYTES];
+  Arena arena_;
+  LineFramer<MAX_LINE> framer_;
+  char out_[MAX_OUT_LINE];
+
+  uint32_t holdMs_ = DEFAULT_WATCHDOG_HOLD_MS;
+  uint32_t limpMs_ = DEFAULT_WATCHDOG_LIMP_MS;
+  uint32_t lastCmdMs_ = 0;
+  Watchdog wd_ = Watchdog::Ok;
+  uint32_t hostProtocol_ = 0;
+
+  bool haveApplied_ = false;
+  uint64_t applied_ = 0;
+
+  Mode mode_ = Mode::Untouched;
+  float targets_[NUM_JOINTS] = {};
+  float holdPose_[NUM_JOINTS] = {};
+
+  // The bus's settings as last applied successfully, so an unchanged `cmd` costs no bus traffic.
+  Torque torque_ = Torque::Unknown;
+  bool latchedOff_ = false;
+  bool haveKp_ = false;
+  uint16_t kp_ = 0;
+  bool havePwm_ = false;
+  uint16_t pwm_ = 0;
+
+  uint64_t seq_ = 0;
+  uint32_t nextStateMs_ = 0;
+  uint32_t nextSlowMs_ = 0;
+  Counters counters_;
+};
+
+}  // namespace coproc
