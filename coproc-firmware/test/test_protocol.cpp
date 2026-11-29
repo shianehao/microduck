@@ -10,19 +10,19 @@ using rig::pose;
 TEST(begin_announces_itself_with_an_unprompted_hello) {
   auto r = make();
   CHECK(!r->link.lines.empty());
-  CHECK_EQ(r->link.lines.front(), std::string("{\"method\":\"hello\",\"params\":{\"protocol\":1}}\n"));
+  CHECK_EQ(r->link.lines.front(), std::string("{\"method\":\"hello\",\"params\":{\"protocol\":2}}\n"));
 }
 
 // The host records the protocol from this answer and matches it to its request by id.
 TEST(hello_is_answered_with_the_protocol_and_the_same_id) {
   auto r = make();
   r->clear();
-  r->send("{\"id\":7,\"method\":\"hello\",\"params\":{\"protocol\":1,\"joints\":15,"
+  r->send("{\"id\":7,\"method\":\"hello\",\"params\":{\"protocol\":2,\"joints\":15,"
           "\"watchdog_hold_ms\":100,\"watchdog_limp_ms\":2000}}");
   auto a = r->answers();
   CHECK_EQ(a.size(), size_t(1));
   CHECK_EQ(a[0]["id"].as<uint64_t>(), uint64_t(7));
-  CHECK_EQ(a[0]["result"]["protocol"].as<uint32_t>(), uint32_t(1));
+  CHECK_EQ(a[0]["result"]["protocol"].as<uint32_t>(), coproc::PROTOCOL);
   CHECK(a[0]["error"].isNull());
 }
 
@@ -31,18 +31,19 @@ TEST(hello_is_answered_with_the_protocol_and_the_same_id) {
 TEST(hello_from_another_protocol_is_served_not_refused) {
   auto r = make();
   r->clear();
-  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}");
+  // A host on protocol 1, from before `state` carried `torque`.
+  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":1}}");
   auto a = r->answers();
   CHECK_EQ(a.size(), size_t(1));
   CHECK(a[0]["error"].isNull());
-  CHECK_EQ(a[0]["result"]["protocol"].as<uint32_t>(), uint32_t(1));
-  CHECK_EQ(r->core.hostProtocol(), uint32_t(2));
+  CHECK_EQ(a[0]["result"]["protocol"].as<uint32_t>(), coproc::PROTOCOL);
+  CHECK_EQ(r->core.hostProtocol(), uint32_t(1));
 }
 
 // The durations live in one place, the host; the co-processor adopts them.
 TEST(hello_watchdog_durations_are_adopted) {
   auto r = make();
-  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":1,\"joints\":15,"
+  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2,\"joints\":15,"
           "\"watchdog_hold_ms\":40,\"watchdog_limp_ms\":300}}");
   CHECK_EQ(r->core.holdMs(), uint32_t(40));
   CHECK_EQ(r->core.limpMs(), uint32_t(300));

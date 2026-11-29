@@ -84,7 +84,7 @@ TEST(after_limp_torque_stays_off_until_a_cmd_says_true) {
   CHECK(r->core.torqueLatchedOff());
 
   // A new host: hello, then cmds with torque null and then false.
-  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":1}}");
+  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}");
   r->send(cmd(2, {}, "120", "null"));
   CHECK_EQ(r->core.watchdog(), Watchdog::Ok);
   CHECK(!r->bus.torqueOn);
@@ -95,9 +95,13 @@ TEST(after_limp_torque_stays_off_until_a_cmd_says_true) {
   r->advance(20);
   CHECK(!r->bus.torqueOn);
   CHECK(r->core.torqueLatchedOff());
+  // And `state` says so, which is how the checker verifies the latch without moving a joint.
+  CHECK_EQ(r->state()["params"]["torque"].as<bool>(), false);
+  CHECK(r->state()["params"]["torque"].is<bool>());
 
   r->send(cmd(5, pose(0.3f), "120", "true"));
   CHECK(r->bus.torqueOn);
+  CHECK_EQ(r->state()["params"]["torque"].as<bool>(), true);
   CHECK(!r->core.torqueLatchedOff());
   CHECK_NEAR(r->bus.positions[0], 0.3, 1e-6);
   CHECK_EQ(r->bus.contractBreaches(), uint32_t(0));

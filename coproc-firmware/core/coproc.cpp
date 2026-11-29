@@ -492,6 +492,14 @@ void Coproc::streamState(uint32_t now) {
   // Absent until a cmd has landed: the host keeps `applied` as None, which is the truth.
   if (haveApplied_) p["applied"] = applied_;
   p["watchdog"] = watchdogName(wd_);
+  // What the core last got onto the bus, null while it has not said (boot, or after a servo reboot
+  // reset one servo's torque behind its back): the host and the checker see the latch from this
+  // without moving a joint.
+  if (torque_ == Torque::Unknown) {
+    p["torque"] = nullptr;
+  } else {
+    p["torque"] = torque_ == Torque::On;
+  }
   if (haveSlow) {
     JsonObject slow = p["slow"].to<JsonObject>();
     slow["volts"] = ss.volts;

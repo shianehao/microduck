@@ -67,10 +67,12 @@ python3 coproc-firmware/tools/coproc_tool.py check --port /dev/ttyACM0   # the b
 
 It checks the hello answer, the stream (rate, shape, `seq`, a gyro that is not frozen, `slow`),
 `applied` against the ids sent, the error answers, and the watchdog's timings with the default and
-with `hello`'s durations. Torque is not on the wire, so the latch is checked by what a joint does:
-the checker aims joint 0 0.05 rad away and expects it to stay put until a `cmd` says
-`"torque":true`. **On a real robot that enables torque and moves a joint: put it on a stand**, or
-pass `--skip-watchdog`. It cannot provoke the unprompted `hello`; it notes one if it hears it.
+with `hello`'s durations. The latch is checked from `state`'s `torque`: false after limp, still
+false on a `cmd` with `torque` null or false, true after `"torque":true` — with targets at the pose
+the robot is in, so it enables torque without moving a joint. `--move` adds a second witness: it
+aims joint 0 0.05 rad away and expects it to stay put until torque comes back. **On a real robot,
+`--move` moves a joint: put it on a stand.** `--skip-watchdog` skips everything that enables
+torque. It cannot provoke the unprompted `hello`; it notes one if it hears it.
 pyserial is optional: termios opens the port, and pyserial is used only for a speed termios lacks.
 
 ## `robotd` against a fake

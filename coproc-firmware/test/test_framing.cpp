@@ -10,7 +10,7 @@ using rig::pose;
 TEST(a_line_split_across_reads_is_one_request) {
   auto r = make();
   r->clear();
-  std::string line = "{\"id\":3,\"method\":\"hello\",\"params\":{\"protocol\":1}}\n";
+  std::string line = "{\"id\":3,\"method\":\"hello\",\"params\":{\"protocol\":2}}\n";
   for (char c : line) r->raw(std::string(1, c));
   CHECK_EQ(r->answers().size(), size_t(1));
 }

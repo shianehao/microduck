@@ -10,8 +10,9 @@
 Standard library only. A real serial port is opened with termios; pyserial is used instead when it
 is installed and termios cannot set the requested speed.
 
-`check` enables torque and moves joint 0 by a few degrees to see torque come back: on a real robot,
-put it on a stand first.
+`check` enables torque (holding the pose the robot is in) to check the watchdog's latch, which it
+reads from `state`'s `torque`. With `--move` it also moves joint 0 by a few degrees to see torque
+come back: on a real robot, put it on a stand first.
 """
 
 from __future__ import annotations
@@ -29,7 +30,8 @@ import threading
 import time
 import tty
 
-PROTOCOL = 1
+# 2 added `torque` to `state`.
+PROTOCOL = 2
 NUM_JOINTS = 15
 JOINT_IDS = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
 GOAL_PWM_MAX = 885
@@ -189,6 +191,8 @@ class Fake:
         if not isinstance(servo, int) or isinstance(servo, bool) or servo not in JOINT_IDS:
             return self.error(rid, -32602, f"no servo {servo}")
         log(f"fake: reboot servo {servo}")
+        # The servo is back limp behind the rest: torque is unknown until the next cmd sets it.
+        self.torque = None
         self.send({"id": rid, "result": {}})
 
     def tick(self):
@@ -221,6 +225,8 @@ class Fake:
             "imu": {"gyro": [0.0, 0.0, (n % 8) * 1e-4], "gravity": [0.0, 0.0, -1.0], "quat": [1.0, 0.0, 0.0, 0.0]},
             "imu_ready": True,
             "watchdog": self.watchdog,
+            # None (null) until a cmd has set it: unknown, as the firmware reports at boot.
+            "torque": self.torque,
         }
         if self.applied is not None:
             params["applied"] = self.applied
@@ -492,6 +498,8 @@ def shape_problems(s) -> list[str]:
         p.append("imu_ready present but not a bool")
     if "applied" in s and not (isinstance(s["applied"], int) and s["applied"] > 0):
         p.append("applied present but not a positive integer")
+    if "torque" in s and s["torque"] not in (None, True, False):
+        p.append(f"torque {s['torque']!r} is not true/false/null")
     if "watchdog" in s and s["watchdog"] not in ("ok", "hold", "limp"):
         p.append(f"watchdog {s['watchdog']!r} is not ok/hold/limp")
     if "slow" in s:
@@ -563,6 +571,10 @@ def run_check(args) -> int:
     ok(slows >= 1, "slow arrives about once a second", f"{slows} in {args.window:g} s")
     ok("imu_ready" in (window[-1][1] if window else {}), "imu_ready is reported",
        f"{(window[-1][1] or {}).get('imu_ready')}" if window else "")
+    reports_torque = bool(window) and all("torque" in (s or {}) for _, s in window)
+    ok(reports_torque, "every state reports torque (protocol 2)",
+       f"{(window[-1][1] or {}).get('torque')}" if reports_torque else
+       "absent: a protocol 1 co-processor; the latch can only be checked with --move")
 
     here = h.latest()
     if not here or shape_problems(here):
@@ -668,28 +680,41 @@ def run_check(args) -> int:
                                  "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
     h.answer(rid)
 
-    # The latch: after limp, torque stays off until a cmd says true. Torque is not on the wire,
-    # so it is seen by what the joints do: aimed at a target a little away, a limp joint stays.
+    # The latch (§5): after limp, torque stays off until a cmd says true. Read from `torque`, with
+    # targets at the pose the robot is in, so a real robot is checked without being moved. With
+    # --move, the same steps aim joint 0 a little away as well, and the joint is a second witness:
+    # a limp joint stays, a stiff one follows.
     s = h.latest() or {}
     pose = [float(x) for x in s.get("positions", pose)]
+    ok(s.get("torque") is False, "after limp, state reports torque false", f"torque {s.get('torque')!r}")
     aim = list(pose)
-    aim[0] = pose[0] + (args.nudge if pose[0] + args.nudge <= math.pi else -args.nudge)
-    t = time.monotonic()
-    h.stream_cmds(0.5, aim, torque=None)
-    s = h.latest() or {}
+    if args.move:
+        aim[0] = pose[0] + (args.nudge if pose[0] + args.nudge <= math.pi else -args.nudge)
+
+    def step(seconds, torque):
+        """Stream cmds, then the first state that has applied the last of them."""
+        t0 = time.monotonic()
+        last = h.stream_cmds(seconds, aim, torque=torque)[-1]
+        hit = h.state_after(t0, lambda s: s.get("applied") == last, timeout=0.2)
+        s = hit[1] if hit else (h.latest() or {})
+        return s, abs(float(s.get("positions", pose)[0]) - pose[0])
+
+    s, moved = step(0.5, None)
     ok(s.get("watchdog") == "ok", "a cmd after limp returns the watchdog to ok", f"{s.get('watchdog')}")
-    moved = abs(float(s.get("positions", pose)[0]) - pose[0])
-    ok(moved < args.nudge / 2, "after limp, a cmd with torque null leaves torque off",
-       f"joint 0 moved {moved:.3f} rad toward a target {args.nudge} rad away")
-    h.stream_cmds(0.3, aim, torque=False)
-    s = h.latest() or {}
-    moved = abs(float(s.get("positions", pose)[0]) - pose[0])
-    ok(moved < args.nudge / 2, "torque false keeps it off", f"joint 0 moved {moved:.3f} rad")
-    h.stream_cmds(0.6, aim, torque=True)
-    s = h.latest() or {}
-    moved = abs(float(s.get("positions", pose)[0]) - pose[0])
-    ok(moved >= args.nudge / 2, "torque true brings it back: the joint follows its target",
-       f"joint 0 moved {moved:.3f} rad of {args.nudge}")
+    ok(s.get("torque") is False, "after limp, a cmd with torque null leaves torque off",
+       f"torque {s.get('torque')!r}")
+    if args.move:
+        ok(moved < args.nudge / 2, "--move: and joint 0 stays put",
+           f"joint 0 moved {moved:.3f} rad toward a target {args.nudge} rad away")
+    s, moved = step(0.3, False)
+    ok(s.get("torque") is False, "torque false keeps it off", f"torque {s.get('torque')!r}")
+    if args.move:
+        ok(moved < args.nudge / 2, "--move: and joint 0 stays put", f"joint 0 moved {moved:.3f} rad")
+    s, moved = step(0.6, True)
+    ok(s.get("torque") is True, "torque true brings it back", f"torque {s.get('torque')!r}")
+    if args.move:
+        ok(moved >= args.nudge / 2, "--move: and joint 0 follows its target",
+           f"joint 0 moved {moved:.3f} rad of {args.nudge}")
     # Leave it limp, which is where the watchdog would leave it anyway.
     h.cmd(targets=pose, torque=False)
     return finish(ok, h)
@@ -717,7 +742,9 @@ def main() -> int:
     c.add_argument("--window", type=float, default=2.0, help="seconds of stream to measure")
     c.add_argument("--slack-ms", type=float, default=40.0,
                    help="watchdog timing tolerance beyond one state period, for the link's latency")
-    c.add_argument("--nudge", type=float, default=0.05, help="rad joint 0 is moved to see torque return")
+    c.add_argument("--move", action="store_true",
+                   help="also check the latch by moving joint 0 (put a real robot on a stand)")
+    c.add_argument("--nudge", type=float, default=0.05, help="rad joint 0 is moved by --move")
     c.add_argument("--skip-watchdog", action="store_true", help="skip the checks that enable torque")
     args = ap.parse_args()
 

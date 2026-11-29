@@ -1,5 +1,6 @@
 // The `state` notification: coproc.md §3.3.1, in the shape `duck-control/src/coproc.rs` parses
-// (`StateFrame`), which is fixed-size arrays and optional members that are absent, not null.
+// (`StateFrame`), which is fixed-size arrays and optional members that are absent, not null —
+// except `torque`, whose null is "unknown".
 #include <cmath>
 
 #include "rig.h"
@@ -34,6 +35,9 @@ TEST(a_state_carries_every_required_member_at_its_length) {
   CHECK(isNumbers(p["imu"]["quat"], 4));
   CHECK(p["imu_ready"].is<bool>());
   CHECK(p["watchdog"].is<const char*>());
+  // Always said, null while unknown: absent is what a protocol 1 co-processor sends.
+  CHECK(p["torque"].isNull() || p["torque"].is<bool>());
+  CHECK(r->link.lines.back().find("\"torque\":") != std::string::npos);
 }
 
 // The member names, exactly as `StateFrame` spells them: a misspelt optional member is silently
@@ -46,7 +50,7 @@ TEST(the_member_names_are_the_hosts) {
   r->advance(1000);
   bool sawSlow = false;
   const char* known[] = {"seq",      "positions", "velocities", "currents_ma", "imu", "imu_ready",
-                         "applied",  "watchdog",  "slow",       "hw"};
+                         "applied",  "watchdog",  "slow",       "hw",          "torque"};
   for (auto& s : r->states()) {
     for (ArduinoJson::JsonPairConst kv : s["params"].as<JsonObjectConst>()) {
       bool ok = false;
@@ -109,7 +113,40 @@ TEST(slow_comes_in_the_first_frame_then_about_once_a_second) {
     if (!x["params"]["slow"].isNull()) ++withSlow;
   CHECK(!s.front()["params"]["slow"].isNull());
   CHECK_EQ(withSlow, 3);
-  for (auto& l : r->link.lines) CHECK(l.find("null") == std::string::npos);
+  // Optional members are absent, never null — `torque` aside, whose null means unknown.
+  for (auto& l : r->link.lines) {
+    std::string rest = l;
+    size_t at = rest.find("\"torque\":null");
+    if (at != std::string::npos) rest.erase(at, std::strlen("\"torque\":null"));
+    CHECK(rest.find("null") == std::string::npos);
+  }
+}
+
+// §6.1: at boot torque is unknown, and `state` must say so rather than guess "off" — the servos
+// may be holding the robot up. After that it is what the bus took, not what was asked: a torque
+// the bus refused is not reported as on, or the host and the checker would believe a limp robot.
+TEST(torque_is_null_until_known_then_what_the_bus_took) {
+  auto r = make();
+  CHECK(r->state()["params"]["torque"].isNull());
+  r->send(cmd(1, pose(0.0f), "120", "null"));
+  CHECK(r->state()["params"]["torque"].isNull());
+  r->bus.failWrites = true;
+  r->send(cmd(2, pose(0.0f), "120", "true"));
+  CHECK(r->state()["params"]["torque"].isNull());
+  r->bus.failWrites = false;
+  r->send(cmd(3, pose(0.0f), "120", "true"));
+  CHECK_EQ(r->state()["params"]["torque"].as<bool>(), true);
+  CHECK(r->bus.torqueOn);
+  r->send(cmd(4, pose(0.0f), "120", "false"));
+  auto s = r->state();
+  CHECK(s["params"]["torque"].is<bool>());
+  CHECK_EQ(s["params"]["torque"].as<bool>(), false);
+  // A servo reboot resets torque behind the core's back: unknown again until the next cmd.
+  r->send(cmd(5, pose(0.0f), "120", "true"));
+  r->send("{\"id\":6,\"method\":\"reboot\",\"params\":{\"servo\":23}}");
+  CHECK(r->state()["params"]["torque"].isNull());
+  r->send(cmd(7, pose(0.0f), "120", "true"));
+  CHECK_EQ(r->state()["params"]["torque"].as<bool>(), true);
 }
 
 TEST(hw_is_absent_when_the_bus_does_not_report_it) {
@@ -166,16 +203,18 @@ TEST(no_reading_no_frame) {
 TEST(a_nan_reading_is_null_on_the_wire_never_nan) {
   auto r = make();
   r->bus.positions[2] = std::nanf("");
-  r->state();
+  auto s = r->state();
   CHECK(r->link.lines.back().find("NaN") == std::string::npos);
-  CHECK(r->link.lines.back().find("null") != std::string::npos);
+  // The joint itself, not `torque`'s own null.
+  CHECK(s["params"]["positions"][2].isNull());
 }
 
 // The worst frame — every optional member, every number at its longest, the largest ids — fits
 // MAX_OUT_LINE and the arena, or it would be dropped every time and the robot would read stale.
 TEST(the_worst_case_frame_fits) {
   auto r = make();
-  r->send(cmd(18446744073709551615ull, pose(-3.0f)));
+  // torque false, the longest of `torque`'s values.
+  r->send(cmd(18446744073709551615ull, pose(-3.0f), "120", "false"));
   for (size_t i = 0; i < coproc::NUM_JOINTS; ++i) {
     r->bus.positions[i] = -3.14159274f;
     r->bus.temps_c[i] = -123.456789f;

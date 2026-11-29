@@ -42,7 +42,8 @@ sent at once rather than waiting for the next tick.
 
 Newline-delimited JSON shaped like a pared-down JSON-RPC 2.0: no `"jsonrpc"` member, no batches,
 one peer. A line that will not parse is counted and skipped; the newline is the resynchronisation
-point. Units are the robot's own — radians, rad/s, mA, volts, °C — and the IMU is already in the
+point. The host flushes the port's input when it opens it, so frames buffered before it started
+are never read. Units are the robot's own — radians, rad/s, mA, volts, °C — and the IMU is already in the
 trunk frame, the same shapes the simulator sends, so nothing on the host converts. Joints are in
 `duck_ipc_proto::JOINT_NAMES` order. About 1 KB a tick, 50 KB/s at 50 Hz.
 
@@ -80,12 +81,12 @@ are contiguous: a write that failed still used one.
 Sent once on every new link, before anything else.
 
 ```json
-{"id":1,"method":"hello","params":{"protocol":1,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+{"id":1,"method":"hello","params":{"protocol":2,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
 ```
 
 | param | type | meaning |
 |---|---|---|
-| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 1) |
+| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 2) |
 | `joints` | integer | how many joints every array carries (15) |
 | `watchdog_hold_ms` | integer | §5: hold after this long without a `cmd` |
 | `watchdog_limp_ms` | integer | §5: torque off after this long without a `cmd` |
@@ -138,14 +139,15 @@ them except to log.
 #### 3.2.1 `hello` result
 
 ```json
-{"id":1,"result":{"protocol":1}}
+{"id":1,"result":{"protocol":2}}
 ```
 
 | member | type | meaning |
 |---|---|---|
 | `protocol` | integer | the co-processor's wire version |
 
-Other members — a firmware version, a board name — may be added and are ignored. A protocol that
+Other members — a firmware version, a board name — may be added and are ignored. Protocol 2 added
+`torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
 
@@ -161,7 +163,9 @@ changed fails to parse on its own and says which.
 | `message` | string | for a person reading the log |
 
 Logged with the request `id` and a running count (the first, then each power of two, so a
-co-processor refusing every tick does not flood the journal).
+co-processor refusing every tick does not flood the journal). An error answer is an answer whatever
+its `id`: one with `"id":null` (a parse error, or a request with no usable id, §3.4) or with no `id`
+at all is logged and counted the same, without an id.
 
 ### 3.3 Notifications (co-processor → host)
 
@@ -173,7 +177,7 @@ and IMU together — so positions and orientation describe the same moment.
 ```json
 {"method":"state","params":{"seq":812,"positions":[…15],"velocities":[…15],"currents_ma":[…15],
  "imu":{"gyro":[x,y,z],"gravity":[x,y,z],"quat":[w,x,y,z]},"imu_ready":true,
- "applied":42,"watchdog":"ok","slow":{"volts":7.6,"temps_c":[…15]},"hw":[…15]}}
+ "applied":42,"watchdog":"ok","torque":true,"slow":{"volts":7.6,"temps_c":[…15]},"hw":[…15]}}
 ```
 
 | param | type | required | meaning |
@@ -188,6 +192,7 @@ and IMU together — so positions and orientation describe the same moment.
 | `imu_ready` | bool | no | the filter has converged. Absent reads as **not yet** |
 | `applied` | integer | no | `id` of the last `cmd` applied. More than ten behind the last sent is logged |
 | `watchdog` | `"ok"`, `"hold"`, `"limp"` | no | §5's step; the host logs each change |
+| `torque` | bool or `null` | no | whether torque is on, as the co-processor last got it onto the bus. `null` is unknown — its boot state (§6.1) and after a servo `reboot`; absent (a protocol 1 co-processor) reads as unknown. Once `applied` reaches the `cmd` that set a torque, a reported torque that disagrees is logged once, and again when they agree |
 | `slow.volts` | number, V | no | supply voltage — the robot's only battery measurement |
 | `slow.temps_c` | 15 × number, °C | with `slow` | per-joint case temperature |
 | `hw` | 15 × integer | no | latched hardware error bits per joint, in the XL330's `Hardware Error Status` layout where a bit has a meaning there |
@@ -199,7 +204,7 @@ sampler is noticed.
 #### 3.3.2 `hello` notification
 
 ```json
-{"method":"hello","params":{"protocol":1}}
+{"method":"hello","params":{"protocol":2}}
 ```
 
 Sent unprompted when the co-processor starts — reset, brown-out, plugged in. It has lost the
@@ -216,14 +221,16 @@ desired state; the next `cmd` carries all of it, so the host only logs the resta
 | `1` | bus error | a servo did not answer the request's transaction |
 | `2` | busy | a `reboot` while another is in progress |
 
+`-32700`, and `-32600` for a request without a usable id, are answered with `"id":null`.
+
 The standard codes are JSON-RPC's; positive ones are this link's. The host treats every code the
 same — it logs — so a firmware may add its own without a host change.
 
 ### 3.5 A session
 
 ```text
-host → {"id":1,"method":"hello","params":{"protocol":1,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
-mcu  ← {"id":1,"result":{"protocol":1}}
+host → {"id":1,"method":"hello","params":{"protocol":2,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+mcu  ← {"id":1,"result":{"protocol":2}}
 mcu  ← {"method":"state","params":{"seq":1, …,"imu_ready":false,"watchdog":"ok"}}
 host → {"id":2,"method":"cmd","params":{"kp":120,"torque":null,"pwm":null}}          set_gain
 host → {"id":3,"method":"cmd","params":{"kp":120,"torque":true,"pwm":null}}          set_torque
@@ -279,7 +286,7 @@ keeps a robot whose host has died from staying stiff and hot. The deadman in `ro
 2. Stream `state` at ≥ 50 Hz with an increasing `seq`, in the units and frames of §3.
 3. Fuse orientation and report `imu_ready` honestly; never smooth the gyro into a constant — a
    frozen-looking IMU is how a stopped sampler is detected.
-4. Report `applied`, `watchdog`, and `slow` about once a second.
+4. Report `applied`, `watchdog`, `torque`, and `slow` about once a second.
 5. Implement §5's two steps with the durations from `hello`.
 6. Send an unprompted `hello` when it starts.
 7. Answer requests it cannot honour with `error`, never with silence that looks like success.
@@ -290,7 +297,8 @@ The first firmware had to choose in places the list above leaves open. These are
 
 - **At boot, torque is unknown and the servos are left alone.** A co-processor that resets mid-walk
   must not drop the robot by switching torque off, nor jerk it by sending goals. The watchdog runs
-  from power-on, so with no host the robot still goes limp at `watchdog_limp_ms`.
+  from power-on, so with no host the robot still goes limp at `watchdog_limp_ms`. `state` reports
+  `torque: null` until a `cmd` sets it.
 - **No goal is written while torque is off or unknown**, except immediately before turning it on:
   Feetech servos switch torque on when they receive a goal, so a goal is a torque command.
 - **Hold uses a freshly measured pose**, re-measured whenever torque comes back without targets, so
@@ -304,7 +312,7 @@ The first firmware had to choose in places the list above leaves open. These are
 - **After a servo `reboot`, cached settings are forgotten**, so the next `cmd` writes gain and torque
   again.
 - **A parse error is answered with `"id":null`**, the JSON-RPC convention, since there is no `id` to
-  echo. (The host does not log these yet — §7.)
+  echo; the host logs and counts it like any error.
 - The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's
   own 50 Hz and shows up as repeated `seq`.
 
@@ -316,9 +324,5 @@ The first firmware had to choose in places the list above leaves open. These are
 - The firmware's hardware drivers: the Feetech HD-1910 bus and BMI270 fusion are stubs, and the
   sketch has not been built for the board yet. `coproc-firmware/README.md` tracks them.
 - The measurement §4 asks for.
-- **The host drops answers with `"id":null`** (parse errors, and invalid requests without an id):
-  `coproc.rs` reads a null `id` as a notification and ignores it, so those errors are never logged.
-- **`state` carries no torque member**, so neither the host nor the checker can see whether torque
-  is on except by moving a joint.
-- The host does not flush the port's input on open, so it may read frames buffered from before it
-  started — harmless on USB CDC, seen on a pty.
+- The firmware's `torque` is its record of what the bus last accepted, not a value read back from
+  the servos; the HD-1910 driver can read it back.
