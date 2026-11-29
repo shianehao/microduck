@@ -276,6 +276,12 @@ A `cmd` returns it to `ok` — but **torque stays off after `limp`** until a `cm
 `"torque":true`. A new `robotd` sends `torque: null` until someone enables the robot, so a host
 that restarts never re-stiffens a robot that went limp, which is the rule `robotd` already keeps.
 
+The host sends a `cmd` on every control tick (50 Hz), including the tick that turns torque on; no
+host code path pauses commands once the loop runs. A `hold` while the loop is running therefore
+means the host really did stop — a stalled process, a lost link — which is what the watchdog is for,
+and not something to mask with a keepalive. (At startup there is one expected `hold`: `robotd`'s
+first read finds no state yet and it waits its startup retry interval before the first `cmd`.)
+
 Holding first rides out a lost line or a slow tick without dropping the robot; going limp second
 keeps a robot whose host has died from staying stiff and hot. The deadman in `robotd` (intents stop
 → the robot stops) is unchanged and still applies above this.

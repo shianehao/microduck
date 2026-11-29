@@ -129,11 +129,21 @@ And, throughout, **no `the co-processor's newest state is … ms old`** (stale r
 `applied` equal to the commands received; a few `dropped` frames are the pty filling before
 `robotd` drains it and are harmless.
 
-### Seen on the first run (2026-11-29)
+### Seen on the first run (2026-11-29), and since
 
 During `robot init`, right after `torque on=true`, the watchdog went to `hold` once and back to
-`ok` — `robotd` sent no `cmd` for more than 100 ms while it turned torque on. Harmless on the fake,
-and the ramp completed, but on a robot a hold during init is a pause worth explaining: it is open.
+`ok`. It did not happen again in 18 further runs — including under CPU load and with a cold page
+cache: once the loop is running the longest gap between `cmd`s is under 30 ms, and the torque-on
+tick sends two. `robotd`'s init path has no pause in it; every tick writes. The most likely cause
+was a one-off stall of the host process of more than 100 ms. The watchdog did its job: it held,
+and the next `cmd` took the robot back. If it is seen again, timestamps on the `cmd` lines (for
+example `coproc_pty` logging the gaps between them) will settle it.
+
+Seen every run, and expected: one `watchdog hold (torque off)` about 100 ms after
+`hello from a host`, then `ok` about 1 s later. `robotd`'s first read always finds no state yet
+(the reader thread has only just started), and it waits one startup retry interval (1 s) before its
+first `cmd`. Harmless with torque off; if `robotd` restarts within 2 s of a robot standing with
+torque on, the co-processor holds for that second before the new host speaks.
 
 ### The conformance checker against the same core
 
