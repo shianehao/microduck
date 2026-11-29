@@ -9829,6 +9829,101 @@ mod tests {
         assert!(handle.await.unwrap(), "must give up only on shutdown");
     }
 
+    /// A co-processor on a socket pair: the backend, and the co-processor's end of the link.
+    #[cfg(unix)]
+    fn coproc_pair() -> (
+        Safety<duck_control::coproc::CoprocIo>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (host, mcu) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let io = duck_control::coproc::CoprocIo::over(host.try_clone().expect("rx"), host);
+        (Safety::new(io, SafetyConfig::default()), mcu)
+    }
+
+    /// **The startup hold.** `adopt_startup_pose`'s first read came straight after `hello`, before
+    /// the co-processor's stream had started, so it failed and the loop slept its one-second retry
+    /// before the first `cmd` — and the co-processor's watchdog held for that second on every
+    /// start, a standing robot frozen if `robotd` restarted with torque on. A co-processor that
+    /// streams a few milliseconds after `hello` must give the pose on the first attempt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_coprocessor_that_streams_just_after_hello_is_adopted_without_a_retry() {
+        use std::io::{BufRead, Write};
+        let s = RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        let (mut safety, mcu) = coproc_pair();
+        let coproc = std::thread::spawn(move || {
+            let mut heard = std::io::BufReader::new(mcu.try_clone().unwrap());
+            let mut hello = String::new();
+            heard.read_line(&mut hello).unwrap();
+            let mut mcu = mcu;
+            let zeros = serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap();
+            for seq in 1..=50 {
+                std::thread::sleep(Duration::from_millis(5));
+                let line = format!(
+                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok"}}}}"#
+                ) + "\n";
+                if mcu.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        // Bounded, so a regression — which retries forever once this stream ends — fails
+        // rather than hanging CI.
+        let pose = tokio::time::timeout(
+            STARTUP_RETRY_INTERVAL / 2,
+            adopt_startup_pose(&mut safety, &s, Duration::from_millis(20)),
+        )
+        .await
+        .expect("the pose without waiting out a startup retry");
+        let took = started.elapsed();
+        assert!(pose.is_some());
+        assert_eq!(
+            s.startup_bus_failures.load(Ordering::Relaxed),
+            0,
+            "no failed attempt"
+        );
+        assert!(
+            took < duck_control::coproc::WATCHDOG_HOLD,
+            "the pose took {took:?}, past the co-processor's hold"
+        );
+        drop(safety);
+        coproc.join().unwrap();
+    }
+
+    /// The other side of the wait above: a link that opens and never streams must still be the
+    /// ordinary startup retry — one attempt a second, not a read spinning on a quiet co-processor.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_coprocessor_that_never_streams_is_retried_not_spun_on() {
+        let s = Arc::new(RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let (mut safety, _mcu) = coproc_pair();
+        let waiter = Arc::clone(&s);
+        let handle = tokio::spawn(async move {
+            adopt_startup_pose(&mut safety, &waiter, Duration::from_millis(20))
+                .await
+                .is_none()
+        });
+        tokio::time::sleep(STARTUP_RETRY_INTERVAL * 7 / 2).await;
+        let attempts = s.startup_bus_failures.load(Ordering::Relaxed);
+        assert!(
+            (3..=5).contains(&attempts),
+            "{attempts} attempts in three and a half retry intervals"
+        );
+        s.shutdown.store(true, Ordering::Relaxed);
+        assert!(handle.await.unwrap(), "gives up only on shutdown");
+    }
+
     /// A silent bus must be *degraded*, not unhealthy: it reports the same before and after
     /// a swap, so rolling a release back cannot fix it and only wastes an update. An
     /// unpowered bench board is the case that has to keep updating.

@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""A fake co-processor, and a conformance checker for real ones.
+
+`docs/design/coproc.md` owns the protocol; this tool plays one side of it.
+
+    coproc_tool.py fake [--link PATH]     a co-processor on a pty, for running the host against
+    coproc_tool.py check --port PATH      the host's side, checking a co-processor against §3/§5
+    coproc_tool.py check                  starts `fake` itself and checks that
+
+Standard library only. A real serial port is opened with termios; pyserial is used instead when it
+is installed and termios cannot set the requested speed.
+
+`check` enables torque (holding the pose the robot is in) to check the watchdog's latch, which it
+reads from `state`'s `torque`. With `--move` it also moves joint 0 by a few degrees to see torque
+come back: on a real robot, put it on a stand first.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import json
+import math
+import os
+import select
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+
+# 2 added `torque` to `state`.
+PROTOCOL = 2
+NUM_JOINTS = 15
+JOINT_IDS = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
+GOAL_PWM_MAX = 885
+DEFAULT_HOLD_MS = 100
+DEFAULT_LIMP_MS = 2000
+MAX_LINE = 1024
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def dumps(obj) -> bytes:
+    return (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+
+
+# --------------------------------------------------------------------------------------------
+# fake: a co-processor on a pty
+
+
+class Fake:
+    """The same rules as the firmware core (`core/coproc.cpp`), on a body made of nothing: a joint
+    is where it was told while torque is on, and stays put while it is off."""
+
+    def __init__(self, rate_hz: float):
+        self.period = 1.0 / rate_hz
+        self.hold_ms = DEFAULT_HOLD_MS
+        self.limp_ms = DEFAULT_LIMP_MS
+        self.start = time.monotonic()
+        self.last_cmd = self.start  # the watchdog runs from start, host or no host
+        self.watchdog = "ok"
+        self.torque = None  # None: never told; the servos keep whatever they were doing
+        self.latched_off = False
+        self.mode = "untouched"  # | "following" | "holding"
+        self.targets = [0.0] * NUM_JOINTS
+        self.positions = [0.0] * NUM_JOINTS
+        self.kp = None
+        self.pwm = None
+        self.applied = None
+        self.seq = 0
+        self.next_slow = self.start
+        self.out = []
+        self.cmds = 0
+        self.errors = 0
+
+    def now_ms(self) -> float:
+        return (time.monotonic() - self.last_cmd) * 1000.0
+
+    def send(self, obj):
+        self.out.append(dumps(obj))
+
+    def error(self, rid, code, message):
+        self.errors += 1
+        self.send({"id": rid, "error": {"code": code, "message": message}})
+
+    def line(self, raw: bytes):
+        text = raw.strip()
+        if not text:
+            return
+        try:
+            req = json.loads(text)
+        except (ValueError, UnicodeDecodeError):
+            return self.error(None, -32700, "parse error")
+        if not isinstance(req, dict):
+            return self.error(None, -32600, "not an object")
+        rid = req.get("id")
+        valid_id = isinstance(rid, int) and not isinstance(rid, bool) and rid > 0
+        method = req.get("method")
+        if not isinstance(method, str):
+            return self.error(rid if valid_id else None, -32600, "no method")
+        if not valid_id:
+            return self.error(None, -32600, "id must be a positive integer")
+        params = req.get("params", {})
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return self.error(rid, -32602, "params must be an object")
+        handler = {"hello": self.hello, "cmd": self.cmd, "reboot": self.reboot}.get(method)
+        if handler is None:
+            return self.error(rid, -32601, "method not found")
+        handler(rid, params)
+
+    def hello(self, rid, p):
+        log(f"fake: hello from a host: {json.dumps(p)}")
+        joints = p.get("joints")
+        if joints is not None and joints != NUM_JOINTS:
+            return self.error(rid, -32602, f"this firmware drives {NUM_JOINTS} joints")
+        hold, limp = p.get("watchdog_hold_ms", self.hold_ms), p.get("watchdog_limp_ms", self.limp_ms)
+        for v in (hold, limp):
+            if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+                return self.error(rid, -32602, "watchdog durations must be positive integers")
+        if limp <= hold:
+            return self.error(rid, -32602, "watchdog_limp_ms must exceed watchdog_hold_ms")
+        self.hold_ms, self.limp_ms = hold, limp
+        self.send({"id": rid, "result": {"protocol": PROTOCOL, "firmware": "coproc_tool.py fake"}})
+
+    def cmd(self, rid, p):
+        targets = p.get("targets")
+        clamped = None
+        if targets is not None:
+            if not isinstance(targets, list) or len(targets) != NUM_JOINTS:
+                n = len(targets) if isinstance(targets, list) else "no"
+                return self.error(rid, -32602, f"targets has {n} entries, not {NUM_JOINTS}")
+            out = []
+            for i, x in enumerate(targets):
+                if not isinstance(x, (int, float)) or isinstance(x, bool):
+                    return self.error(rid, -32602, f"targets[{i}] is not a number")
+                if abs(x) > math.pi:
+                    clamped = i if clamped is None else clamped
+                    x = math.copysign(math.pi, x)
+                out.append(float(x))
+            targets = out
+        kp, torque, pwm = p.get("kp"), p.get("torque"), p.get("pwm")
+        if kp is not None and not (isinstance(kp, int) and not isinstance(kp, bool) and 0 <= kp <= 65535):
+            return self.error(rid, -32602, "kp must be an integer 0..65535 or null")
+        if torque is not None and not isinstance(torque, bool):
+            return self.error(rid, -32602, "torque must be a bool or null")
+        if pwm is not None and not (isinstance(pwm, int) and not isinstance(pwm, bool) and pwm >= 0):
+            return self.error(rid, -32602, "pwm must be a non-negative integer or null")
+
+        self.cmds += 1
+        if self.cmds == 1:
+            log(f"fake: first cmd: {json.dumps(p)}")
+        self.last_cmd = time.monotonic()
+        self.watchdog = "ok"
+        self.applied = rid
+        if kp is not None:
+            self.kp = kp
+        if pwm is not None:
+            self.pwm = min(pwm, GOAL_PWM_MAX)
+        want = self.torque
+        if torque is not None:
+            if torque:
+                self.latched_off = False
+            want = torque
+        if self.latched_off:
+            want = False
+        if targets is not None:
+            self.targets = targets
+            self.mode = "following"
+        elif self.mode == "following":
+            self.mode = "holding"
+        if want and self.mode == "following":
+            self.positions = list(self.targets)
+        elif want and self.mode == "untouched":
+            self.mode = "holding"
+        if want != self.torque:
+            log(f"fake: torque {'on' if want else 'off'}")
+        self.torque = want if want is not None else self.torque
+        if clamped is not None:
+            self.error(rid, -32602, f"targets[{clamped}] outside the joint's limits; clamped")
+        elif pwm is not None and pwm > GOAL_PWM_MAX:
+            self.error(rid, -32602, "pwm above 885; clamped")
+
+    def reboot(self, rid, p):
+        servo = p.get("servo")
+        if not isinstance(servo, int) or isinstance(servo, bool) or servo not in JOINT_IDS:
+            return self.error(rid, -32602, f"no servo {servo}")
+        log(f"fake: reboot servo {servo}")
+        # The servo is back limp behind the rest: torque is unknown until the next cmd sets it.
+        self.torque = None
+        self.send({"id": rid, "result": {}})
+
+    def tick(self):
+        quiet = self.now_ms()
+        if quiet >= self.limp_ms:
+            if self.watchdog != "limp":
+                self.watchdog = "limp"
+                self.latched_off = True
+                if self.mode == "following":
+                    self.mode = "holding"
+                if self.torque is not False:
+                    log("fake: torque off")
+                self.torque = False
+                log("fake: watchdog limp")
+        elif quiet >= self.hold_ms and self.watchdog == "ok":
+            self.watchdog = "hold"
+            if self.mode == "following":
+                self.mode = "holding"  # positions stay where they are: holding them
+            log("fake: watchdog hold")
+
+    def state(self):
+        self.seq += 1
+        n = self.seq
+        params = {
+            "seq": n,
+            "positions": self.positions,
+            "velocities": [0.0] * NUM_JOINTS,
+            "currents_ma": [40.0 if self.torque else 0.0] * NUM_JOINTS,
+            # The gyro moves in its last digit: a frozen gyro is how a stopped sampler shows.
+            "imu": {"gyro": [0.0, 0.0, (n % 8) * 1e-4], "gravity": [0.0, 0.0, -1.0], "quat": [1.0, 0.0, 0.0, 0.0]},
+            "imu_ready": True,
+            "watchdog": self.watchdog,
+            # None (null) until a cmd has set it: unknown, as the firmware reports at boot.
+            "torque": self.torque,
+        }
+        if self.applied is not None:
+            params["applied"] = self.applied
+        now = time.monotonic()
+        if now >= self.next_slow:
+            self.next_slow = now + 1.0
+            params["slow"] = {"volts": 7.6, "temps_c": [30.0] * NUM_JOINTS}
+            params["hw"] = [0] * NUM_JOINTS
+        self.send({"method": "state", "params": params})
+
+
+def run_fake(args, ready=None):
+    master, slave = os.openpty()
+    # Raw, so nothing written before a host configures the port is echoed back to us; and the
+    # slave held open, so the master never sees a hang-up between hosts.
+    tty.setraw(slave)
+    os.set_blocking(master, False)
+    path = os.ttyname(slave)
+    if args.link:
+        try:
+            os.unlink(args.link)
+        except FileNotFoundError:
+            pass
+        os.symlink(path, args.link)
+    print(path, flush=True)
+    if ready:
+        ready(path)
+    fake = Fake(args.rate)
+    fake.send({"method": "hello", "params": {"protocol": PROTOCOL}})
+    buf = b""
+    discarding = False
+    dropped = 0
+    next_state = time.monotonic()
+    report = time.monotonic() + 5
+    try:
+        while True:
+            timeout = max(0.0, next_state - time.monotonic())
+            r, _, _ = select.select([master], [], [], timeout)
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError as e:
+                    if e.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if discarding:
+                        # The end of an over-long line: discarded whole, answered once.
+                        discarding = False
+                        fake.error(None, -32700, "line too long; discarded")
+                    else:
+                        fake.line(line)
+                if len(buf) > MAX_LINE:
+                    discarding = True
+                    buf = b""
+            now = time.monotonic()
+            fake.tick()
+            if now >= next_state:
+                fake.state()
+                # Absolute deadlines, so the rate does not drift below the period by the time
+                # each loop takes.
+                next_state += fake.period
+                if next_state < now:
+                    next_state = now + fake.period
+            for line in fake.out:
+                try:
+                    os.write(master, line)
+                except BlockingIOError:
+                    # No host reading: drop, and discard the stale backlog so a host that opens
+                    # the port later reads fresh frames.
+                    termios.tcflush(slave, termios.TCIFLUSH)
+                    dropped += 1
+            fake.out.clear()
+            if now >= report:
+                report = now + 5
+                log(f"fake: {fake.cmds} cmds applied (last {fake.applied}), {fake.seq} states, "
+                    f"{fake.errors} errors, {dropped} dropped, watchdog {fake.watchdog}, "
+                    f"torque {fake.torque}, kp {fake.kp}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if args.link:
+            try:
+                os.unlink(args.link)
+            except FileNotFoundError:
+                pass
+
+
+# --------------------------------------------------------------------------------------------
+# check: the host's side
+
+
+BAUDS = {b: getattr(termios, f"B{b}") for b in (9600, 115200, 230400, 460800, 500000, 576000, 921600,
+                                                1000000, 2000000) if hasattr(termios, f"B{b}")}
+
+
+class Link:
+    """A serial port as raw bytes. termios first; pyserial when installed and termios cannot set
+    the speed (macOS has no B1000000, for instance). USB CDC ignores the speed either way."""
+
+    def __init__(self, path: str, baud: int):
+        self.serial = None
+        if baud not in BAUDS:
+            try:
+                import serial  # type: ignore
+            except ImportError:
+                serial = None
+            if serial is not None:
+                self.serial = serial.Serial(path, baud, timeout=0.05)
+                return
+            log(f"check: termios cannot set {baud} baud and pyserial is not installed; "
+                "leaving the port's speed as it is (fine for USB CDC)")
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        if os.isatty(self.fd):
+            tty.setraw(self.fd)
+            if baud in BAUDS:
+                attrs = termios.tcgetattr(self.fd)
+                attrs[4] = attrs[5] = BAUDS[baud]
+                termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcflush(self.fd, termios.TCIOFLUSH)
+
+    def read(self) -> bytes:
+        if self.serial is not None:
+            return self.serial.read(4096)
+        r, _, _ = select.select([self.fd], [], [], 0.05)
+        return os.read(self.fd, 4096) if r else b""
+
+    def write(self, data: bytes):
+        if self.serial is not None:
+            self.serial.write(data)
+            return
+        os.write(self.fd, data)
+
+
+class Host:
+    """Sends requests, and keeps everything heard with the time it arrived (host receive time, the
+    clock the real host measures age by)."""
+
+    def __init__(self, link: Link):
+        self.link = link
+        self.next_id = 0
+        self.cv = threading.Condition()
+        self.states: list[tuple[float, dict]] = []
+        self.answers: list[tuple[float, dict]] = []
+        self.hellos: list[tuple[float, dict]] = []
+        self.garbled = 0
+        self.closed = False
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self):
+        buf = b""
+        while True:
+            try:
+                chunk = self.link.read()
+            except OSError:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                t = time.monotonic()
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    with self.cv:
+                        self.garbled += 1
+                    continue
+                with self.cv:
+                    if isinstance(msg, dict) and "id" in msg:
+                        self.answers.append((t, msg))
+                    elif isinstance(msg, dict) and msg.get("method") == "state":
+                        self.states.append((t, msg.get("params")))
+                    elif isinstance(msg, dict) and msg.get("method") == "hello":
+                        self.hellos.append((t, msg.get("params")))
+                    self.cv.notify_all()
+        with self.cv:
+            self.closed = True
+            self.cv.notify_all()
+
+    def send_raw(self, data: bytes) -> float:
+        self.link.write(data)
+        return time.monotonic()
+
+    def request(self, method: str, params) -> tuple[int, float]:
+        self.next_id += 1
+        rid = self.next_id
+        t = self.send_raw(dumps({"id": rid, "method": method, "params": params}))
+        return rid, t
+
+    def wait(self, pred, timeout: float):
+        deadline = time.monotonic() + timeout
+        with self.cv:
+            while True:
+                hit = pred()
+                if hit is not None:
+                    return hit
+                left = deadline - time.monotonic()
+                if left <= 0 or self.closed:
+                    return None
+                self.cv.wait(left)
+
+    def answer(self, rid, timeout=1.0, after=0.0):
+        def find():
+            for t, a in self.answers:
+                if t >= after and a.get("id") == rid:
+                    return a
+            return None
+        return self.wait(find, timeout)
+
+    def state_after(self, t0: float, pred=lambda s: True, timeout=1.0):
+        def find():
+            for t, s in self.states:
+                if t > t0 and pred(s):
+                    return t, s
+            return None
+        return self.wait(find, timeout)
+
+    def latest(self) -> dict | None:
+        with self.cv:
+            return self.states[-1][1] if self.states else None
+
+    def cmd(self, targets=None, kp=None, torque=None, pwm=None) -> tuple[int, float]:
+        params = {"kp": kp, "torque": torque, "pwm": pwm}
+        if targets is not None:
+            params["targets"] = targets
+        return self.request("cmd", params)
+
+    def stream_cmds(self, seconds: float, targets, torque=None, period=0.02):
+        """A host's tick: the whole desired state every 20 ms. Returns the ids sent."""
+        ids = []
+        end = time.monotonic() + seconds
+        nxt = time.monotonic()
+        while time.monotonic() < end:
+            ids.append(self.cmd(targets=targets, torque=torque)[0])
+            nxt += period
+            time.sleep(max(0.0, nxt - time.monotonic()))
+        return ids
+
+
+def numbers(v, n) -> bool:
+    return (isinstance(v, list) and len(v) == n
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v))
+
+
+def shape_problems(s) -> list[str]:
+    """What `duck-control/src/coproc.rs`'s `StateFrame` would refuse, or misread, in a state."""
+    p = []
+    if not isinstance(s, dict):
+        return ["params is not an object"]
+    if not (isinstance(s.get("seq"), int) and s["seq"] >= 0):
+        p.append("seq missing or not a non-negative integer")
+    for k in ("positions", "velocities"):
+        if not numbers(s.get(k), NUM_JOINTS):
+            p.append(f"{k} is not {NUM_JOINTS} numbers")
+    imu = s.get("imu")
+    if not isinstance(imu, dict):
+        p.append("imu missing")
+    else:
+        for k, n in (("gyro", 3), ("gravity", 3), ("quat", 4)):
+            if not numbers(imu.get(k), n):
+                p.append(f"imu.{k} is not {n} numbers")
+    # Optional members: absent is meaningful to the host, null is a parse failure for some.
+    if "currents_ma" in s and not numbers(s["currents_ma"], NUM_JOINTS):
+        p.append("currents_ma present but not 15 numbers (absent it must be, not null or zeros)")
+    if "imu_ready" in s and not isinstance(s["imu_ready"], bool):
+        p.append("imu_ready present but not a bool")
+    if "applied" in s and not (isinstance(s["applied"], int) and s["applied"] > 0):
+        p.append("applied present but not a positive integer")
+    if "torque" in s and s["torque"] not in (None, True, False):
+        p.append(f"torque {s['torque']!r} is not true/false/null")
+    if "watchdog" in s and s["watchdog"] not in ("ok", "hold", "limp"):
+        p.append(f"watchdog {s['watchdog']!r} is not ok/hold/limp")
+    if "slow" in s:
+        sl = s["slow"]
+        if not (isinstance(sl, dict) and numbers([sl.get("volts")], 1) and numbers(sl.get("temps_c"), NUM_JOINTS)):
+            p.append("slow present but not {volts, temps_c[15]}")
+    if "hw" in s:
+        hw = s["hw"]
+        if not (isinstance(hw, list) and len(hw) == NUM_JOINTS
+                and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 255 for x in hw)):
+            p.append("hw present but not 15 integers 0..255")
+    return p
+
+
+class Report:
+    def __init__(self):
+        self.failed = 0
+
+    def __call__(self, ok: bool, name: str, detail: str = ""):
+        if not ok:
+            self.failed += 1
+        print(f"{'PASS' if ok else 'FAIL'} {name}{': ' + detail if detail else ''}", flush=True)
+        return ok
+
+
+def timed(h: Host, t0: float, step: str, expect_ms: float, period_ms: float, timeout: float):
+    """When, after the last cmd at `t0`, the first state reporting `step` arrived."""
+    hit = h.state_after(t0, lambda s: s.get("watchdog") == step, timeout)
+    return None if hit is None else (hit[0] - t0) * 1000.0
+
+
+def run_check(args) -> int:
+    ok = Report()
+    h = Host(Link(args.port, args.baud))
+    time.sleep(0.1)
+
+    # --- hello (§3.1.1, §3.2.1) -----------------------------------------------------------
+    rid, t = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
+                                 "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
+    a = h.answer(rid, timeout=1.0)
+    ok(a is not None and isinstance(a.get("result"), dict) and isinstance(a["result"].get("protocol"), int),
+       "hello is answered with a result carrying protocol", json.dumps(a) if a else "no answer within 1 s")
+    if a and isinstance(a.get("result"), dict) and a["result"].get("protocol") != PROTOCOL:
+        print(f"NOTE the co-processor speaks protocol {a['result'].get('protocol')}, the host {PROTOCOL}: "
+              "served, not refused (§3.2.1)")
+
+    # --- the stream (§3.3.1, §6.2-3) ------------------------------------------------------
+    t0 = time.monotonic()
+    time.sleep(args.window)
+    with h.cv:
+        window = [(t, s) for t, s in h.states if t > t0]
+    n = len(window)
+    rate = (n - 1) / (window[-1][0] - window[0][0]) if n >= 2 else 0.0
+    ok(rate >= args.min_rate * 0.98, f"state streams at >= {args.min_rate:g} Hz",
+       f"{rate:.1f} Hz over {n} frames")
+    bad = [(i, p) for i, (_, s) in enumerate(window) for p in shape_problems(s)]
+    ok(n > 0 and not bad, "every state has the shape the host parses",
+       f"{len(bad)} problems, first: {bad[0][1]}" if bad else f"{n} frames")
+    seqs = [s.get("seq") for _, s in window]
+    steps = [b - a for a, b in zip(seqs, seqs[1:]) if isinstance(a, int) and isinstance(b, int)]
+    off = [d for d in steps if d != 1]
+    ok(n > 1 and not off, "seq counts up by one per frame",
+       f"{len(off)} steps that were not +1 (repeats {sum(1 for d in off if d == 0)}, "
+       f"backwards {sum(1 for d in off if d < 0)}, gaps {sum(1 for d in off if d > 1)})" if off else
+       f"{seqs[0]}..{seqs[-1]}" if seqs else "")
+    gyros = {json.dumps(s.get("imu", {}).get("gyro")) for _, s in window}
+    ok(len(gyros) > 1, "the gyro is not a frozen block (§3.3.1)", f"{len(gyros)} distinct readings")
+    slows = sum(1 for _, s in window if "slow" in s)
+    ok(slows >= 1, "slow arrives about once a second", f"{slows} in {args.window:g} s")
+    ok("imu_ready" in (window[-1][1] if window else {}), "imu_ready is reported",
+       f"{(window[-1][1] or {}).get('imu_ready')}" if window else "")
+    reports_torque = bool(window) and all("torque" in (s or {}) for _, s in window)
+    ok(reports_torque, "every state reports torque (protocol 2)",
+       f"{(window[-1][1] or {}).get('torque')}" if reports_torque else
+       "absent: a protocol 1 co-processor; the latch can only be checked with --move")
+
+    here = h.latest()
+    if not here or shape_problems(here):
+        print("FAIL no usable state to take a pose from; stopping here")
+        return 1
+    pose = [float(x) for x in here["positions"]]
+
+    # --- applied (§3.1, §3.3.1) ------------------------------------------------------------
+    # torque null: nothing is enabled yet, the targets are where the robot already is.
+    ids, worst = [], 0
+    end = time.monotonic() + 1.0
+    while time.monotonic() < end:
+        rid, _ = h.cmd(targets=pose)
+        if rid % 5 == 0:
+            h.next_id += 1  # a gap: a failed write used an id (§3.1)
+        ids.append(rid)
+        s = h.latest() or {}
+        if isinstance(s.get("applied"), int):
+            worst = max(worst, rid - s["applied"])
+        time.sleep(0.02)
+    last = ids[-1]
+    hit = h.state_after(time.monotonic() - 1.0, lambda s: s.get("applied") == last, timeout=0.2)
+    ok(hit is not None, "applied reaches the last cmd id sent, ids with gaps",
+       f"last id {last}, worst lag {worst} cmds" if hit else f"never saw applied={last}; last state "
+       f"says {(h.latest() or {}).get('applied')}")
+    ok(worst <= 10, "applied never trails the host by more than ten cmds", f"worst {worst}")
+    with h.cv:
+        during = [s.get("watchdog") for t, s in h.states if t > end - 0.9 and t < end]
+    ok(during and all(w == "ok" for w in during), "watchdog is ok while cmds flow",
+       f"{sorted(set(during))}")
+
+    # A smaller id is a newer host, not a stale cmd (§3.5).
+    t = h.send_raw(dumps({"id": 3, "method": "cmd", "params": {"targets": pose, "kp": None,
+                                                                "torque": None, "pwm": None}}))
+    ok(h.state_after(t, lambda s: s.get("applied") == 3, timeout=0.2) is not None,
+       "a smaller id (a new host) is applied, not ignored")
+
+    # --- errors (§3.4, §6.7) ----------------------------------------------------------------
+    def code_of(a):
+        return (a or {}).get("error", {}).get("code") if isinstance((a or {}).get("error"), dict) else None
+
+    rid, t = h.request("no_such_method", {})
+    a = h.answer(rid)
+    ok(code_of(a) == -32601, "an unknown method is answered -32601 with its id", json.dumps(a))
+
+    before = (h.latest() or {}).get("applied")
+    rid, t = h.cmd(targets=pose[:-1])
+    a = h.answer(rid)
+    ok(code_of(a) == -32602, "a cmd with 14 targets is answered -32602", json.dumps(a))
+    s = h.state_after(t + 0.03, timeout=0.2)
+    ok(s is not None and s[1].get("applied") == before, "a refused cmd is not applied",
+       f"applied {s[1].get('applied') if s else None}, before {before}")
+
+    rid, t = h.request("cmd", {"kp": "high"})
+    ok(code_of(h.answer(rid)) == -32602, "a cmd with a non-integer kp is answered -32602")
+
+    rid, t = h.request("reboot", {"servo": 99})
+    a = h.answer(rid)
+    ok(code_of(a) == -32602, "a reboot of an unknown servo is answered -32602", json.dumps(a))
+
+    t = h.send_raw(dumps({"id": h.next_id + 1, "params": {}}))
+    h.next_id += 1
+    a = h.answer(h.next_id, after=t)
+    ok(code_of(a) == -32600, "a request without a method is answered -32600", json.dumps(a))
+
+    t = h.send_raw(b"{not json\n")
+    a = h.wait(lambda: next((x for tt, x in h.answers if tt >= t and x.get("id") is None), None), 0.5)
+    ok(code_of(a) == -32700, "a line that is not JSON is answered -32700", json.dumps(a))
+
+    t = h.send_raw(b"{\"pad\":\"" + b"x" * (4 * MAX_LINE) + b"\"}\n")
+    rid, _ = h.request("no_such_method", {})
+    ok(code_of(h.answer(rid)) == -32601, "an over-long line costs one line: the next is served")
+    ok(h.state_after(time.monotonic(), timeout=0.2) is not None, "the stream carries on after bad lines")
+
+    # --- the watchdog (§5) -----------------------------------------------------------------
+    if args.skip_watchdog:
+        print("SKIP watchdog checks (--skip-watchdog)")
+        return finish(ok, h)
+    period_ms = 1000.0 / max(rate, 1.0)
+    pose = [float(x) for x in (h.latest() or {"positions": pose})["positions"]]
+
+    def time_steps(hold_ms, limp_ms, label):
+        h.stream_cmds(0.4, pose, torque=True)
+        _, t_last = h.cmd(targets=pose, torque=True)
+        dt_hold = timed(h, t_last, "hold", hold_ms, period_ms, hold_ms / 1000 + 1.0)
+        dt_limp = timed(h, t_last, "limp", limp_ms, period_ms, limp_ms / 1000 + 1.0)
+        slack = period_ms + args.slack_ms
+        ok(dt_hold is not None and hold_ms - 5 <= dt_hold <= hold_ms + slack,
+           f"hold {label} after the last cmd", f"{dt_hold:.0f} ms (want {hold_ms}..{hold_ms + slack:.0f})"
+           if dt_hold is not None else "never reported hold")
+        ok(dt_limp is not None and limp_ms - 5 <= dt_limp <= limp_ms + slack,
+           f"limp {label} after the last cmd", f"{dt_limp:.0f} ms (want {limp_ms}..{limp_ms + slack:.0f})"
+           if dt_limp is not None else "never reported limp")
+
+    time_steps(DEFAULT_HOLD_MS, DEFAULT_LIMP_MS, "at the default 100 ms / 2 s")
+
+    # The durations hello gives are the ones used (§3.1.1): not the firmware's own.
+    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
+                                 "watchdog_hold_ms": 150, "watchdog_limp_ms": 800})
+    ok(h.answer(rid) is not None and "result" in h.answer(rid), "a hello with other durations is accepted")
+    time_steps(150, 800, "at hello's 150 ms / 800 ms")
+    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
+                                 "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
+    h.answer(rid)
+
+    # The latch (§5): after limp, torque stays off until a cmd says true. Read from `torque`, with
+    # targets at the pose the robot is in, so a real robot is checked without being moved. With
+    # --move, the same steps aim joint 0 a little away as well, and the joint is a second witness:
+    # a limp joint stays, a stiff one follows.
+    s = h.latest() or {}
+    pose = [float(x) for x in s.get("positions", pose)]
+    ok(s.get("torque") is False, "after limp, state reports torque false", f"torque {s.get('torque')!r}")
+    aim = list(pose)
+    if args.move:
+        aim[0] = pose[0] + (args.nudge if pose[0] + args.nudge <= math.pi else -args.nudge)
+
+    def step(seconds, torque):
+        """Stream cmds, then the first state that has applied the last of them."""
+        t0 = time.monotonic()
+        last = h.stream_cmds(seconds, aim, torque=torque)[-1]
+        hit = h.state_after(t0, lambda s: s.get("applied") == last, timeout=0.2)
+        s = hit[1] if hit else (h.latest() or {})
+        return s, abs(float(s.get("positions", pose)[0]) - pose[0])
+
+    s, moved = step(0.5, None)
+    ok(s.get("watchdog") == "ok", "a cmd after limp returns the watchdog to ok", f"{s.get('watchdog')}")
+    ok(s.get("torque") is False, "after limp, a cmd with torque null leaves torque off",
+       f"torque {s.get('torque')!r}")
+    if args.move:
+        ok(moved < args.nudge / 2, "--move: and joint 0 stays put",
+           f"joint 0 moved {moved:.3f} rad toward a target {args.nudge} rad away")
+    s, moved = step(0.3, False)
+    ok(s.get("torque") is False, "torque false keeps it off", f"torque {s.get('torque')!r}")
+    if args.move:
+        ok(moved < args.nudge / 2, "--move: and joint 0 stays put", f"joint 0 moved {moved:.3f} rad")
+    s, moved = step(0.6, True)
+    ok(s.get("torque") is True, "torque true brings it back", f"torque {s.get('torque')!r}")
+    if args.move:
+        ok(moved >= args.nudge / 2, "--move: and joint 0 follows its target",
+           f"joint 0 moved {moved:.3f} rad of {args.nudge}")
+    # Leave it limp, which is where the watchdog would leave it anyway.
+    h.cmd(targets=pose, torque=False)
+    return finish(ok, h)
+
+
+def finish(ok: Report, h: Host) -> int:
+    if h.hellos:
+        print(f"NOTE heard {len(h.hellos)} unprompted hello(s) during the run: the co-processor started or restarted")
+    if h.garbled:
+        print(f"NOTE {h.garbled} lines from the co-processor were not JSON")
+    print(f"{'FAILED' if ok.failed else 'PASSED'}: {ok.failed} check(s) failed")
+    return 1 if ok.failed else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="mode", required=True)
+    f = sub.add_parser("fake", help="a fake co-processor on a pty; prints the pty's path")
+    f.add_argument("--link", help="also make this path a symlink to the pty")
+    f.add_argument("--rate", type=float, default=50.0, help="state frames a second (default 50)")
+    c = sub.add_parser("check", help="check a co-processor against the protocol")
+    c.add_argument("--port", help="the co-processor's serial port; omitted, a fake is started and checked")
+    c.add_argument("--baud", type=int, default=1_000_000, help="serial speed (USB CDC ignores it)")
+    c.add_argument("--min-rate", type=float, default=50.0, help="minimum state rate, Hz (§3.3.1: 50)")
+    c.add_argument("--window", type=float, default=2.0, help="seconds of stream to measure")
+    c.add_argument("--slack-ms", type=float, default=40.0,
+                   help="watchdog timing tolerance beyond one state period, for the link's latency")
+    c.add_argument("--move", action="store_true",
+                   help="also check the latch by moving joint 0 (put a real robot on a stand)")
+    c.add_argument("--nudge", type=float, default=0.05, help="rad joint 0 is moved by --move")
+    c.add_argument("--skip-watchdog", action="store_true", help="skip the checks that enable torque")
+    args = ap.parse_args()
+
+    if args.mode == "fake":
+        run_fake(args)
+        return 0
+    if args.port:
+        return run_check(args)
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "fake"], stdout=subprocess.PIPE,
+                            text=True)
+    try:
+        args.port = proc.stdout.readline().strip()
+        print(f"checking a fake co-processor at {args.port}", flush=True)
+        return run_check(args)
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

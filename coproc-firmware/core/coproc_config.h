@@ -1,0 +1,78 @@
+// The numbers the co-processor shares with the host, and how ArduinoJson is built for it.
+//
+// `docs/design/coproc.md` owns what these mean; `duck-control/src/coproc.rs` holds the host's
+// copies. A number here that disagrees with either is a bug here.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+// ArduinoJson, configured once for every build of the core so the host tests exercise the same
+// number handling the board runs. Must come before any include of ArduinoJson.h, which is why the
+// core includes it only through `coproc_json.h`.
+//
+// float, not double: the Cortex-M4F has a single-precision FPU and radians need no more than seven
+// digits. 64-bit integers: request ids are the host's u64, echoed back exactly.
+#define ARDUINOJSON_USE_DOUBLE 0
+#define ARDUINOJSON_USE_LONG_LONG 1
+// The core knows no Arduino and no iostream; the sketch hands it bytes.
+#define ARDUINOJSON_ENABLE_ARDUINO_STRING 0
+#define ARDUINOJSON_ENABLE_ARDUINO_STREAM 0
+#define ARDUINOJSON_ENABLE_ARDUINO_PRINT 0
+#define ARDUINOJSON_ENABLE_PROGMEM 0
+#define ARDUINOJSON_ENABLE_STD_STRING 0
+#define ARDUINOJSON_ENABLE_STD_STREAM 0
+// Nothing the host sends needs \u escapes decoded.
+#define ARDUINOJSON_DECODE_UNICODE 0
+// Shrinking reallocates after every parse; the arena is reset per line anyway.
+#define ARDUINOJSON_AUTO_SHRINK 0
+// Pools of 64 slots (512 bytes on the board, 1 KB on a 64-bit host) rather than the default 128 or
+// 256: the arena is small, and the default's first pool alone would be a third of it on the host.
+#define ARDUINOJSON_POOL_CAPACITY 64
+// NaN and infinity are written as `null`, which the host refuses to parse as a number: a joint that
+// cannot be measured becomes a dropped frame (a stale read) instead of a made-up angle.
+#define ARDUINOJSON_ENABLE_NAN 0
+#define ARDUINOJSON_ENABLE_INFINITY 0
+
+namespace coproc {
+
+// The wire version (`coproc::PROTOCOL` on the host). 2 added `torque` to `state`.
+constexpr uint32_t PROTOCOL = 2;
+
+// Joints in `duck_ipc_proto::JOINT_NAMES` order; every array on the wire has this many.
+constexpr size_t NUM_JOINTS = 15;
+
+// `duck_ipc_proto::JOINT_IDS`: what `reboot`'s `servo` names. The bus driver maps these to its own
+// servos' IDs; the core only needs them to find the joint and to refuse an unknown one.
+constexpr uint8_t JOINT_IDS[NUM_JOINTS] = {
+    20, 21, 22, 23, 24,  // left leg
+    30, 31, 32, 33, 34,  // neck, head, mouth
+    10, 11, 12, 13, 14,  // right leg
+};
+
+// The watchdog before any `hello` has said otherwise: the host's WATCHDOG_HOLD and WATCHDOG_LIMP.
+constexpr uint32_t DEFAULT_WATCHDOG_HOLD_MS = 100;
+constexpr uint32_t DEFAULT_WATCHDOG_LIMP_MS = 2000;
+
+// `model::GOAL_PWM_MAX`: the duty-cycle cap's full scale.
+constexpr uint16_t GOAL_PWM_MAX = 885;
+
+// The longest request line accepted. The longest the host sends is a `cmd` with fifteen targets at
+// serde's full f64 precision (~25 characters each), about 500 bytes; twice that leaves room for a
+// newer host's extra members without letting a stream of garbage grow without bound.
+constexpr size_t MAX_LINE = 1024;
+
+// Room for the longest line the core writes: a `state` with every optional member, every number at
+// its longest. `test_state_json` checks the worst case fits.
+constexpr size_t MAX_OUT_LINE = 2048;
+
+// The fixed arena ArduinoJson allocates from, so nothing touches the heap per line. One request
+// document and one answer document are alive at once at most; `test_memory` measures the high
+// water mark of the worst case on the build it runs on. Overridable only so a test build can
+// exhaust it on purpose.
+#ifndef COPROC_JSON_ARENA_BYTES
+#define COPROC_JSON_ARENA_BYTES (8 * 1024)
+#endif
+constexpr size_t JSON_ARENA_BYTES = COPROC_JSON_ARENA_BYTES;
+
+}  // namespace coproc

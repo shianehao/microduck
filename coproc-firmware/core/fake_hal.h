@@ -1,0 +1,155 @@
+// A body made of nothing, behind the core's interfaces.
+//
+// For the host tests, the pty simulator, and the sketch until the Feetech and BMI270 drivers
+// exist — so the protocol can be brought up on the board, and checked with `coproc_tool.py check`,
+// before a single servo is wired. Header-only and allocation-free for that last reason.
+#pragma once
+
+#include <string.h>
+
+#include "coproc_hal.h"
+
+namespace coproc {
+
+class FakeClock : public Clock {
+ public:
+  uint32_t nowMs() override { return now; }
+  uint32_t now = 0;
+};
+
+// Servos that are where they were told, instantly, while torque is on; that stay put while it is
+// off. Records what it was asked so tests can check the core's bus traffic.
+class FakeBus : public Bus {
+ public:
+  FakeBus() {
+    for (size_t i = 0; i < NUM_JOINTS; ++i) {
+      temps_c[i] = 30.0f;
+    }
+  }
+
+  BusStatus readJoints(JointSample& out) override {
+    note(false);
+    ++reads;
+    if (failReads) return BusStatus::Error;
+    memcpy(out.positions, positions, sizeof positions);
+    memset(out.velocities, 0, sizeof out.velocities);
+    out.hasCurrents = measuresLoad;
+    for (size_t i = 0; i < NUM_JOINTS; ++i) out.currents_ma[i] = torqueOn ? 40.0f : 0.0f;
+    return BusStatus::Ok;
+  }
+
+  BusStatus readSlow(SlowSample& out) override {
+    note(false);
+    out.volts = volts;
+    memcpy(out.temps_c, temps_c, sizeof temps_c);
+    out.hasHw = reportsHw;
+    memcpy(out.hw, hw, sizeof hw);
+    return BusStatus::Ok;
+  }
+
+  BusStatus writeGoals(const float goals[NUM_JOINTS]) override {
+    note(false);
+    ++goalWrites;
+    if (failWrites) return BusStatus::Error;
+    memcpy(lastGoals, goals, sizeof lastGoals);
+    if (torqueOn) {
+      memcpy(positions, goals, sizeof positions);
+    } else {
+      // Allowed only as the step just before torque on; `contractBreaches` says if it was not.
+      goalsWhileOff = true;
+    }
+    return BusStatus::Ok;
+  }
+
+  BusStatus setGain(uint16_t value) override {
+    note(false);
+    ++gainWrites;
+    if (failWrites) return BusStatus::Error;
+    kp = value;
+    return BusStatus::Ok;
+  }
+
+  BusStatus setTorque(bool on) override {
+    note(on);
+    ++torqueWrites;
+    if (failWrites) return BusStatus::Error;
+    if (on && !torqueOn) memcpy(positions, lastGoals, sizeof positions);
+    torqueOn = on;
+    return BusStatus::Ok;
+  }
+
+  BusStatus setPwmLimit(uint16_t value) override {
+    note(false);
+    ++pwmWrites;
+    if (failWrites) return BusStatus::Error;
+    pwm = value;
+    return BusStatus::Ok;
+  }
+
+  BusStatus reboot(size_t joint) override {
+    note(false);
+    if (rebootStatus != BusStatus::Ok) return rebootStatus;
+    lastReboot = static_cast<int>(joint);
+    ++reboots;
+    // A rebooted servo comes back limp with its RAM at defaults; modelled for the whole bus,
+    // which is the case the core must handle anyway.
+    torqueOn = false;
+    return BusStatus::Ok;
+  }
+
+  // writeGoals while torque was off, not immediately followed by torque on.
+  uint32_t contractBreaches() const { return breaches + (goalsWhileOff ? 1 : 0); }
+
+  // State, public so tests and the simulator can set and read it.
+  float positions[NUM_JOINTS] = {};
+  float lastGoals[NUM_JOINTS] = {};
+  float temps_c[NUM_JOINTS];
+  uint8_t hw[NUM_JOINTS] = {};
+  float volts = 7.6f;
+  bool torqueOn = false;
+  bool measuresLoad = true;
+  bool reportsHw = true;
+  bool failReads = false;
+  bool failWrites = false;
+  BusStatus rebootStatus = BusStatus::Ok;
+  uint16_t kp = 0;
+  uint16_t pwm = 0;
+  int lastReboot = -1;
+  uint32_t reads = 0, goalWrites = 0, gainWrites = 0, torqueWrites = 0, pwmWrites = 0,
+           reboots = 0;
+
+ private:
+  void note(bool torqueOnNext) {
+    if (goalsWhileOff && !torqueOnNext) ++breaches;
+    goalsWhileOff = false;
+  }
+  bool goalsWhileOff = false;
+  uint32_t breaches = 0;
+};
+
+// An upright, motionless trunk. The gyro carries a counter in its last digit so it is never a
+// constant block: a frozen gyro is how the host notices a stopped sampler.
+class FakeImu : public Imu {
+ public:
+  bool read(ImuSample& out) override {
+    if (fail) return false;
+    ++n;
+    out.gyro[0] = 0.0f;
+    out.gyro[1] = 0.0f;
+    out.gyro[2] = static_cast<float>(n % 8) * 1e-4f;
+    out.gravity[0] = 0.0f;
+    out.gravity[1] = 0.0f;
+    out.gravity[2] = -1.0f;
+    out.quat[0] = 1.0f;
+    out.quat[1] = 0.0f;
+    out.quat[2] = 0.0f;
+    out.quat[3] = 0.0f;
+    out.ready = ready;
+    return true;
+  }
+  bool ready = true;
+  bool fail = false;
+  uint32_t n = 0;
+};
+
+}  // namespace coproc

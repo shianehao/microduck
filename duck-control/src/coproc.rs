@@ -13,6 +13,8 @@
 //!
 //! * The co-processor *streams* a `state` notification at its own cadence. A thread of its own
 //!   parses the stream and keeps the newest; [`RobotIo::read`] takes that and returns at once.
+//!   The one exception is the first read of a link, which may wait [`FIRST_STATE_WAIT`] for the
+//!   stream to start, so a host that has just said `hello` is not told "no state yet".
 //! * [`RobotIo::write`] sends a `cmd` request and returns.
 //!
 //! What makes the second safe is that a `cmd` is **the whole desired state** — targets, gain,
@@ -26,6 +28,8 @@
 //! last applied (`applied`). So the host can know a command has landed without ever waiting for
 //! it: a co-processor falling behind shows as a growing gap between the last `id` sent and the
 //! last `applied`, which is logged; an `error` answer is logged with the method it refused.
+//! Every `state` also says whether torque is on (`torque`), so a co-processor that applied a
+//! torque change and did not get it onto the bus is noticed without moving a joint.
 //!
 //! The cost of not waiting is that the loop no longer knows a sample's age by construction. So the
 //! age is measured — host receive time, not the co-processor's clock — and a sample older than
@@ -52,7 +56,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -64,7 +68,9 @@ use crate::model::NUM_JOINTS;
 
 /// The wire version. Sent in `hello` both ways; a mismatch is logged, not refused — the frames are
 /// named JSON, so a field that really changed fails to parse on its own and says which.
-pub const PROTOCOL: u32 = 1;
+///
+/// 2 added `torque` to `state`. A co-processor on 1 omits it, which reads as unknown.
+pub const PROTOCOL: u32 = 2;
 
 /// Default serial speed. The co-processor's side of the link is its own; 1 Mbps is what a UART
 /// between two 3.3 V parts carries comfortably, and USB CDC ignores it.
@@ -83,6 +89,15 @@ pub const WATCHDOG_HOLD: Duration = Duration::from_millis(100);
 /// host that is restarting `robotd`; short enough that a robot whose host has died is not left
 /// stiff and hot.
 pub const WATCHDOG_LIMP: Duration = Duration::from_secs(2);
+
+/// How long the first [`RobotIo::read`] on a new link may wait for the first `state`, counted from
+/// `hello`. Once per link, never in steady state: a stream that has simply not arrived yet is not
+/// a co-processor that is absent, and the caller's answer to "no state yet" is a retry seconds
+/// away (`robotd`'s startup interval is a second, sized for an unpowered Dynamixel bus) — longer
+/// than [`WATCHDOG_HOLD`], so without this every start held for that second before the first `cmd`.
+/// Five periods of the firmware's 100 Hz, two and a half of the 50 Hz it owes; half of
+/// [`WATCHDOG_HOLD`], so a full wait still leaves a `cmd` time to land before the hold.
+pub const FIRST_STATE_WAIT: Duration = Duration::from_millis(50);
 
 /// How far `applied` may trail the last `cmd` sent before it is worth saying: ten commands is two
 /// hundred milliseconds of the co-processor not keeping up.
@@ -142,6 +157,10 @@ struct StateFrame {
     /// Latched hardware error bits per joint, when the co-processor reports them.
     #[serde(default)]
     hw: Option<[u8; NUM_JOINTS]>,
+    /// Whether torque is on. `null` is the co-processor not knowing (its boot state), and absent
+    /// is a protocol 1 co-processor that does not say: both read as unknown.
+    #[serde(default)]
+    torque: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +188,8 @@ struct Latest {
     applied: Option<u64>,
     /// The last watchdog step it reported, for logging transitions.
     watchdog: Option<String>,
+    /// Torque as the last `state` reported it; `None` is unknown.
+    torque: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +205,8 @@ struct Stamped {
 #[derive(Default)]
 struct Shared {
     latest: Mutex<Latest>,
+    /// Signalled when a `state` arrives or the link dies, for [`FIRST_STATE_WAIT`] only.
+    arrived: Condvar,
     /// The link is down: the stream ended or failed. Cleared by a reconnect.
     dead: AtomicBool,
     /// Lines that would not parse, since startup.
@@ -217,6 +240,9 @@ pub struct CoprocIo {
     next_id: u64,
     /// The `id` of the last `cmd` sent, to measure how far `applied` trails it.
     last_cmd: Option<u64>,
+    /// The desired torque and the `id` of the first `cmd` that carried it: once `applied` reaches
+    /// that id, the reported torque should agree.
+    torque_sent: Option<(bool, u64)>,
     max_age: Duration,
     /// The last sequence number `read` returned, for staleness.
     last_seq: Option<u64>,
@@ -225,8 +251,13 @@ pub struct CoprocIo {
     load: bool,
     /// Whether the current lag has already been reported, so a long one is said once.
     lagging: bool,
+    /// Whether the current torque disagreement has already been reported, likewise.
+    torque_disagrees: bool,
     /// Reported once rather than every tick a disconnected loop runs.
     complained: bool,
+    /// Until when the first read on this link may wait for the first `state` — see
+    /// [`FIRST_STATE_WAIT`]. Set by `hello`, cleared by the first read, so no later read waits.
+    first_state_by: Option<Instant>,
 }
 
 impl CoprocIo {
@@ -257,13 +288,16 @@ impl CoprocIo {
             desired: Desired::default(),
             next_id: 0,
             last_cmd: None,
+            torque_sent: None,
             max_age: DEFAULT_MAX_AGE,
             last_seq: None,
             stale: ImuStale::default(),
             imu_ready: false,
             load: false,
             lagging: false,
+            torque_disagrees: false,
             complained: false,
+            first_state_by: None,
         }
     }
 
@@ -280,6 +314,11 @@ impl CoprocIo {
     /// The `id` of the last `cmd` the co-processor reported applying.
     pub fn applied(&self) -> Option<u64> {
         self.lock().applied
+    }
+
+    /// Torque as the co-processor last reported it; `None` is unknown.
+    pub fn reported_torque(&self) -> Option<bool> {
+        self.lock().torque
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Latest> {
@@ -306,6 +345,7 @@ impl CoprocIo {
         self.tx = Some(tx);
         self.last_seq = None;
         self.last_cmd = None;
+        self.first_state_by = Some(Instant::now() + FIRST_STATE_WAIT);
         let hello = json!({
             "protocol": PROTOCOL,
             "joints": NUM_JOINTS,
@@ -334,6 +374,13 @@ impl CoprocIo {
             .timeout(Duration::from_millis(5))
             .open()
             .map_err(|e| self.complain(IoError::Bus(format!("co-processor at {path}: {e}"))))?;
+        // Whatever the co-processor streamed before this host opened the port is from before it
+        // started — a pty holds it until someone reads — and reading it would hand the loop an old
+        // frame stamped as new. Not covered by the tests: their socket pair is not a serial port.
+        // A port that cannot be cleared still works, so it only costs a warning.
+        if let Err(error) = port.clear(serialport::ClearBuffer::Input) {
+            tracing::warn!(%path, %error, "cannot flush the co-processor's input; opening anyway");
+        }
         let rx = port
             .try_clone()
             .map_err(|e| self.complain(IoError::Bus(format!("co-processor at {path}: {e}"))))?;
@@ -341,6 +388,25 @@ impl CoprocIo {
         self.complained = false;
         self.attach(Box::new(Port(rx)), Box::new(Port(port)));
         Ok(())
+    }
+
+    /// The newest state, waiting for the first one only on the first read of a link, and only
+    /// until [`FIRST_STATE_WAIT`] after `hello`. Every other call returns at once.
+    fn newest(&mut self) -> Option<Stamped> {
+        let deadline = self.first_state_by.take();
+        let latest = self.lock();
+        let Some(deadline) = deadline else {
+            return latest.state;
+        };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let (latest, _) = self
+            .shared
+            .arrived
+            .wait_timeout_while(latest, wait, |latest| {
+                latest.state.is_none() && !self.shared.dead.load(Ordering::Relaxed)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.state
     }
 
     fn complain(&mut self, error: IoError) -> IoError {
@@ -393,6 +459,11 @@ impl CoprocIo {
         }
         let id = self.request("cmd", params)?;
         self.last_cmd = Some(id);
+        if let Some(want) = desired.torque
+            && self.torque_sent.map(|(sent, _)| sent) != Some(want)
+        {
+            self.torque_sent = Some((want, id));
+        }
         Ok(())
     }
 
@@ -417,6 +488,37 @@ impl CoprocIo {
                 applied,
                 "the co-processor has caught up with commands"
             );
+        }
+    }
+
+    /// Say so once when the co-processor has applied a torque it does not report, and once when
+    /// the two agree again. Nothing until the `cmd` that carried the torque has been applied —
+    /// before that the old torque is the right answer — and nothing while torque is unknown.
+    fn check_torque(&mut self) {
+        let Some((want, since)) = self.torque_sent else {
+            return;
+        };
+        let (applied, reported) = {
+            let latest = self.lock();
+            (latest.applied, latest.torque)
+        };
+        let (Some(applied), Some(reported)) = (applied, reported) else {
+            return;
+        };
+        if applied < since {
+            return;
+        }
+        if reported != want && !self.torque_disagrees {
+            self.torque_disagrees = true;
+            tracing::warn!(
+                want,
+                reported,
+                applied,
+                "the co-processor applied a torque it does not report"
+            );
+        } else if reported == want && self.torque_disagrees {
+            self.torque_disagrees = false;
+            tracing::info!(want, reported, "the co-processor's torque agrees again");
         }
     }
 }
@@ -465,6 +567,12 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
         }
     }
     shared.dead.store(true, Ordering::Relaxed);
+    // Under the lock, so a first read checking `dead` cannot miss it and wait out its time.
+    let _latest = shared
+        .latest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    shared.arrived.notify_all();
 }
 
 fn garbled(shared: &Shared, error: &dyn std::fmt::Display) {
@@ -484,20 +592,27 @@ fn take(line: &str, shared: &Shared) {
         Err(error) => return garbled(shared, &error),
     };
 
+    // An error is an answer whatever its `id`: a parse error, or a request with no usable id, is
+    // answered with `"id":null` (JSON-RPC's convention), which would otherwise read as a
+    // notification and be dropped unlogged.
+    if let Some(error) = incoming.error {
+        let n = shared.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                // Recorded only when there is one.
+                id = incoming.id,
+                code = error.code,
+                message = %error.message,
+                refused = n,
+                "the co-processor refused a request"
+            );
+        }
+        return;
+    }
+
     // An answer to one of our requests.
-    if let Some(id) = incoming.id {
-        if let Some(error) = incoming.error {
-            let n = shared.refused.fetch_add(1, Ordering::Relaxed) + 1;
-            if n == 1 || n.is_power_of_two() {
-                tracing::warn!(
-                    id,
-                    code = error.code,
-                    message = %error.message,
-                    refused = n,
-                    "the co-processor refused a request"
-                );
-            }
-        } else if let Some(result) = incoming.result {
+    if incoming.id.is_some() {
+        if let Some(result) = incoming.result {
             // The only answer with content the host keeps is hello's.
             if let Ok(hello) = serde_json::from_value::<HelloParams>(result) {
                 hello_from(hello.protocol, shared, "answered hello");
@@ -554,6 +669,7 @@ fn take_state(state: StateFrame, shared: &Shared) {
         watchdog,
         slow,
         hw,
+        torque,
     } = state;
     let mut latest = shared
         .latest
@@ -595,13 +711,16 @@ fn take_state(state: StateFrame, shared: &Shared) {
     if hw.is_some() {
         latest.hw = hw;
     }
+    latest.torque = torque;
+    shared.arrived.notify_all();
 }
 
 impl RobotIo for CoprocIo {
-    /// The newest state, without waiting for one.
+    /// The newest state, without waiting for one — except the first read of a link, which may wait
+    /// up to [`FIRST_STATE_WAIT`] after `hello` for the stream to start.
     fn read(&mut self) -> Result<Sensors> {
         self.ensure_link()?;
-        let Some(state) = self.lock().state else {
+        let Some(state) = self.newest() else {
             return Err(IoError::Bus("no state from the co-processor yet".into()));
         };
         let age = state.at.elapsed();
@@ -624,6 +743,7 @@ impl RobotIo for CoprocIo {
         self.imu_ready = state.imu_ready;
         self.load = state.load;
         self.check_lag();
+        self.check_torque();
         Ok(state.sensors)
     }
 
@@ -752,6 +872,79 @@ mod tests {
         assert!(io.read().is_err());
     }
 
+    /// **The startup hold.** The first read of a link came straight after `hello`, before the
+    /// stream had started, and failed with "no state yet"; `robotd` then slept its one-second
+    /// startup retry before its first `cmd`, so the co-processor held for that second on every
+    /// start — with torque on, a restarted host left a standing robot frozen for it. A co-processor
+    /// that streams a few milliseconds after `hello` must be read on the first try.
+    #[test]
+    fn a_stream_that_starts_just_after_hello_is_read_on_the_first_try() {
+        let (mut io, mut mcu, mut heard) = pair();
+        let coproc = std::thread::spawn(move || {
+            next_line(&mut heard); // hello
+            std::thread::sleep(Duration::from_millis(5));
+            mcu.write_all(state(1, 0.3).as_bytes()).unwrap();
+            mcu
+        });
+        let started = Instant::now();
+        let sensors = io
+            .read()
+            .expect("the first read waits for the stream to start");
+        assert_eq!(sensors.positions[0], 0.3);
+        assert!(started.elapsed() < WATCHDOG_HOLD);
+        drop(coproc.join());
+    }
+
+    /// The wait is once per link. A read that blocked whenever no fresh state was there would
+    /// stall every tick of a silent co-processor, and steady-state reads must never wait.
+    #[test]
+    fn only_the_first_read_of_a_link_waits_for_the_stream() {
+        let (mut io, _mcu, _heard) = pair();
+        let started = Instant::now();
+        assert!(
+            io.read().is_err(),
+            "a stream that never starts is still a failed read"
+        );
+        let first = started.elapsed();
+        assert!(
+            first >= FIRST_STATE_WAIT / 2,
+            "the first read waited {first:?}"
+        );
+        assert!(
+            first < FIRST_STATE_WAIT * 4,
+            "and no longer than its bound: {first:?}"
+        );
+        let again = Instant::now();
+        for _ in 0..10 {
+            assert!(io.read().is_err());
+        }
+        assert!(
+            again.elapsed() < FIRST_STATE_WAIT / 2,
+            "later reads return at once: ten took {:?}",
+            again.elapsed()
+        );
+    }
+
+    /// A link that closes during the first read's wait ends the wait, rather than costing the
+    /// loop the whole bound before it learns the link is gone.
+    #[test]
+    fn a_link_that_closes_ends_the_first_wait() {
+        let (mut io, mcu, _heard) = pair();
+        // Closed once the read is waiting, not before: a link already dead fails without one.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            mcu.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let started = Instant::now();
+        assert!(io.read().is_err());
+        closer.join().unwrap();
+        assert!(
+            started.elapsed() < FIRST_STATE_WAIT * 3 / 4,
+            "waited {:?} on a closed link",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn a_read_returns_the_newest_streamed_state() {
         let (mut io, mut mcu, _heard) = pair();
@@ -842,14 +1035,104 @@ mod tests {
         assert_eq!(io.lock().protocol, Some(1));
     }
 
+    /// JSON-RPC answers a parse error, and a request with no usable id, with `"id":null`. Read as
+    /// a notification, those errors were dropped and never logged; and one with no `id` at all is
+    /// still an answer, not something to ignore.
+    #[test]
+    fn an_error_without_a_usable_id_is_still_counted() {
+        let (mut io, mut mcu, _heard) = pair();
+        mcu.write_all(b"{\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n")
+            .unwrap();
+        mcu.write_all(b"{\"error\":{\"code\":-32600,\"message\":\"no method\"}}\n")
+            .unwrap();
+        mcu.write_all(state(1, 0.5).as_bytes()).unwrap();
+        assert_eq!(settle(&mut io).expect("a state").positions[0], 0.5);
+        assert_eq!(io.shared.refused.load(Ordering::Relaxed), 2);
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 0);
+    }
+
+    /// A version skew is logged and served: a co-processor on protocol 1 restarting, here.
     #[test]
     fn an_unprompted_hello_is_a_restarted_coprocessor_not_an_error() {
         let (mut io, mut mcu, _heard) = pair();
-        mcu.write_all(b"{\"method\":\"hello\",\"params\":{\"protocol\":2}}\n")
+        mcu.write_all(b"{\"method\":\"hello\",\"params\":{\"protocol\":1}}\n")
             .unwrap();
         mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
         settle(&mut io).expect("served despite the version");
-        assert_eq!(io.lock().protocol, Some(2));
+        assert_eq!(io.lock().protocol, Some(1));
+    }
+
+    /// Protocol 2's `torque`, and a protocol 1 co-processor that leaves it out: absent must read
+    /// as unknown, not refuse the frame (a skew is served) and not as "off".
+    #[test]
+    fn the_reported_torque_is_kept_and_absent_or_null_is_unknown() {
+        let (mut io, mut mcu, _heard) = pair();
+        mcu.write_all(state_with(1, 0.0, r#","torque":true"#).as_bytes())
+            .unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.reported_torque() == Some(true)));
+        mcu.write_all(state_with(2, 0.0, r#","torque":null"#).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.reported_torque().is_none()));
+        mcu.write_all(state_with(3, 0.0, r#","torque":false"#).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.reported_torque() == Some(false)));
+        mcu.write_all(state(4, 0.7).as_bytes()).unwrap();
+        assert!(eventually(|| io
+            .read()
+            .is_ok_and(|s| s.positions[0] == 0.7)));
+        assert_eq!(
+            io.reported_torque(),
+            None,
+            "absent is unknown, not the last value"
+        );
+    }
+
+    /// A torque the co-processor applied but does not report is a robot that is not as enabled
+    /// as `robotd` thinks — noticed without moving a joint. Not before the `cmd` that carried it
+    /// is applied (until then the old torque is correct), and cleared when the two agree.
+    #[test]
+    fn a_torque_that_disagrees_with_the_applied_cmd_is_noticed() {
+        let (mut io, mut mcu, mut heard) = pair();
+        next_line(&mut heard); // hello
+        io.set_torque(false).expect("sent");
+        let off = next_line(&mut heard)["id"].as_u64().unwrap();
+        io.set_torque(true).expect("sent");
+        let on = next_line(&mut heard)["id"].as_u64().unwrap();
+
+        // `on` not applied yet: torque still off is the right answer.
+        mcu.write_all(
+            state_with(1, 0.0, &format!(r#","applied":{off},"torque":false"#)).as_bytes(),
+        )
+        .unwrap();
+        assert!(eventually(|| io.read().is_ok() && io.applied() == Some(off)));
+        assert!(!io.torque_disagrees);
+
+        // Applied, and torque unknown: no judgement.
+        mcu.write_all(state_with(2, 0.0, &format!(r#","applied":{on},"torque":null"#)).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.read().is_ok() && io.applied() == Some(on)));
+        assert!(!io.torque_disagrees);
+
+        mcu.write_all(state_with(3, 0.0, &format!(r#","applied":{on},"torque":false"#)).as_bytes())
+            .unwrap();
+        assert!(eventually(|| {
+            let _ = io.read();
+            io.torque_disagrees
+        }));
+
+        // A later cmd carrying the same torque does not restart the wait.
+        let mut targets = [0.0; NUM_JOINTS];
+        targets[0] = 0.1;
+        io.write(&JointTargets::new(targets)).expect("sent");
+        assert_eq!(io.torque_sent, Some((true, on)));
+
+        mcu.write_all(state_with(4, 0.0, &format!(r#","applied":{on},"torque":true"#)).as_bytes())
+            .unwrap();
+        assert!(eventually(|| {
+            let _ = io.read();
+            !io.torque_disagrees
+        }));
     }
 
     #[test]
