@@ -29,7 +29,8 @@ fixed by construction (§4).
 `DynamixelIo` and `RemoteIo` are request and answer: `read` asks and waits. Here:
 
 - The co-processor **streams** `state` at its own cadence. A reader thread keeps the newest;
-  `read` returns it at once.
+  `read` returns it at once — except the first read of a new link, which may wait up to 50 ms
+  for the stream to start (§5).
 - `write` **sends** a `cmd` and returns. So do `set_gain`, `set_torque`, `set_goal_pwm` and
   `reboot`.
 
