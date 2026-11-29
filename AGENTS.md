@@ -58,3 +58,11 @@ upstream's `main`, never by rewriting. The fork's hardware direction is decided,
   torque stays off until a `cmd` says `"torque":true`. The host sends both durations in `hello`.
 - [`docs/ideas/porting.md`](docs/ideas/porting.md) is the (zh-TW) record of the boards, servos and
   IMUs considered on the way here.
+
+## Working agreement: code changes go to a sub-agent
+
+The owner's standing instruction for AI sessions on this fork: **a change to code is done by a
+sub-agent**, not inline in the main conversation. The main session scopes the change, hands the
+sub-agent a self-contained brief (files, the owning design doc, what done looks like, which tests
+to run), reviews what comes back, and reports to the owner. Docs-only edits, git housekeeping and
+answering questions stay in the main session.
