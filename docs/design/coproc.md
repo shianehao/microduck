@@ -279,8 +279,10 @@ that restarts never re-stiffens a robot that went limp, which is the rule `robot
 The host sends a `cmd` on every control tick (50 Hz), including the tick that turns torque on; no
 host code path pauses commands once the loop runs. A `hold` while the loop is running therefore
 means the host really did stop — a stalled process, a lost link — which is what the watchdog is for,
-and not something to mask with a keepalive. (At startup there is one expected `hold`: `robotd`'s
-first read finds no state yet and it waits its startup retry interval before the first `cmd`.)
+and not something to mask with a keepalive. (At startup there is no `hold`: the host's first read of
+a new link waits up to 50 ms (`FIRST_STATE_WAIT`, half of `watchdog_hold_ms`) for the first `state`,
+so its first `cmd` follows `hello` within a few ticks. That wait happens once per link; every later
+read returns at once.)
 
 Holding first rides out a lost line or a slow tick without dropping the robot; going limp second
 keeps a robot whose host has died from staying stiff and hot. The deadman in `robotd` (intents stop

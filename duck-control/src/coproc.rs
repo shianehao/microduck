@@ -13,6 +13,8 @@
 //!
 //! * The co-processor *streams* a `state` notification at its own cadence. A thread of its own
 //!   parses the stream and keeps the newest; [`RobotIo::read`] takes that and returns at once.
+//!   The one exception is the first read of a link, which may wait [`FIRST_STATE_WAIT`] for the
+//!   stream to start, so a host that has just said `hello` is not told "no state yet".
 //! * [`RobotIo::write`] sends a `cmd` request and returns.
 //!
 //! What makes the second safe is that a `cmd` is **the whole desired state** — targets, gain,
@@ -54,7 +56,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -87,6 +89,15 @@ pub const WATCHDOG_HOLD: Duration = Duration::from_millis(100);
 /// host that is restarting `robotd`; short enough that a robot whose host has died is not left
 /// stiff and hot.
 pub const WATCHDOG_LIMP: Duration = Duration::from_secs(2);
+
+/// How long the first [`RobotIo::read`] on a new link may wait for the first `state`, counted from
+/// `hello`. Once per link, never in steady state: a stream that has simply not arrived yet is not
+/// a co-processor that is absent, and the caller's answer to "no state yet" is a retry seconds
+/// away (`robotd`'s startup interval is a second, sized for an unpowered Dynamixel bus) — longer
+/// than [`WATCHDOG_HOLD`], so without this every start held for that second before the first `cmd`.
+/// Five periods of the firmware's 100 Hz, two and a half of the 50 Hz it owes; half of
+/// [`WATCHDOG_HOLD`], so a full wait still leaves a `cmd` time to land before the hold.
+pub const FIRST_STATE_WAIT: Duration = Duration::from_millis(50);
 
 /// How far `applied` may trail the last `cmd` sent before it is worth saying: ten commands is two
 /// hundred milliseconds of the co-processor not keeping up.
@@ -194,6 +205,8 @@ struct Stamped {
 #[derive(Default)]
 struct Shared {
     latest: Mutex<Latest>,
+    /// Signalled when a `state` arrives or the link dies, for [`FIRST_STATE_WAIT`] only.
+    arrived: Condvar,
     /// The link is down: the stream ended or failed. Cleared by a reconnect.
     dead: AtomicBool,
     /// Lines that would not parse, since startup.
@@ -242,6 +255,9 @@ pub struct CoprocIo {
     torque_disagrees: bool,
     /// Reported once rather than every tick a disconnected loop runs.
     complained: bool,
+    /// Until when the first read on this link may wait for the first `state` — see
+    /// [`FIRST_STATE_WAIT`]. Set by `hello`, cleared by the first read, so no later read waits.
+    first_state_by: Option<Instant>,
 }
 
 impl CoprocIo {
@@ -281,6 +297,7 @@ impl CoprocIo {
             lagging: false,
             torque_disagrees: false,
             complained: false,
+            first_state_by: None,
         }
     }
 
@@ -328,6 +345,7 @@ impl CoprocIo {
         self.tx = Some(tx);
         self.last_seq = None;
         self.last_cmd = None;
+        self.first_state_by = Some(Instant::now() + FIRST_STATE_WAIT);
         let hello = json!({
             "protocol": PROTOCOL,
             "joints": NUM_JOINTS,
@@ -370,6 +388,25 @@ impl CoprocIo {
         self.complained = false;
         self.attach(Box::new(Port(rx)), Box::new(Port(port)));
         Ok(())
+    }
+
+    /// The newest state, waiting for the first one only on the first read of a link, and only
+    /// until [`FIRST_STATE_WAIT`] after `hello`. Every other call returns at once.
+    fn newest(&mut self) -> Option<Stamped> {
+        let deadline = self.first_state_by.take();
+        let latest = self.lock();
+        let Some(deadline) = deadline else {
+            return latest.state;
+        };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let (latest, _) = self
+            .shared
+            .arrived
+            .wait_timeout_while(latest, wait, |latest| {
+                latest.state.is_none() && !self.shared.dead.load(Ordering::Relaxed)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.state
     }
 
     fn complain(&mut self, error: IoError) -> IoError {
@@ -530,6 +567,12 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
         }
     }
     shared.dead.store(true, Ordering::Relaxed);
+    // Under the lock, so a first read checking `dead` cannot miss it and wait out its time.
+    let _latest = shared
+        .latest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    shared.arrived.notify_all();
 }
 
 fn garbled(shared: &Shared, error: &dyn std::fmt::Display) {
@@ -669,13 +712,15 @@ fn take_state(state: StateFrame, shared: &Shared) {
         latest.hw = hw;
     }
     latest.torque = torque;
+    shared.arrived.notify_all();
 }
 
 impl RobotIo for CoprocIo {
-    /// The newest state, without waiting for one.
+    /// The newest state, without waiting for one — except the first read of a link, which may wait
+    /// up to [`FIRST_STATE_WAIT`] after `hello` for the stream to start.
     fn read(&mut self) -> Result<Sensors> {
         self.ensure_link()?;
-        let Some(state) = self.lock().state else {
+        let Some(state) = self.newest() else {
             return Err(IoError::Bus("no state from the co-processor yet".into()));
         };
         let age = state.at.elapsed();
@@ -825,6 +870,79 @@ mod tests {
     fn a_read_before_any_state_is_a_failed_read_not_a_default_pose() {
         let (mut io, _mcu, _heard) = pair();
         assert!(io.read().is_err());
+    }
+
+    /// **The startup hold.** The first read of a link came straight after `hello`, before the
+    /// stream had started, and failed with "no state yet"; `robotd` then slept its one-second
+    /// startup retry before its first `cmd`, so the co-processor held for that second on every
+    /// start — with torque on, a restarted host left a standing robot frozen for it. A co-processor
+    /// that streams a few milliseconds after `hello` must be read on the first try.
+    #[test]
+    fn a_stream_that_starts_just_after_hello_is_read_on_the_first_try() {
+        let (mut io, mut mcu, mut heard) = pair();
+        let coproc = std::thread::spawn(move || {
+            next_line(&mut heard); // hello
+            std::thread::sleep(Duration::from_millis(5));
+            mcu.write_all(state(1, 0.3).as_bytes()).unwrap();
+            mcu
+        });
+        let started = Instant::now();
+        let sensors = io
+            .read()
+            .expect("the first read waits for the stream to start");
+        assert_eq!(sensors.positions[0], 0.3);
+        assert!(started.elapsed() < WATCHDOG_HOLD);
+        drop(coproc.join());
+    }
+
+    /// The wait is once per link. A read that blocked whenever no fresh state was there would
+    /// stall every tick of a silent co-processor, and steady-state reads must never wait.
+    #[test]
+    fn only_the_first_read_of_a_link_waits_for_the_stream() {
+        let (mut io, _mcu, _heard) = pair();
+        let started = Instant::now();
+        assert!(
+            io.read().is_err(),
+            "a stream that never starts is still a failed read"
+        );
+        let first = started.elapsed();
+        assert!(
+            first >= FIRST_STATE_WAIT / 2,
+            "the first read waited {first:?}"
+        );
+        assert!(
+            first < FIRST_STATE_WAIT * 4,
+            "and no longer than its bound: {first:?}"
+        );
+        let again = Instant::now();
+        for _ in 0..10 {
+            assert!(io.read().is_err());
+        }
+        assert!(
+            again.elapsed() < FIRST_STATE_WAIT / 2,
+            "later reads return at once: ten took {:?}",
+            again.elapsed()
+        );
+    }
+
+    /// A link that closes during the first read's wait ends the wait, rather than costing the
+    /// loop the whole bound before it learns the link is gone.
+    #[test]
+    fn a_link_that_closes_ends_the_first_wait() {
+        let (mut io, mcu, _heard) = pair();
+        // Closed once the read is waiting, not before: a link already dead fails without one.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            mcu.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let started = Instant::now();
+        assert!(io.read().is_err());
+        closer.join().unwrap();
+        assert!(
+            started.elapsed() < FIRST_STATE_WAIT * 3 / 4,
+            "waited {:?} on a closed link",
+            started.elapsed()
+        );
     }
 
     #[test]

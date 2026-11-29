@@ -116,12 +116,12 @@ target/debug/robotctl --robot-socket /tmp/robotd.sock robot relax --yes
 
 | step | `robotd` (terminal 2) | `coproc_pty` (terminal 1) |
 |---|---|---|
-| start | `co-processor link open … protocol=2`, then `co-processor answered hello protocol=2`, then `control loop running joints=15 hz=50.0`. One `no state from the co-processor yet` on the first attempt is normal: the stream has not arrived yet | `hello from a host` |
+| start | `co-processor link open … protocol=2`, then `co-processor answered hello protocol=2`, then `control loop running joints=15 hz=50.0`, all within about 10 ms. No `no state from the co-processor yet` | `hello from a host`, then `watchdog ok` within about 10 ms; no `hold` |
 | a fresh co-processor | `watchdog tripped step="limp"` then `watchdog: following commands` — it had been alone for more than 2 s before `robotd` came | `watchdog limp (torque off)` → `watchdog ok (torque off)`: torque stays off |
 | `health` | — | — ; `robotctl` prints `robot healthy`, `loop ~50 of 50.0 Hz · 0 missed`, `bus ok`, `imu ready`, `battery 7.60 V`. `updaterd` and `configd` read *unavailable*: they are not running, which is expected |
 | `robot init` | `torque on=true`, `robot.init: torque on, ramping to the home pose`, then `at the home pose` | `watchdog ok (torque on)`; the running count shows `applied` equal to the last `cmd` and `torque on` |
 | stop `robotd` (Ctrl-C) | `control loop stopped` | `watchdog hold (torque on)` at 100 ms, then `watchdog limp (torque off)` at 2 s |
-| start `robotd` again | `answered hello`, `watchdog: following commands` | `hello from a host`, `watchdog ok (torque off)` — **torque stays off until something enables it**; `robot init` again turns it on |
+| start `robotd` again | `answered hello`, `watchdog: following commands` | `hello from a host`, `watchdog ok (torque off)` — **torque stays off until something enables it**; `robot init` again turns it on. Restarted within 2 s of a stop with torque on: `hold (torque on)` → `hello from a host` → `watchdog ok (torque on)` about 10 ms later |
 
 And, throughout, **no `the co-processor's newest state is … ms old`** (stale reads) and no
 `not keeping up with commands` once the loop runs. `coproc_pty`'s running line
@@ -139,11 +139,13 @@ was a one-off stall of the host process of more than 100 ms. The watchdog did it
 and the next `cmd` took the robot back. If it is seen again, timestamps on the `cmd` lines (for
 example `coproc_pty` logging the gaps between them) will settle it.
 
-Seen every run, and expected: one `watchdog hold (torque off)` about 100 ms after
-`hello from a host`, then `ok` about 1 s later. `robotd`'s first read always finds no state yet
-(the reader thread has only just started), and it waits one startup retry interval (1 s) before its
-first `cmd`. Harmless with torque off; if `robotd` restarts within 2 s of a robot standing with
-torque on, the co-processor holds for that second before the new host speaks.
+Startup, measured after the first-read wait was added: `hello from a host` is followed by
+`watchdog ok` within about 10 ms, with no `hold` in between. The first read of a link waits up to
+50 ms (`FIRST_STATE_WAIT`) for the stream to start, so `robotd` adopts the pose and sends its first
+`cmd` straight away. Before that change, the first read always found no state yet, `robotd` waited
+its one-second startup retry, and the co-processor held for that second on every start. A
+co-processor that opens but never streams still gets the ordinary retry: one attempt a second and
+one warning.
 
 ### The conformance checker against the same core
 
