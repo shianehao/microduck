@@ -75,18 +75,86 @@ aims joint 0 0.05 rad away and expects it to stay put until torque comes back. *
 torque. It cannot provoke the unprompted `hello`; it notes one if it hears it.
 pyserial is optional: termios opens the port, and pyserial is used only for a speed termios lacks.
 
-## `robotd` against a fake
+## `robotd` against the C++ core, on a development machine
+
+The end-to-end check before there is a board: the real `robotd` on one side of a pty, the
+firmware's own core (`coproc_pty`) on the other. Linux or macOS; on Linux `robotd` needs the C
+libraries `CONTRIBUTING.md` lists. Nothing here needs root, and nothing is written under `/run`,
+`/var/lib` or `/etc`.
+
+**Build** both halves once:
 
 ```sh
-cargo build -p robotd
+cmake -S coproc-firmware -B /tmp/coproc-build && cmake --build /tmp/coproc-build -j
+cargo build -p robotd -p robotctl
+```
+
+**Terminal 1 — the co-processor.** It prints the pty's real path and creates `/tmp/coproc-pty`
+pointing at it, then logs every watchdog change and a running count:
+
+```sh
+/tmp/coproc-build/coproc_pty --link /tmp/coproc-pty
+```
+
+**Terminal 2 — `robotd`.** `--no-policy` so no ONNX runtime is needed; `--socket` and `--vetbook` so
+it writes only under `/tmp`:
+
+```sh
 RUST_LOG=info target/debug/robotd --coproc /tmp/coproc-pty --no-policy \
   --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
 ```
 
-`--no-policy` so no ONNX runtime is needed; `--socket` and `--vetbook` so nothing is written under
-`/run` or `/var/lib`. `robotctl --robot-socket /tmp/robotd.sock robot init` enables torque and
-ramps to the home pose through the fake. `robotd` logs the link opening, `co-processor answered
-hello`, and each watchdog change; the fake logs the `hello`, the first `cmd` and a running count.
+**Terminal 3 — drive it:**
+
+```sh
+target/debug/robotctl --robot-socket /tmp/robotd.sock health
+target/debug/robotctl --robot-socket /tmp/robotd.sock robot init
+target/debug/robotctl --robot-socket /tmp/robotd.sock robot relax --yes
+```
+
+### What a pass looks like
+
+| step | `robotd` (terminal 2) | `coproc_pty` (terminal 1) |
+|---|---|---|
+| start | `co-processor link open … protocol=2`, then `co-processor answered hello protocol=2`, then `control loop running joints=15 hz=50.0`. One `no state from the co-processor yet` on the first attempt is normal: the stream has not arrived yet | `hello from a host` |
+| a fresh co-processor | `watchdog tripped step="limp"` then `watchdog: following commands` — it had been alone for more than 2 s before `robotd` came | `watchdog limp (torque off)` → `watchdog ok (torque off)`: torque stays off |
+| `health` | — | — ; `robotctl` prints `robot healthy`, `loop ~50 of 50.0 Hz · 0 missed`, `bus ok`, `imu ready`, `battery 7.60 V`. `updaterd` and `configd` read *unavailable*: they are not running, which is expected |
+| `robot init` | `torque on=true`, `robot.init: torque on, ramping to the home pose`, then `at the home pose` | `watchdog ok (torque on)`; the running count shows `applied` equal to the last `cmd` and `torque on` |
+| stop `robotd` (Ctrl-C) | `control loop stopped` | `watchdog hold (torque on)` at 100 ms, then `watchdog limp (torque off)` at 2 s |
+| start `robotd` again | `answered hello`, `watchdog: following commands` | `hello from a host`, `watchdog ok (torque off)` — **torque stays off until something enables it**; `robot init` again turns it on |
+
+And, throughout, **no `the co-processor's newest state is … ms old`** (stale reads) and no
+`not keeping up with commands` once the loop runs. `coproc_pty`'s running line
+(`N lines in (… cmd, 1 hello), applied N, … frames out, … dropped, torque …, kp …`) should show
+`applied` equal to the commands received; a few `dropped` frames are the pty filling before
+`robotd` drains it and are harmless.
+
+### Seen on the first run (2026-11-29)
+
+During `robot init`, right after `torque on=true`, the watchdog went to `hold` once and back to
+`ok` — `robotd` sent no `cmd` for more than 100 ms while it turned torque on. Harmless on the fake,
+and the ramp completed, but on a robot a hold during init is a pause worth explaining: it is open.
+
+### The conformance checker against the same core
+
+`robotd` is one host; the checker is a stricter one. With terminal 1 still running and `robotd`
+stopped:
+
+```sh
+python3 coproc-firmware/tools/coproc_tool.py check --port /tmp/coproc-pty
+```
+
+It ends `PASSED: 0 check(s) failed`.
+
+### When it does not work
+
+- **`no state from the co-processor yet` on every tick:** `coproc_pty` is not running, or
+  `robotd` was given a different path than `--link`.
+- **`co-processor at …: No such file or directory`:** the link is created by `coproc_pty`; start it
+  first. `robotd` retries every tick, so starting it afterwards also works.
+- **Repeated `seq` / stale counts with the Python fake:** it streams at exactly 50 Hz, which beats
+  against `robotd`'s 50 Hz loop. `coproc_pty` streams at 100 Hz for that reason.
+- **`robot relax` refuses:** it asks for `--yes`, because on a robot it drops it.
 
 ## On the board
 
