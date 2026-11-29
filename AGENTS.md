@@ -39,3 +39,30 @@ never refused; only a genuinely missing route or an unknown parameter may refuse
 `main` being fixed is not a robot being fixed. Robots on the stable channel move when a release is
 cut, and a dev build from a branch is superseded by the next `daemon-dev-main` the board's
 six-hourly check finds. `docs/design/updater-design.md` owns the mechanism.
+
+## This fork's direction: a co-processor owns the bus
+
+`shianehao/microduck` is a fork of `pollen-robotics/microduck` (remote `upstream`); sync by merging
+upstream's `main`, never by rewriting. The fork's hardware direction is decided, and
+[`docs/design/coproc.md`](docs/design/coproc.md) owns it — read that before touching the bus:
+
+- **A microcontroller owns the servo bus and the body IMU** (first target: Arduino Nano 33 BLE Sense
+  Rev2 → URT-2 → Feetech HD-1910). `robotd --coproc <port>` selects `duck_control::coproc::CoprocIo`.
+- **Asynchronous.** The co-processor streams `state`; `read` takes the newest without waiting, and a
+  state older than 60 ms is a failed read. Commands are sent and never waited for: every `cmd` is the
+  whole desired state, so a lost line heals on the next tick.
+- **Pared-down JSON-RPC** over newline-delimited JSON: requests carry a growing `id`, answers are
+  optional and late, `state` reports the last `applied` id. The message reference is `coproc.md` §3;
+  change the wire there and in `coproc.rs` together, with `PROTOCOL` bumped.
+- **The watchdog is the co-processor's:** 100 ms without a `cmd` → hold, 2 s → torque off, and
+  torque stays off until a `cmd` says `"torque":true`. The host sends both durations in `hello`.
+- [`docs/ideas/porting.md`](docs/ideas/porting.md) is the (zh-TW) record of the boards, servos and
+  IMUs considered on the way here.
+
+## Working agreement: code changes go to a sub-agent
+
+The owner's standing instruction for AI sessions on this fork: **a change to code is done by a
+sub-agent**, not inline in the main conversation. The main session scopes the change, hands the
+sub-agent a self-contained brief (files, the owning design doc, what done looks like, which tests
+to run), reviews what comes back, and reports to the owner. Docs-only edits, git housekeeping and
+answering questions stay in the main session.

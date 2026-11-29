@@ -389,6 +389,21 @@ struct Args {
     #[arg(long, conflicts_with = "fake")]
     sim: Option<String>,
 
+    /// Run against a co-processor that owns the servo bus and the body IMU, on this serial port
+    /// (a USB CDC device such as `/dev/ttyACM0`, or a UART).
+    ///
+    /// **Asynchronous.** The co-processor streams state at its own cadence and `robotd` reads the
+    /// newest frame without waiting; commands are sent and never acknowledged, each one the whole
+    /// desired state. `duck_control::coproc` has the protocol; `docs/design/coproc.md` has the
+    /// mechanism and what the co-processor owes. Opened lazily and reopened on every tick after a
+    /// failure, like `--sim`.
+    #[arg(long, conflicts_with_all = ["fake", "sim"])]
+    coproc: Option<String>,
+
+    /// Serial speed for `--coproc`. USB CDC ignores it.
+    #[arg(long, default_value_t = duck_control::coproc::DEFAULT_BAUD, requires = "coproc")]
+    coproc_baud: u32,
+
     /// Do not load a policy: run the loop and hold the startup pose.
     ///
     /// Distinct from a policy that failed to load, which is unhealthy. This is the
@@ -1501,6 +1516,7 @@ fn spawn_control_thread(
     let period = params.period();
     let fake = args.fake;
     let sim = args.sim.clone();
+    let coproc = args.coproc.clone().map(|port| (port, args.coproc_baud));
     let bus = params.bus.clone();
     let params = params.clone();
     // So a reload can re-read `[policy]` without a restart. The path rather than the loaded
@@ -1546,6 +1562,23 @@ fn spawn_control_thread(
                 tracing::warn!(%addr, "--sim: the body is in MuJoCo");
                 runtime.block_on(control_loop(
                     duck_control::sim::RemoteIo::at(addr),
+                    state,
+                    intents,
+                    params,
+                    params_path,
+                    period,
+                    poweroff,
+                ));
+                return;
+            }
+
+            // Like `--sim`: the co-processor link opens on the first tick and reopens after any
+            // failure, so a duck started before its co-processor reports unhealthy until it
+            // streams. The co-processor verifies its own servos; there is no `open_bus` here.
+            if let Some((port, baud)) = coproc {
+                tracing::info!(%port, baud, "--coproc: the bus belongs to a co-processor");
+                runtime.block_on(control_loop(
+                    duck_control::coproc::CoprocIo::at(port, baud),
                     state,
                     intents,
                     params,
