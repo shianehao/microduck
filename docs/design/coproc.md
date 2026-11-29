@@ -44,50 +44,198 @@ point. Units are the robot's own — radians, rad/s, mA, volts, °C — and the 
 trunk frame, the same shapes the simulator sends, so nothing on the host converts. Joints are in
 `duck_ipc_proto::JOINT_NAMES` order. About 1 KB a tick, 50 KB/s at 50 Hz.
 
-**Requests** (host → co-processor) carry an `id` that only grows within a run:
+Three kinds of message, told apart by their members:
+
+| kind | members | direction | the host waits for it? |
+|---|---|---|---|
+| **request** | `id`, `method`, `params` | host → co-processor | — |
+| **answer** | `id`, and `result` or `error` | co-processor → host | **never** — optional, may be late |
+| **notification** | `method`, `params`, no `id` | co-processor → host | — |
+
+Every message the link carries, in one table:
+
+| message | kind | when | what the host does with it |
+|---|---|---|---|
+| [`hello`](#311-hello) | request | once per link, on open | — |
+| [`cmd`](#312-cmd) | request | every tick (`write`), and at once on a gain, torque or PWM change | — |
+| [`reboot`](#313-reboot) | request | when `robotd` reboots a servo to clear a latched error | — |
+| [`hello` result](#321-hello-result) | answer | to `hello` | records the protocol; logs a mismatch |
+| [error](#322-error) | answer | to any request it cannot honour | logs it with a running count |
+| [`state`](#331-state) | notification | ≥ 50 Hz, continuously | keeps the newest; `read` returns it |
+| [`hello`](#332-hello-notification) | notification | when the co-processor starts | logs a restart; records the protocol |
+
+A co-processor that receives a method it does not know answers `-32601` (§3.4). A host that
+receives a notification it does not know ignores it, as an older robot ignores a newer field.
+
+### 3.1 Requests (host → co-processor)
+
+`id` is a positive integer that only grows within a run, reconnects included. The co-processor
+echoes it in an answer and reports the last `cmd` one as `applied` (§3.3.1). It must not assume ids
+are contiguous: a write that failed still used one.
+
+#### 3.1.1 `hello`
+
+Sent once on every new link, before anything else.
 
 ```json
 {"id":1,"method":"hello","params":{"protocol":1,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
-{"id":2,"method":"cmd","params":{"targets":[0.0, …15],"kp":120,"torque":true,"pwm":null}}
-{"id":3,"method":"reboot","params":{"servo":23}}
 ```
 
-- `cmd.targets` is absent until the loop has written once; until then the co-processor holds
-  where it is. `null` for `kp`, `torque` or `pwm` means "not set yet": leave it as it is.
-- `reboot` is the one event rather than state; it is sent once, and the next `cmd` carries the
-  gains the reboot reset.
+| param | type | meaning |
+|---|---|---|
+| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 1) |
+| `joints` | integer | how many joints every array carries (15) |
+| `watchdog_hold_ms` | integer | §5: hold after this long without a `cmd` |
+| `watchdog_limp_ms` | integer | §5: torque off after this long without a `cmd` |
 
-**Answers** (co-processor → host) are **optional and may be late**. The host never waits for one:
+The co-processor should adopt the watchdog durations it is given rather than its own, so the numbers
+live in one place. Answer: [§3.2.1](#321-hello-result).
+
+#### 3.1.2 `cmd`
+
+The whole desired state. Sent by every `write` — once a tick — and immediately by `set_gain`,
+`set_torque` and `set_goal_pwm`, so a change does not wait for the next tick.
+
+```json
+{"id":42,"method":"cmd","params":{"targets":[0.0, …15],"kp":120,"torque":true,"pwm":null}}
+```
+
+| param | type | meaning |
+|---|---|---|
+| `targets` | 15 × number, rad, **optional** | goal positions in `JOINT_NAMES` order. **Absent until the loop has written once**: the co-processor holds where it is until then |
+| `kp` | integer or `null` | position P gain, in the units `robotd` uses for the XL330's Position P Gain. The co-processor maps it to its own servos' gain |
+| `torque` | bool or `null` | torque on or off on every joint |
+| `pwm` | integer or `null` | duty-cycle cap out of `model::GOAL_PWM_MAX` (885), the motors' ~6 V limit on a 2S pack |
+
+`null` means **not set yet: leave it as it is**. Nothing is a delta: applying the same `cmd` twice
+is the same as applying it once, which is why a lost one needs no retransmission. No answer is
+expected; the next `state`'s `applied` says it landed. Answer only with an error (§3.2.2) — for
+example a target outside a joint's limits, which the co-processor should clamp *and* report.
+
+#### 3.1.3 `reboot`
+
+Reboot one servo, to clear a latched hardware error.
+
+```json
+{"id":57,"method":"reboot","params":{"servo":23}}
+```
+
+| param | type | meaning |
+|---|---|---|
+| `servo` | integer | the servo's bus ID (`duck_ipc_proto::JOINT_IDS`) — **not** the request `id` |
+
+The one event rather than state: sent once, never repeated. The servo comes back with its RAM
+settings at their defaults; the next `cmd` carries the gain and torque it should have, so nothing
+more is needed. Answer: optional `result` `{}`, or an error such as `-32602` for an unknown servo.
+
+### 3.2 Answers (co-processor → host)
+
+Optional, and as late as the co-processor likes. The host never waits for one and acts on none of
+them except to log.
+
+#### 3.2.1 `hello` result
 
 ```json
 {"id":1,"result":{"protocol":1}}
-{"id":3,"error":{"code":-32602,"message":"no servo 23"}}
 ```
 
-An `error` is logged with a running count. The only `result` the host keeps is `hello`'s.
+| member | type | meaning |
+|---|---|---|
+| `protocol` | integer | the co-processor's wire version |
 
-**Notifications** (co-processor → host) have no `id`:
+Other members — a firmware version, a board name — may be added and are ignored. A protocol that
+differs is **logged and served**, not refused: the frames are named JSON, so a field that really
+changed fails to parse on its own and says which.
+
+#### 3.2.2 error
+
+```json
+{"id":57,"error":{"code":-32602,"message":"no servo 23"}}
+```
+
+| member | type | meaning |
+|---|---|---|
+| `code` | integer | §3.4 |
+| `message` | string | for a person reading the log |
+
+Logged with the request `id` and a running count (the first, then each power of two, so a
+co-processor refusing every tick does not flood the journal).
+
+### 3.3 Notifications (co-processor → host)
+
+#### 3.3.1 `state`
+
+Streamed continuously, at least at the loop's 50 Hz, each one sampled at **one instant** — servos
+and IMU together — so positions and orientation describe the same moment.
 
 ```json
 {"method":"state","params":{"seq":812,"positions":[…15],"velocities":[…15],"currents_ma":[…15],
  "imu":{"gyro":[x,y,z],"gravity":[x,y,z],"quat":[w,x,y,z]},"imu_ready":true,
- "applied":2,"watchdog":"ok","slow":{"volts":7.6,"temps_c":[…15]},"hw":[…15]}}
+ "applied":42,"watchdog":"ok","slow":{"volts":7.6,"temps_c":[…15]},"hw":[…15]}}
+```
+
+| param | type | required | meaning |
+|---|---|---|---|
+| `seq` | integer | yes | the co-processor's frame counter, +1 per frame. A repeat is counted as a stale read |
+| `positions` | 15 × number, rad | yes | measured joint angles |
+| `velocities` | 15 × number, rad/s | yes | measured joint velocities |
+| `currents_ma` | 15 × number, mA | no | load magnitude. **Absent is not zero load**: the host reports no load measurement |
+| `imu.gyro` | 3 × number, rad/s | yes | angular velocity in the **trunk** frame |
+| `imu.gravity` | 3 × number, unit vector | yes | projected gravity in the trunk frame; upright is `[0,0,-1]` |
+| `imu.quat` | 4 × number | yes | orientation trunk → world, scalar first `[w,x,y,z]` |
+| `imu_ready` | bool | no | the filter has converged. Absent reads as **not yet** |
+| `applied` | integer | no | `id` of the last `cmd` applied. More than ten behind the last sent is logged |
+| `watchdog` | `"ok"`, `"hold"`, `"limp"` | no | §5's step; the host logs each change |
+| `slow.volts` | number, V | no | supply voltage — the robot's only battery measurement |
+| `slow.temps_c` | 15 × number, °C | with `slow` | per-joint case temperature |
+| `hw` | 15 × integer | no | latched hardware error bits per joint, in the XL330's `Hardware Error Status` layout where a bit has a meaning there |
+
+`slow` about once a second is plenty; the host keeps the last `slow` and the last `hw` until
+replaced. The gyro must not be smoothed into a constant: a block that repeats is how a stopped
+sampler is noticed.
+
+#### 3.3.2 `hello` notification
+
+```json
 {"method":"hello","params":{"protocol":1}}
 ```
 
-- `seq` is the co-processor's frame counter. A repeat is counted as a stale read, as a repeated IMU
-  block on the bus is.
-- `currents_ma` is optional: absent is not zero load. `imu_ready` absent reads as not converged.
-- **`applied`** is the `id` of the last `cmd` applied. It is how the host knows a command landed
-  without waiting for it: a gap of more than ten between the last `id` sent and `applied` is
-  logged as the co-processor not keeping up, once, and again when it catches up.
-- `watchdog` is `ok`, `hold` or `limp` (§5); the host logs transitions.
-- `slow` (about once a second) and `hw` (latched error bits) are kept until replaced.
-- An **unprompted `hello`** means the co-processor has just started — reset or plugged in. It has
-  lost the desired state, which the next `cmd` carries whole.
+Sent unprompted when the co-processor starts — reset, brown-out, plugged in. It has lost the
+desired state; the next `cmd` carries all of it, so the host only logs the restart.
 
-A protocol mismatch is **logged and served**, not refused: the frames are named JSON, so a field
-that really changed fails to parse on its own and says which.
+### 3.4 Error codes
+
+| code | meaning | typical cause |
+|---|---|---|
+| `-32700` | parse error | a line that is not JSON |
+| `-32600` | invalid request | JSON, but not a request (no `method`) |
+| `-32601` | method not found | a host newer than the firmware |
+| `-32602` | invalid params | wrong array length, unknown servo, value out of range |
+| `1` | bus error | a servo did not answer the request's transaction |
+| `2` | busy | a `reboot` while another is in progress |
+
+The standard codes are JSON-RPC's; positive ones are this link's. The host treats every code the
+same — it logs — so a firmware may add its own without a host change.
+
+### 3.5 A session
+
+```text
+host → {"id":1,"method":"hello","params":{"protocol":1,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+mcu  ← {"id":1,"result":{"protocol":1}}
+mcu  ← {"method":"state","params":{"seq":1, …,"imu_ready":false,"watchdog":"ok"}}
+host → {"id":2,"method":"cmd","params":{"kp":120,"torque":null,"pwm":null}}          set_gain
+host → {"id":3,"method":"cmd","params":{"kp":120,"torque":true,"pwm":null}}          set_torque
+host → {"id":4,"method":"cmd","params":{"targets":[…],"kp":120,"torque":true,"pwm":null}}   write, every tick
+mcu  ← {"method":"state","params":{"seq":2, …,"imu_ready":true,"applied":4,"watchdog":"ok"}}
+   …   host stops — robotd restarting
+mcu  ← {"method":"state","params":{"seq":9, …,"applied":4,"watchdog":"hold"}}        after 100 ms
+mcu  ← {"method":"state","params":{"seq":98, …,"applied":4,"watchdog":"limp"}}       after 2 s
+host → {"id":1,"method":"hello", …}                                                  a new robotd
+host → {"id":2,"method":"cmd","params":{"kp":120, …}}                                watchdog → ok
+```
+
+The host's `id` starts again at 1 with a new `robotd` process; a co-processor must not take a
+smaller `id` as stale, only as a newer host.
 
 ## 4. Age instead of lockstep
 
@@ -115,9 +263,13 @@ durations the host sends in `hello` (defaults in `coproc.rs`):
 | 100 ms (`watchdog_hold_ms`) | stops following targets and **holds where it is** | `"watchdog":"hold"` |
 | 2 s (`watchdog_limp_ms`) | **turns torque off** | `"watchdog":"limp"` |
 
-A `cmd` returns it to `ok`. Holding first rides out a lost line or a slow tick without dropping the
-robot; going limp second keeps a robot whose host has died from staying stiff and hot. The deadman
-in `robotd` (intents stop → the robot stops) is unchanged and still applies above this.
+A `cmd` returns it to `ok` — but **torque stays off after `limp`** until a `cmd` carries
+`"torque":true`. A new `robotd` sends `torque: null` until someone enables the robot, so a host
+that restarts never re-stiffens a robot that went limp, which is the rule `robotd` already keeps.
+
+Holding first rides out a lost line or a slow tick without dropping the robot; going limp second
+keeps a robot whose host has died from staying stiff and hot. The deadman in `robotd` (intents stop
+→ the robot stops) is unchanged and still applies above this.
 
 ## 6. What the co-processor owes, in one list
 
