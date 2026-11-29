@@ -4,42 +4,59 @@
 //! Rev2 is the first one this was written for — owns the servo bus and the body IMU, fuses
 //! orientation itself, and talks to `robotd` over one serial link (USB CDC or a UART). Everything
 //! above the trait is unchanged, which is what the seam is for. `docs/design/coproc.md` owns the
-//! mechanism; this file is the host half of it.
+//! mechanism and what the co-processor owes; this file is the host half of it.
 //!
 //! ## Asynchronous on purpose
 //!
 //! [`crate::bus::DynamixelIo`] and [`crate::sim::RemoteIo`] are request and answer: `read` asks
 //! and waits. Here **nothing waits for an answer**:
 //!
-//! * The co-processor *streams* a `state` frame at its own cadence. A thread of its own parses the
-//!   stream and keeps the newest frame; [`RobotIo::read`] takes that and returns at once.
-//! * [`RobotIo::write`] sends a `cmd` frame and returns. There is no acknowledgement to wait for.
+//! * The co-processor *streams* a `state` notification at its own cadence. A thread of its own
+//!   parses the stream and keeps the newest; [`RobotIo::read`] takes that and returns at once.
+//! * [`RobotIo::write`] sends a `cmd` request and returns.
 //!
 //! What makes the second safe is that a `cmd` is **the whole desired state** — targets, gain,
 //! torque and the PWM cap, every tick — not a change to it. A lost line is corrected by the next
-//! one twenty milliseconds later, so there is nothing to retransmit and nothing to acknowledge.
-//! [`RobotIo::set_gain`] and its siblings update that state and send it straight away, so a
-//! "go limp" does not wait for the next tick either.
+//! one twenty milliseconds later, so nothing is retransmitted. [`RobotIo::set_gain`] and its
+//! siblings update that state and send it straight away, so a "go limp" does not wait for the
+//! next tick either.
 //!
-//! The cost is that the loop no longer knows a sample's age by construction. So the age is
-//! measured — host receive time, not the co-processor's clock — and a sample older than
+//! **Requests carry an `id`, and answers are optional and late.** The co-processor may answer a
+//! request with `result` or `error` whenever it gets to it, and every `state` says which `cmd` it
+//! last applied (`applied`). So the host can know a command has landed without ever waiting for
+//! it: a co-processor falling behind shows as a growing gap between the last `id` sent and the
+//! last `applied`, which is logged; an `error` answer is logged with the method it refused.
+//!
+//! The cost of not waiting is that the loop no longer knows a sample's age by construction. So the
+//! age is measured — host receive time, not the co-processor's clock — and a sample older than
 //! [`CoprocIo::max_age`] is refused as a failed read, which the loop already treats as a tick to
 //! skip and a health signal. A co-processor that stops streaming is a stale robot, never a robot
 //! fed its last pose forever.
 //!
+//! ## The watchdog is the co-processor's
+//!
+//! With no acknowledgement on the critical path, only the co-processor can tell that commands have
+//! stopped — a host that crashed, a cable pulled. It owes two steps, and the host sends their
+//! durations in `hello` so the numbers live in one place: [`WATCHDOG_HOLD`] without a `cmd`, stop
+//! following targets and hold where it is; [`WATCHDOG_LIMP`], torque off. It reports which it is
+//! in on every `state`, and the host logs the transitions.
+//!
 //! ## The wire
 //!
-//! Newline-delimited JSON in the robot's own units, the shapes [`crate::sim`] already uses — so
-//! the co-processor speaks the same units as the simulator and nothing here converts. ~1 KB a
-//! tick is 50 KB/s, well inside 1 Mbps. A line that will not parse is counted and skipped: the
-//! newline is the resynchronisation point, so one bad line costs one frame.
+//! Newline-delimited JSON, shaped like a pared-down JSON-RPC: requests `{"id","method","params"}`,
+//! answers `{"id","result"}` or `{"id","error"}`, notifications `{"method","params"}` with no `id`.
+//! No `"jsonrpc"` member and no batches — a microcontroller parses this, and it is one link with
+//! one peer. Values are in the robot's own units, the shapes [`crate::sim`] uses, so nothing here
+//! converts. ~1 KB a tick is 50 KB/s, well inside 1 Mbps. A line that will not parse is counted and
+//! skipped: the newline is the resynchronisation point, so one bad line costs one frame.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::imu::ImuData;
 use crate::io::{ImuStale, IoError, JointTargets, Result, RobotIo, Sensors, SlowSensors};
@@ -53,40 +70,50 @@ pub const PROTOCOL: u32 = 1;
 /// between two 3.3 V parts carries comfortably, and USB CDC ignores it.
 pub const DEFAULT_BAUD: u32 = 1_000_000;
 
-/// How old a state frame may be and still be read: three ticks at 50 Hz. Long enough that a
+/// How old a state may be and still be read: three ticks at 50 Hz. Long enough that a
 /// co-processor streaming at exactly the loop rate, with USB's millisecond of jitter, never trips
 /// it; short enough that the policy is not fed a pose from before the robot moved.
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_millis(60);
 
-/// What the host sends.
-#[derive(Debug, Serialize)]
-#[serde(tag = "t")]
-enum Out<'a> {
-    #[serde(rename = "hello")]
-    Hello { protocol: u32, joints: usize },
-    /// The whole desired state. `targets` is absent until the loop has written once, so a
-    /// co-processor never receives a pose nobody computed — it holds where it is until then.
-    #[serde(rename = "cmd")]
-    Cmd {
-        seq: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        targets: Option<&'a [f64; NUM_JOINTS]>,
-        kp: Option<u16>,
-        torque: Option<bool>,
-        pwm: Option<u16>,
-    },
-    #[serde(rename = "reboot")]
-    Reboot { id: u8 },
+/// Without a `cmd` for this long, the co-processor stops following targets and holds where it is.
+/// Five ticks: one lost line never trips it, a stopped host trips it at once.
+pub const WATCHDOG_HOLD: Duration = Duration::from_millis(100);
+
+/// Without a `cmd` for this long, the co-processor turns torque off. Long enough to ride out a
+/// host that is restarting `robotd`; short enough that a robot whose host has died is not left
+/// stiff and hot.
+pub const WATCHDOG_LIMP: Duration = Duration::from_secs(2);
+
+/// How far `applied` may trail the last `cmd` sent before it is worth saying: ten commands is two
+/// hundred milliseconds of the co-processor not keeping up.
+const APPLIED_LAG_WARN: u64 = 10;
+
+/// What the co-processor sends: a notification, or an answer to one of our requests.
+#[derive(Debug, Deserialize)]
+struct Incoming {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    params: Option<Value>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<RpcError>,
 }
 
-/// What the co-processor sends.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "t")]
-enum In {
-    #[serde(rename = "hello")]
-    Hello { protocol: u32 },
-    #[serde(rename = "state")]
-    State(Box<StateFrame>),
+struct RpcError {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HelloParams {
+    protocol: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +129,12 @@ struct StateFrame {
     /// Whether the orientation filter has converged. Absent reads as not yet.
     #[serde(default)]
     imu_ready: bool,
+    /// The `id` of the last `cmd` the co-processor applied.
+    #[serde(default)]
+    applied: Option<u64>,
+    /// `ok`, `hold` or `limp` — which watchdog step the co-processor is in.
+    #[serde(default)]
+    watchdog: Option<String>,
     /// Supply voltage and temperatures, whenever the co-processor has read them — about once a
     /// second is plenty, and the host keeps the last one.
     #[serde(default)]
@@ -132,6 +165,10 @@ struct Latest {
     hw: Option<[u8; NUM_JOINTS]>,
     /// The protocol the co-processor last announced.
     protocol: Option<u32>,
+    /// The last `cmd` the co-processor said it applied.
+    applied: Option<u64>,
+    /// The last watchdog step it reported, for logging transitions.
+    watchdog: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -151,9 +188,11 @@ struct Shared {
     dead: AtomicBool,
     /// Lines that would not parse, since startup.
     garbled: AtomicU64,
+    /// `error` answers, since startup.
+    refused: AtomicU64,
 }
 
-/// The desired state a `cmd` carries, cached so every frame can carry all of it.
+/// The desired state a `cmd` carries, cached so every request can carry all of it.
 #[derive(Clone, Copy, Default)]
 struct Desired {
     targets: Option<[f64; NUM_JOINTS]>,
@@ -174,13 +213,18 @@ pub struct CoprocIo {
     tx: Option<Box<dyn Write + Send>>,
     shared: Arc<Shared>,
     desired: Desired,
-    seq: u64,
+    /// The last request `id` used. Never reused within a run, across reconnects included.
+    next_id: u64,
+    /// The `id` of the last `cmd` sent, to measure how far `applied` trails it.
+    last_cmd: Option<u64>,
     max_age: Duration,
     /// The last sequence number `read` returned, for staleness.
     last_seq: Option<u64>,
     stale: ImuStale,
     imu_ready: bool,
     load: bool,
+    /// Whether the current lag has already been reported, so a long one is said once.
+    lagging: bool,
     /// Reported once rather than every tick a disconnected loop runs.
     complained: bool,
 }
@@ -211,17 +255,19 @@ impl CoprocIo {
             tx: None,
             shared: Arc::new(Shared::default()),
             desired: Desired::default(),
-            seq: 0,
+            next_id: 0,
+            last_cmd: None,
             max_age: DEFAULT_MAX_AGE,
             last_seq: None,
             stale: ImuStale::default(),
             imu_ready: false,
             load: false,
+            lagging: false,
             complained: false,
         }
     }
 
-    /// The oldest state frame [`RobotIo::read`] will return.
+    /// The oldest state [`RobotIo::read`] will return.
     pub fn max_age(&self) -> Duration {
         self.max_age
     }
@@ -229,6 +275,18 @@ impl CoprocIo {
     pub fn with_max_age(mut self, max_age: Duration) -> Self {
         self.max_age = max_age;
         self
+    }
+
+    /// The `id` of the last `cmd` the co-processor reported applying.
+    pub fn applied(&self) -> Option<u64> {
+        self.lock().applied
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Latest> {
+        self.shared
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Start a reader on `rx` and send `hello` on `tx`. A fresh [`Shared`] per link, so a reader
@@ -247,11 +305,14 @@ impl CoprocIo {
         self.shared = shared;
         self.tx = Some(tx);
         self.last_seq = None;
-        let hello = Out::Hello {
-            protocol: PROTOCOL,
-            joints: NUM_JOINTS,
-        };
-        if let Err(error) = self.send(&hello) {
+        self.last_cmd = None;
+        let hello = json!({
+            "protocol": PROTOCOL,
+            "joints": NUM_JOINTS,
+            "watchdog_hold_ms": WATCHDOG_HOLD.as_millis() as u64,
+            "watchdog_limp_ms": WATCHDOG_LIMP.as_millis() as u64,
+        });
+        if let Err(error) = self.request("hello", hello) {
             tracing::warn!(%error, "co-processor hello not sent");
         }
     }
@@ -290,35 +351,73 @@ impl CoprocIo {
         error
     }
 
-    /// Write one line. Fire and forget: nothing is read back.
-    fn send(&mut self, frame: &Out<'_>) -> Result<()> {
+    /// Send one request and return its `id`. Fire and forget: nothing is read back here; an answer,
+    /// if one comes, is the reader thread's.
+    fn request(&mut self, method: &'static str, params: Value) -> Result<u64> {
         let Some(tx) = self.tx.as_mut() else {
             return Err(IoError::Bus("the co-processor link is down".into()));
         };
-        let mut line = serde_json::to_string(frame).map_err(|e| IoError::Bus(e.to_string()))?;
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut line = serde_json::to_string(&json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|e| IoError::Bus(e.to_string()))?;
         line.push('\n');
         let sent = tx.write_all(line.as_bytes()).and_then(|()| tx.flush());
         if let Err(e) = sent {
             // A write that fails means the link is gone; the next call reopens it.
             self.shared.dead.store(true, Ordering::Relaxed);
-            return Err(IoError::Bus(format!("sending to the co-processor: {e}")));
+            return Err(IoError::Bus(format!(
+                "sending {method} to the co-processor: {e}"
+            )));
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Send the whole desired state now.
     fn send_desired(&mut self) -> Result<()> {
         self.ensure_link()?;
-        self.seq += 1;
         let desired = self.desired;
-        let frame = Out::Cmd {
-            seq: self.seq,
-            targets: desired.targets.as_ref(),
-            kp: desired.kp,
-            torque: desired.torque,
-            pwm: desired.pwm,
+        let mut params = json!({
+            "kp": desired.kp,
+            "torque": desired.torque,
+            "pwm": desired.pwm,
+        });
+        // Absent until the loop has written once, so a co-processor never receives a pose nobody
+        // computed — it holds where it is until then.
+        if let Some(targets) = desired.targets {
+            params["targets"] = json!(targets);
+        }
+        let id = self.request("cmd", params)?;
+        self.last_cmd = Some(id);
+        Ok(())
+    }
+
+    /// Say so once when the co-processor falls behind the commands, and once when it catches up.
+    fn check_lag(&mut self) {
+        let (Some(sent), Some(applied)) = (self.last_cmd, self.applied()) else {
+            return;
         };
-        self.send(&frame)
+        let lag = sent.saturating_sub(applied);
+        if lag > APPLIED_LAG_WARN && !self.lagging {
+            self.lagging = true;
+            tracing::warn!(
+                sent,
+                applied,
+                lag,
+                "the co-processor is not keeping up with commands"
+            );
+        } else if lag <= APPLIED_LAG_WARN && self.lagging {
+            self.lagging = false;
+            tracing::info!(
+                sent,
+                applied,
+                "the co-processor has caught up with commands"
+            );
+        }
     }
 }
 
@@ -355,9 +454,10 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
             Err(e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
                 tracing::warn!(%error, "co-processor link failed");
                 break;
@@ -367,85 +467,141 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
     shared.dead.store(true, Ordering::Relaxed);
 }
 
+fn garbled(shared: &Shared, error: &dyn std::fmt::Display) {
+    // Counted and skipped: the newline already resynchronised the stream.
+    let n = shared.garbled.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_power_of_two() {
+        tracing::warn!(%error, garbled = n, "unreadable line from the co-processor");
+    }
+}
+
 fn take(line: &str, shared: &Shared) {
     if line.is_empty() {
         return;
     }
-    let frame: In = match serde_json::from_str(line) {
-        Ok(frame) => frame,
-        Err(error) => {
-            // Counted and skipped: the newline already resynchronised the stream.
-            let n = shared.garbled.fetch_add(1, Ordering::Relaxed) + 1;
-            if n == 1 || n.is_power_of_two() {
-                tracing::warn!(%error, garbled = n, "unreadable line from the co-processor");
-            }
-            return;
-        }
+    let incoming: Incoming = match serde_json::from_str(line) {
+        Ok(incoming) => incoming,
+        Err(error) => return garbled(shared, &error),
     };
-    let mut latest = shared.latest.lock().unwrap_or_else(|p| p.into_inner());
-    match frame {
-        In::Hello { protocol } => {
-            if protocol != PROTOCOL {
-                // Logged and served: named fields fail on their own if they really differ.
+
+    // An answer to one of our requests.
+    if let Some(id) = incoming.id {
+        if let Some(error) = incoming.error {
+            let n = shared.refused.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
                 tracing::warn!(
-                    theirs = protocol,
-                    ours = PROTOCOL,
-                    "the co-processor speaks another protocol version; continuing"
+                    id,
+                    code = error.code,
+                    message = %error.message,
+                    refused = n,
+                    "the co-processor refused a request"
                 );
-            } else {
-                tracing::info!(protocol, "co-processor hello");
             }
-            latest.protocol = Some(protocol);
-        }
-        In::State(state) => {
-            let StateFrame {
-                seq,
-                positions,
-                velocities,
-                currents_ma,
-                imu,
-                imu_ready,
-                slow,
-                hw,
-            } = *state;
-            latest.state = Some(Stamped {
-                sensors: Sensors {
-                    positions,
-                    velocities,
-                    currents_ma: currents_ma.unwrap_or([0.0; NUM_JOINTS]),
-                    imu: ImuData {
-                        gyro: imu.gyro,
-                        gravity: imu.gravity,
-                        quat: imu.quat,
-                    },
-                },
-                seq,
-                at: Instant::now(),
-                imu_ready,
-                load: currents_ma.is_some(),
-            });
-            if let Some(slow) = slow {
-                latest.slow = Some(SlowSensors {
-                    volts: slow.volts,
-                    temps_c: slow.temps_c,
-                });
-            }
-            if hw.is_some() {
-                latest.hw = hw;
+        } else if let Some(result) = incoming.result {
+            // The only answer with content the host keeps is hello's.
+            if let Ok(hello) = serde_json::from_value::<HelloParams>(result) {
+                hello_from(hello.protocol, shared, "answered hello");
             }
         }
+        return;
+    }
+
+    // A notification.
+    let params = incoming.params.unwrap_or(Value::Null);
+    match incoming.method.as_deref() {
+        Some("state") => match serde_json::from_value::<StateFrame>(params) {
+            Ok(state) => take_state(state, shared),
+            Err(error) => garbled(shared, &error),
+        },
+        // Unprompted: the co-processor has just started — reset, or plugged in. It has lost the
+        // desired state, which the next `cmd` carries whole anyway.
+        Some("hello") => match serde_json::from_value::<HelloParams>(params) {
+            Ok(hello) => hello_from(hello.protocol, shared, "started"),
+            Err(error) => garbled(shared, &error),
+        },
+        // Something newer than this host: ignored, as an older robot ignores a newer field.
+        _ => {}
+    }
+}
+
+fn hello_from(protocol: u32, shared: &Shared, how: &str) {
+    if protocol == PROTOCOL {
+        tracing::info!(protocol, "co-processor {how}");
+    } else {
+        // Logged and served: named fields fail on their own if they really differ.
+        tracing::warn!(
+            theirs = protocol,
+            ours = PROTOCOL,
+            "co-processor {how} speaking another protocol version; continuing"
+        );
+    }
+    let mut latest = shared
+        .latest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    latest.protocol = Some(protocol);
+}
+
+fn take_state(state: StateFrame, shared: &Shared) {
+    let StateFrame {
+        seq,
+        positions,
+        velocities,
+        currents_ma,
+        imu,
+        imu_ready,
+        applied,
+        watchdog,
+        slow,
+        hw,
+    } = state;
+    let mut latest = shared
+        .latest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    latest.state = Some(Stamped {
+        sensors: Sensors {
+            positions,
+            velocities,
+            currents_ma: currents_ma.unwrap_or([0.0; NUM_JOINTS]),
+            imu: ImuData {
+                gyro: imu.gyro,
+                gravity: imu.gravity,
+                quat: imu.quat,
+            },
+        },
+        seq,
+        at: Instant::now(),
+        imu_ready,
+        load: currents_ma.is_some(),
+    });
+    if applied.is_some() {
+        latest.applied = applied;
+    }
+    if watchdog.is_some() && watchdog != latest.watchdog {
+        match watchdog.as_deref() {
+            Some("ok") => tracing::info!("co-processor watchdog: following commands"),
+            Some(step) => tracing::warn!(step, "co-processor watchdog tripped"),
+            None => {}
+        }
+        latest.watchdog = watchdog;
+    }
+    if let Some(slow) = slow {
+        latest.slow = Some(SlowSensors {
+            volts: slow.volts,
+            temps_c: slow.temps_c,
+        });
+    }
+    if hw.is_some() {
+        latest.hw = hw;
     }
 }
 
 impl RobotIo for CoprocIo {
-    /// The newest state frame, without waiting for one.
+    /// The newest state, without waiting for one.
     fn read(&mut self) -> Result<Sensors> {
         self.ensure_link()?;
-        let state = {
-            let latest = self.shared.latest.lock().unwrap_or_else(|p| p.into_inner());
-            latest.state
-        };
-        let Some(state) = state else {
+        let Some(state) = self.lock().state else {
             return Err(IoError::Bus("no state from the co-processor yet".into()));
         };
         let age = state.at.elapsed();
@@ -467,10 +623,11 @@ impl RobotIo for CoprocIo {
         self.last_seq = Some(state.seq);
         self.imu_ready = state.imu_ready;
         self.load = state.load;
+        self.check_lag();
         Ok(state.sensors)
     }
 
-    /// Send the targets and return. No acknowledgement exists to wait for.
+    /// Send the targets and return. Nothing is waited for.
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
         self.desired.targets = Some(targets.positions);
         self.send_desired()
@@ -499,13 +656,12 @@ impl RobotIo for CoprocIo {
     /// afterwards, and the next `cmd` carries them anyway.
     fn reboot(&mut self, id: u8) -> Result<()> {
         self.ensure_link()?;
-        self.send(&Out::Reboot { id })
+        self.request("reboot", json!({ "servo": id })).map(|_| ())
     }
 
     fn slow_sensors(&mut self) -> Result<SlowSensors> {
         self.ensure_link()?;
-        let latest = self.shared.latest.lock().unwrap_or_else(|p| p.into_inner());
-        latest.slow.ok_or_else(|| {
+        self.lock().slow.ok_or_else(|| {
             IoError::Bus("the co-processor has not reported voltage and temperature yet".into())
         })
     }
@@ -519,8 +675,7 @@ impl RobotIo for CoprocIo {
     }
 
     fn hardware_errors(&mut self) -> Result<Option<[u8; NUM_JOINTS]>> {
-        let latest = self.shared.latest.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(latest.hw)
+        Ok(self.lock().hw)
     }
 }
 
@@ -537,18 +692,22 @@ mod tests {
         (io, mcu, heard)
     }
 
-    fn state(seq: u64, x: f64) -> String {
+    /// A `state` notification, with `extra` members spliced into its params.
+    fn state_with(seq: u64, x: f64, extra: &str) -> String {
         let mut positions = [0.0; NUM_JOINTS];
         positions[0] = x;
+        let zeros = serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap();
         format!(
-            r#"{{"t":"state","seq":{seq},"positions":{},"velocities":{},"currents_ma":{},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"imu_ready":true}}"#,
+            r#"{{"method":"state","params":{{"seq":{seq},"positions":{},"velocities":{zeros},"currents_ma":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"imu_ready":true{extra}}}}}"#,
             serde_json::to_string(&positions).unwrap(),
-            serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap(),
-            serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap(),
         ) + "\n"
     }
 
-    fn next_line(heard: &mut BufReader<UnixStream>) -> serde_json::Value {
+    fn state(seq: u64, x: f64) -> String {
+        state_with(seq, x, "")
+    }
+
+    fn next_line(heard: &mut BufReader<UnixStream>) -> Value {
         let mut line = String::new();
         heard.read_line(&mut line).expect("a line from the host");
         serde_json::from_str(&line).expect("json")
@@ -565,13 +724,26 @@ mod tests {
         io.read()
     }
 
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done()
+    }
+
     #[test]
-    fn the_host_says_hello_first() {
+    fn the_host_says_hello_first_with_the_watchdog_timings() {
         let (_io, _mcu, mut heard) = pair();
         let hello = next_line(&mut heard);
-        assert_eq!(hello["t"], "hello");
-        assert_eq!(hello["protocol"], PROTOCOL);
-        assert_eq!(hello["joints"], NUM_JOINTS);
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(hello["id"], 1);
+        assert_eq!(hello["params"]["protocol"], PROTOCOL);
+        assert_eq!(hello["params"]["joints"], NUM_JOINTS);
+        assert_eq!(hello["params"]["watchdog_hold_ms"], 100);
+        assert_eq!(hello["params"]["watchdog_limp_ms"], 2000);
     }
 
     #[test]
@@ -594,15 +766,15 @@ mod tests {
 
     /// The point of the backend: a write is sent and returns without anything answering it.
     #[test]
-    fn a_write_does_not_wait_for_an_answer_and_carries_the_whole_desired_state() {
+    fn a_write_does_not_wait_and_carries_an_id_and_the_whole_desired_state() {
         let (mut io, _mcu, mut heard) = pair();
         next_line(&mut heard); // hello
         io.set_gain(120).expect("gain sent");
         let gain = next_line(&mut heard);
-        assert_eq!(gain["t"], "cmd");
-        assert_eq!(gain["kp"], 120);
+        assert_eq!(gain["method"], "cmd");
+        assert_eq!(gain["params"]["kp"], 120);
         assert!(
-            gain.get("targets").is_none(),
+            gain["params"].get("targets").is_none(),
             "no pose before the loop computed one"
         );
 
@@ -611,12 +783,15 @@ mod tests {
         io.write(&JointTargets::new(targets))
             .expect("written without a reply");
         let cmd = next_line(&mut heard);
-        assert_eq!(cmd["targets"][3], 0.5);
+        assert_eq!(cmd["params"]["targets"][3], 0.5);
         assert_eq!(
-            cmd["kp"], 120,
+            cmd["params"]["kp"], 120,
             "every cmd repeats the gain, so a lost line heals"
         );
-        assert!(cmd["seq"].as_u64().unwrap() > gain["seq"].as_u64().unwrap());
+        assert!(
+            cmd["id"].as_u64().unwrap() > gain["id"].as_u64().unwrap(),
+            "ids only grow"
+        );
     }
 
     #[test]
@@ -624,7 +799,57 @@ mod tests {
         let (mut io, _mcu, mut heard) = pair();
         next_line(&mut heard);
         io.set_torque(false).expect("sent");
-        assert_eq!(next_line(&mut heard)["torque"], false);
+        assert_eq!(next_line(&mut heard)["params"]["torque"], false);
+    }
+
+    #[test]
+    fn a_reboot_names_the_servo_not_the_request() {
+        let (mut io, _mcu, mut heard) = pair();
+        next_line(&mut heard);
+        io.reboot(23).expect("sent");
+        let reboot = next_line(&mut heard);
+        assert_eq!(reboot["method"], "reboot");
+        assert_eq!(reboot["params"]["servo"], 23);
+        assert_ne!(reboot["id"], 23);
+    }
+
+    /// The co-processor says which command it last applied; the host learns it without waiting.
+    #[test]
+    fn applied_tells_the_host_which_command_landed() {
+        let (mut io, mut mcu, mut heard) = pair();
+        next_line(&mut heard);
+        io.set_torque(false).expect("sent");
+        let id = next_line(&mut heard)["id"].as_u64().unwrap();
+        assert_eq!(io.applied(), None);
+        mcu.write_all(
+            state_with(1, 0.0, &format!(r#","applied":{id},"watchdog":"ok""#)).as_bytes(),
+        )
+        .unwrap();
+        assert!(eventually(|| io.applied() == Some(id)));
+    }
+
+    /// An answer is optional and late; an error one is counted, never waited for.
+    #[test]
+    fn an_error_answer_is_counted_and_the_link_carries_on() {
+        let (mut io, mut mcu, _heard) = pair();
+        mcu.write_all(b"{\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no such method\"}}\n")
+            .unwrap();
+        mcu.write_all(b"{\"id\":1,\"result\":{\"protocol\":1}}\n")
+            .unwrap();
+        mcu.write_all(state(1, 0.4).as_bytes()).unwrap();
+        assert_eq!(settle(&mut io).expect("a state").positions[0], 0.4);
+        assert_eq!(io.shared.refused.load(Ordering::Relaxed), 1);
+        assert_eq!(io.lock().protocol, Some(1));
+    }
+
+    #[test]
+    fn an_unprompted_hello_is_a_restarted_coprocessor_not_an_error() {
+        let (mut io, mut mcu, _heard) = pair();
+        mcu.write_all(b"{\"method\":\"hello\",\"params\":{\"protocol\":2}}\n")
+            .unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("served despite the version");
+        assert_eq!(io.lock().protocol, Some(2));
     }
 
     #[test]
@@ -646,30 +871,29 @@ mod tests {
         io.read().expect("and again");
         assert_eq!(io.imu_stale(), ImuStale { total: 2, run: 2 });
         mcu.write_all(state(8, 0.1).as_bytes()).unwrap();
-        for _ in 0..200 {
+        assert!(eventually(|| {
             io.read().expect("a state");
-            if io.imu_stale().run == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(io.imu_stale().run, 0, "a new frame ends the run");
+            io.imu_stale().run == 0
+        }));
     }
 
     #[test]
     fn a_garbled_line_costs_one_frame_not_the_link() {
         let (mut io, mut mcu, _heard) = pair();
         mcu.write_all(b"{not json\n").unwrap();
+        mcu.write_all(b"{\"method\":\"state\",\"params\":{\"seq\":1}}\n")
+            .unwrap();
         mcu.write_all(state(1, 0.3).as_bytes()).unwrap();
         assert_eq!(settle(&mut io).expect("a state").positions[0], 0.3);
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 2);
     }
 
     #[test]
-    fn a_frame_without_load_is_not_a_frame_of_zero_load() {
+    fn a_state_without_load_is_not_a_state_of_zero_load() {
         let (mut io, mut mcu, _heard) = pair();
+        let zeros = serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap();
         let line = format!(
-            r#"{{"t":"state","seq":1,"positions":{0},"velocities":{0},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}}}}"#,
-            serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap()
+            r#"{{"method":"state","params":{{"seq":1,"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}}}}}}"#
         ) + "\n";
         mcu.write_all(line.as_bytes()).unwrap();
         settle(&mut io).expect("a state");
@@ -685,14 +909,13 @@ mod tests {
         temps[2] = 55.0;
         let mut hw = [0u8; NUM_JOINTS];
         hw[4] = 0x20;
-        let line = state(1, 0.0).trim_end().trim_end_matches('}').to_string()
-            + &format!(
-                r#","slow":{{"volts":7.6,"temps_c":{}}},"hw":{}}}"#,
-                serde_json::to_string(&temps).unwrap(),
-                serde_json::to_string(&hw).unwrap()
-            )
-            + "\n";
-        mcu.write_all(line.as_bytes()).unwrap();
+        let extra = format!(
+            r#","slow":{{"volts":7.6,"temps_c":{}}},"hw":{}"#,
+            serde_json::to_string(&temps).unwrap(),
+            serde_json::to_string(&hw).unwrap()
+        );
+        mcu.write_all(state_with(1, 0.0, &extra).as_bytes())
+            .unwrap();
         settle(&mut io).expect("a state");
         let slow = io.slow_sensors().expect("reported");
         assert_eq!(slow.volts, 7.6);
@@ -702,14 +925,11 @@ mod tests {
 
     #[test]
     fn a_closed_link_is_a_failed_read() {
-        let (mut io, mcu, _heard) = pair();
+        let (mut io, mcu, heard) = pair();
+        // Both ends of the co-processor's side, or the socket stays open.
         drop(mcu);
-        for _ in 0..200 {
-            if io.shared.dead.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        drop(heard);
+        assert!(eventually(|| io.shared.dead.load(Ordering::Relaxed)));
         assert!(io.read().is_err());
     }
 }
