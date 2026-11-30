@@ -168,17 +168,140 @@ It ends `PASSED: 0 check(s) failed`.
   against `robotd`'s 50 Hz loop. `coproc_pty` streams at 100 Hz for that reason.
 - **`robot relax` refuses:** it asks for `--yes`, because on a robot it drops it.
 
-## On the board
+## On the board: building and flashing (draft — not yet run)
 
-Not built in this repository's CI, and not yet compiled for the board. With arduino-cli and the
-`arduino:mbed_nano` core installed:
+> **Draft.** Nothing in this section has been run yet: this repository's CI does not build the
+> sketch, and the environment it was written in had no Arduino toolchain and no board. Follow it,
+> and correct it where reality differs — that is how it stops being a draft.
+
+The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
+drivers are still to do), so for now the board needs **nothing connected but USB**, and every
+step below is safe on a bare board.
+
+### 1. What you need
+
+- An Arduino Nano 33 BLE Sense Rev2 and a micro-USB cable that carries data, not only power.
+- A Linux or macOS machine with this repository checked out. (Windows should work with
+  `arduino-cli`, but `coproc_tool.py` opens ports with `termios`, so on Windows it needs pyserial.)
+- Python 3 for the checker. pyserial is optional.
+
+### 2. Install the toolchain
+
+Install `arduino-cli` (see arduino.github.io/arduino-cli for the installer or a package), then the
+board's core — "Arduino Mbed OS Nano Boards":
+
+```sh
+arduino-cli core update-index
+```
+
+```sh
+arduino-cli core install arduino:mbed_nano
+```
+
+```sh
+arduino-cli core list
+```
+
+The last should list `arduino:mbed_nano`. The Nano 33 BLE Sense Rev2 uses the same board as the
+Nano 33 BLE: FQBN `arduino:mbed_nano:nano33ble`.
+
+**Linux only — the port's permissions.** Either add yourself to the group that owns the port and
+log in again:
+
+```sh
+sudo usermod -aG dialout "$USER"
+```
+
+or install the udev rules the core ships with: its `post_install.sh`, under
+`~/.arduino15/packages/arduino/hardware/mbed_nano/<version>/`, run with `sudo`.
+
+### 3. Find the board
+
+Plug it in, then:
+
+```sh
+arduino-cli board list
+```
+
+It should show a port — `/dev/ttyACM0` on Linux, `/dev/cu.usbmodem…` on macOS — with
+`arduino:mbed_nano:nano33ble`. Use that port in every command below.
+
+### 4. Compile
+
+From the repository root. `--library` hands the compiler the core (an Arduino library, by its
+`library.properties`) and the vendored ArduinoJson:
 
 ```sh
 arduino-cli compile --fqbn arduino:mbed_nano:nano33ble \
   --library coproc-firmware/core --library coproc-firmware/third_party/ArduinoJson \
   coproc-firmware/arduino/coproc
+```
+
+If it fails on a C++ language feature, the core may be compiling with an older `-std` than the
+C++17 the core is written for; try adding:
+
+```sh
+--build-property "compiler.cpp.extra_flags=-std=gnu++17"
+```
+
+### 5. Upload
+
+```sh
 arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p /dev/ttyACM0 coproc-firmware/arduino/coproc
 ```
+
+If the upload cannot find or open the board, **double-tap the reset button**: the orange LED
+pulses and the board is in its bootloader. Run `arduino-cli board list` again — the port can change
+— and upload to the port it shows now.
+
+### 6. Check it
+
+The board now speaks the protocol on USB. Close anything else holding the port (an Arduino IDE
+serial monitor), then run the conformance checker against it:
+
+```sh
+python3 coproc-firmware/tools/coproc_tool.py check --port /dev/ttyACM0
+```
+
+It should end `PASSED: 0 check(s) failed`, as it does against `coproc_pty`. The watchdog checks
+enable torque on the fake servos only, so they are safe now. **Once real servos are on the bus,
+add `--skip-watchdog`, or put the robot on a stand** — and never use `--move` off a stand.
+
+Then `robotd` against the board is the development-machine procedure above with the board's port
+in place of the pty:
+
+```sh
+RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
+  --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
+```
+
+### The Arduino IDE instead
+
+1. **Boards Manager:** install "Arduino Mbed OS Nano Boards"; select *Arduino Nano 33 BLE* and the
+   port.
+2. **Libraries:** copy `coproc-firmware/core` to `~/Arduino/libraries/MicroduckCoproc`, and
+   `coproc-firmware/third_party/ArduinoJson` to `~/Arduino/libraries/ArduinoJson` (or zip each and
+   use *Sketch → Include Library → Add .ZIP Library*). These are copies: re-copy after pulling.
+3. Open `coproc-firmware/arduino/coproc/coproc.ino` and **Upload**. Close the IDE's serial
+   monitor before running the checker — two programs cannot share the port.
+
+### When it does not work
+
+| symptom | likely cause |
+|---|---|
+| `Platform 'arduino:mbed_nano' not found` | step 2's `core install` was not run, or `update-index` first |
+| `coproc.h: No such file or directory` | the `--library` paths are not relative to where you ran the command; run from the repo root |
+| errors about C++ features (`if constexpr`, structured bindings, …) | the `-std` flag in step 4 |
+| `permission denied` on `/dev/ttyACM0` | Linux permissions, step 2; log in again after `usermod` |
+| `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
+| the checker sees no `state` | another program has the port open, or the wrong port |
+| the checker's rate check fails | report it — it is one of the things this draft has not seen; see the `Serial.write` TODO in the sketch |
+
+### What to report back
+
+The `arduino-cli` and core versions (`arduino-cli version`, `arduino-cli core list`), the
+compile's last lines (flash and RAM use), any step that needed changing, and the checker's output.
+That is what turns this section from a draft into instructions.
 
 ## Still to do
 
