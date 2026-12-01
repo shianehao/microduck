@@ -66,3 +66,9 @@ sub-agent**, not inline in the main conversation. The main session scopes the ch
 sub-agent a self-contained brief (files, the owning design doc, what done looks like, which tests
 to run), reviews what comes back, and reports to the owner. Docs-only edits, git housekeeping and
 answering questions stay in the main session.
+
+**Reply to the owner in Traditional Chinese (Taiwan, 繁體中文).** Every message to the owner — answers,
+reports, summaries — is in Traditional Chinese, whatever language the request or the tool output was
+in. What goes into the repository (code, comments, commit messages, PR descriptions, design docs)
+stays in English, as the repository's convention is; `docs/ideas/porting.md` is the one page
+written in Traditional Chinese.
