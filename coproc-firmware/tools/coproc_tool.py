@@ -821,9 +821,8 @@ def run_stress(args) -> int:
 
 
 def run_bench(args) -> int:
-    """One A/B row for the board's receive variants (README, "Round 3"): stats, stress, stats,
-    summarised on one line. Flash the variant first; peaks are since boot, so a freshly flashed
-    board gives a row that is this run's alone."""
+    """One row for a board build (coproc.md §6.2): stats, stress, stats, summarised on one line.
+    Peaks are since boot, so a freshly flashed board gives a row that is this run's alone."""
     r = stress_traffic(args)
     if r is None:
         print("FAIL no answer to hello")
@@ -900,7 +899,7 @@ def main() -> int:
     sr.add_argument("--burst", type=int, default=5,
                     help="cmds sent back to back once a second (0: none)")
     b = sub.add_parser("bench", help="stats, stress, stats on one port, summarised on one line "
-                                     "(variant, refused, peaks) for an A/B table")
+                                     "(firmware, refused, rx_size_fixed, peaks)")
     b.add_argument("--port", required=True)
     b.add_argument("--baud", type=int, default=1_000_000)
     b.add_argument("--seconds", type=float, default=30.0)

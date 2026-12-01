@@ -39,7 +39,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.1";
+  const char* firmware = "microduck-coproc/0.2";
 
   Config();
 };
@@ -77,7 +77,7 @@ struct LinkStats {
   uint32_t gapMaxUs = 0;    // the longest time between two loop passes
   uint32_t rxIsrMaxUs = 0;  // the longest receive interrupt
   // Received packets whose length the USB driver's size register misreported and the sketch's
-  // fix corrected (README, "Round 3"); 0 on a build without the fix.
+  // fix corrected (coproc.md §6.2); 0 on a link without that driver.
   uint32_t rxSizeFixed = 0;
   uint32_t connects = 0;    // times a host opened the port
 

@@ -594,7 +594,7 @@ void Coproc::sendDoc(JsonDocument& doc) {
   // Written whole or not at all: half a line would cost the host the next one too, which it would
   // read glued to this one. Serialized once, into out_, and dropped if it filled out_ — measuring
   // first would format every number twice, and number formatting is most of a frame's cost on the
-  // board (README, "Round 3").
+  // board (README, "Finding the lost bytes").
   if (doc.overflowed()) {
     ++counters_.outOverflow;
     return;
