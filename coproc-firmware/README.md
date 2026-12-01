@@ -10,10 +10,11 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 **Status: step 1, and both drivers written.** The protocol core is complete and tested on the
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
 host-tested on simulated servos but has **not yet run on a servo**; the BMI270 driver and fusion
-(0.7) are written and host-tested on a simulated chip but have **not yet run on the board**. The
-default build still runs on fake servos and a fake IMU. See [The Feetech HD-1910
+(0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
+agrees with the accelerometer on every axis. The default build still runs on fake servos and a
+fake IMU. See [The Feetech HD-1910
 bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo) and [The BMI270 and the
-fusion](#the-bmi270-and-the-fusion-07-not-yet-on-the-board).
+fusion](#the-bmi270-and-the-fusion-07-checked-on-a-bare-board).
 
 ## Layout
 
@@ -829,7 +830,7 @@ torque and needs the owner's go-ahead**, given at the bench for that step.
    (answer `{}`), a second at once (code 2), and after about a second the servo should be back at
    P 2 (read register 50 with FD later, or feel it) and limp until a `cmd` asks for torque.
 
-## The BMI270 and the fusion (0.7, not yet on the board)
+## The BMI270 and the fusion (0.7, checked on a bare board)
 
 [`docs/design/coproc.md`](../docs/design/coproc.md) §6.6 owns the decisions — the chip's settings
 and why, the start-up, the fusion, what `ready` means, the frames, the mounting rotation, the
@@ -882,7 +883,7 @@ step says what to look for; report the outputs.
    ```
    Want `firmware` `microduck-coproc/0.7 usbfix bmi270`, and in `imu`: `state` `running`,
    `init_failures` 0, `chip_id` 36 (0x24), `internal_status` 1, `i2c_errors` 0, `init_ms` about
-   400, and — if the board lay still since it started — `ready` true with `ready_ms` about 1400.
+   500, and — if the board lay still since it started — `ready` true with `ready_ms` about 1500.
    What else means:
    - `state` `failed`, `last_error` `no answer from the BMI270`: the chip is not answering at 0x68 on
      `Wire1` — rebuild with `--define COPROC_IMU_I2C_HZ=100000`; report it if that changes nothing.
@@ -902,30 +903,48 @@ step says what to look for; report the outputs.
    **down** when gravity reads `[+1,0,0]` is the board's +x end, likewise +y; components facing
    down read `[0,0,+1]`. Note which edges these are against the silkscreen (the USB end, the end
    with the antenna, the side with D2, …). Four edges and two faces should give ±1 on each axis
-   once, and the three form a right-handed set: with the components up, the +y edge is a quarter
-   turn counter-clockwise from the +x edge, seen from above. This is what `IMU_BOARD_TO_TRUNK` will
+   once, and the three form a right-handed set. Check that without turning anything: components
+   up and the USB connector pointing away from you, the +x side should be on your right when +y
+   is the USB end. (Judging "counter-clockwise" while turning the board misled the first bench.) This is what `IMU_BOARD_TO_TRUNK` will
    be set from.
-5. **The gyro's signs**, flat again. Turn the board a quarter turn counter-clockwise seen from
-   above, in about a second: the gyro's z reads about +1.5 rad/s while it turns, and yaw grows by
-   about +90. Lower the +x end (found in 4) a quarter turn: the gyro's y is positive, pitch grows
+5. **The gyro's signs**, checked against the accelerometer rather than by eye: record `watch
+   --imu` through tilts from one resting pose to another, and compare the gyro integrated over each
+   with `angle · unit(g_after × g_before)` — sign and size should agree. For z, stand the board on
+   an edge and turn it in its own plane from one edge-down pose to the next. (By eye: a turn
+   counter-clockwise seen from above reads +z and yaw grows.) Lower the +x end (found in 4) a quarter turn: the gyro's y is positive, pitch grows
    to about +90, gravity goes to `[+1,0,0]`. Lift the +y end: the gyro's x is positive, roll grows
    positive. A sign the other way is a bug to report, not to correct in the mounting.
 6. **Time to ready.** Press reset with the board flat and start `watch --imu` at once: the line
-   `-- imu_ready True at …` should come about 1.4 s after the reset; `stats` then shows `ready_ms`.
+   `-- imu_ready True at …` should come about 1.5 s after the reset; `stats` then shows `ready_ms`.
    Press reset again while holding the board in your hand and keep holding it: `ready` should stay
-   false until it has been put down still for a second. If it never becomes ready on the bench at
+   false until it has been put down still for a second or two (a full 1 s rest window has to
+   fit). If it never becomes ready on the bench at
    all, report `still_windows` (0) and a `watch --imu` sample: the rest thresholds are too tight for
    this board.
 7. **A minute at rest.** Leave it flat for 60 s with `watch --imu --seconds 60 --every 5`, then
    `stats`. Want yaw drifting less than a degree, `still_windows` growing about one a second,
    `missed` 0 or close, `duplicates` about a quarter of `samples`, `saturated` 0. Report `bias`,
-   `read_max_us` (~600 expected at 400 kHz), `step_max_us` (~1600) and `link`'s `tick_max_us`.
+   `read_max_us` (~1300 seen at 400 kHz), `step_max_us` (~2000) and `link`'s `tick_max_us`.
 8. **A shake.** Shake it hard for a second and put it down: `ready` stays true, gravity comes back
    to `[0,0,-1]` within a few seconds (the accelerometer's pull is slow on purpose), `saturated`
    may count.
 
 Report the `stats` of steps 1 and 7, a `watch --imu` line per pose of step 4 with the edge names,
 the signs of step 5, and the time of step 6.
+
+**On the bare board** (2026-12-01, PR #13; `0.7 usbfix bmi270`, 131544 B flash, 70720 B RAM):
+
+| | seen |
+|---|---|
+| start | `running`, `chip_id` 36, `internal_status` 1, `i2c_errors` 0 throughout, `init_ms` 495, `ready_ms` 1535 flat (four boots alike); no 100 kHz fallback needed |
+| `check` | PASSED, the IMU check over 201 ready frames |
+| flat | gravity `[-0.011,+0.013,-1.000]`, roll and pitch within 1°, gyro within ±0.005 rad/s |
+| axes | **+x = the D2–D12 side, +y = the USB end, +z = out of the component side**: right-handed (D2–D12 on the right with USB pointing away) |
+| gyro signs | x and y over 10 tilts, z over 5 in-plane turns in both directions: the integrated gyro matches `angle · unit(g_after × g_before)` in sign and size |
+| rest, 60 s | yaw drift ~0.01°, `missed` 3, `bias` ~[0.003, 0.002, 0.002] rad/s, `read_max_us` ~1270, `step_max_us` ~2000 |
+| shake | `saturated` 21, `ready` stayed true, gravity back flat |
+| after a hand-held boot | ready ~2 s after being put down |
+| `bench` 30 s, fresh boot | refused 0, `rx_ring_peak` 1915: the IMU costs the USB path nothing; the other way, `missed` 22 of 7511 samples (0.3 %) and `read_max_us` 5638 under that load |
 
 ## Still to do
 
@@ -934,10 +953,9 @@ the signs of step 5, and the time of step 6.
   direction table, the receive interrupt's cost at 1 Mbps, whether a missing servo in a sync read
   delays the ones after it, whether mode 4 honours the torque limit, the gain scale (coproc.md
   §6.5), and the real joint limits (the core clamps to ±π until then).
-- **The BMI270 on the board**: the bench plan above. Open until then: that the chip starts on this
-  board at 400 kHz, its axes against the silkscreen and the gyro's signs, what a read really costs
-  the loop, whether the chip's updates line up with the sensor time as assumed (`missed`), and
-  whether the rest thresholds suit a board whose servos hold (coproc.md §6.6).
+- **The BMI270 under load**: benched on a bare board (see above). Still open: whether the rest
+  thresholds suit a board whose servos hold (a buzzing robot may never look still — coproc.md
+  §6.6), and `missed` while the loop also carries the servo bus.
 - **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
   it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),

@@ -556,109 +556,11 @@ driver is built) refuses goals, torque on, gain and torque limit with a bus erro
 but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, the others reading
 0 — never for a robot.
 
-**Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
-between the board's UART and the bus and whether it echoes; the speed and current units; the
-direction table; whether a missing servo in a sync read delays the ones after it; the receive
-interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; the gain scale.
-
-### 6.6 The BMI270 and the fusion
-
-The driver is `coproc-firmware/core/bmi270.h` (`Bmi270`, the chip; `Bmi270Imu`, a `coproc::Imu`),
-over an `I2cPort`, with every register and value in `bmi270_regs.h` and its source; the fusion is
-`imu_fusion.h`; where the board sits is `imu_config.h`. Host-tested on a register-level simulated
-chip (`test/sim_bmi270.h`) alone and under the real core, and on synthetic motion
-(`test/test_imu_fusion.cpp`); `coproc_pty --bmi270` runs it for `coproc_tool.py check`. **It has
-not run on the board.** The sketch selects it with `COPROC_IMU_BMI270=1`, off by default.
-
-**The chip.** The Nano 33 BLE Sense Rev2's BMI270 is on the board's internal I2C (`Wire1`, P0.14
-and P0.15) at 0x68, behind a switched supply and switched pull-ups that the board core turns on
-before the sketch starts (the sketch's comment cites the variant). Its start-up is Bosch's Sensor
-API's (`bmi2.c` v2.71.8, cited per step in `bmi270_regs.h`): CHIP_ID 0x24, a soft reset, advanced
-power save off, Bosch's 8 KB configuration file uploaded in 64-byte chunks with INIT_CTRL 0 then
-1, INTERNAL_STATUS read until init_ok (first at 140 ms, as Bosch waits), the gyro's cross-axis
-factor from feature page 0, the settings written and read back, then 50 ms for the gyro to start.
-The configuration file is vendored unchanged with its BSD-3-Clause licence in
-`coproc-firmware/third_party/bosch_bmi270/` — not the Arduino library, so the driver stays
-portable and host-testable; Bosch's 328-byte "maximum FIFO" variant was not chosen, because the
-8 KB file is the one proven on this board (Arduino's library loads it).
-
-**Settings, and why.**
-
-| setting | value | why |
-|---|---|---|
-| accelerometer range | ±8 g | a footfall or a fall exceeds ±4 g; a clipped accelerometer only loses the correction, which the gate below drops anyway, but ±8 g keeps impacts measurable for the stats |
-| gyro range | ±2000 °/s | a saturated gyro corrupts the integrated attitude, and a fall reaches several hundred °/s; at 0.061 °/s a count the resolution is still finer than the noise (~0.07 °/s rms) |
-| output rate | 200 Hz, both | four samples per 50 Hz control tick and two per 100 Hz `state` frame; the integration error at the rates a fall reaches is small at 5 ms |
-| filters | performance mode, `normal` bandwidth (−3 dB about 80 Hz accelerometer, 75 Hz gyro) | the datasheet's performance-mode recipe; no extra lag on the gyro the policy reads |
-| reads | one 24-byte burst (status, data, sensor time) every 4 ms | faster than the 5 ms sample period, so none is missed while the loop keeps up; the drdy bit says whether a read found a new sample (about one in five does not) |
-
-**Time.** A sample's interval is the chip's, not the loop's. The Bosch IMUs update their data
-registers on the sensor time's tick — at 200 Hz, as bit 7 of the 25.6 kHz count toggles — so
-`time >> 7` numbers the samples and the difference since the last says how many 5 ms periods a
-sample stands for. A loop that stalls loses samples (`missed`) but not time. Should the BMI270's
-updates not line up with bit 7, an edge read counts a period too few or too many and the next
-corrects it, so the total stays right; the bench checks it (`missed` near 0 at rest). The read costs ~0.6 ms of blocking I2C at 400 kHz (`read_max_us`)
-every 4 ms; a start-up step ~1.6 ms at most (`step_max_us`), so even a restart mid-walk never holds
-the loop for longer, and a start-up takes about 0.4 s.
-
-**Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
-load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
-`failed` with the reason in `last_error`. Running, a failed read is no sample; ten in a row
-(40 ms), or no new sample for 50 ms, start the chip again from its reset (`restarts`).
-
-**What `read` reports.** Running with a sample at most 20 ms old: the fusion's estimate. Running
-with an older one (reads failing): `false`, and the frame is skipped, never sent with an old
-reading. **Not running at all** — starting, restarting, or failed: `true`, with `imu_ready` false
-and a gyro of zeros, so the servos' readings still reach the host. A host gates the policy, the
-fall detector and odometry on `imu_ready`, so those values are never used; and a board whose IMU
-never starts fails the checker's frozen-gyro rule (§3.3.1), as it should.
-
-**The fusion.** Mahony's complementary filter, proportional only, in float:
-
-- The gyro (less its bias) is integrated as an exact rotation per sample. The accelerometer pulls
-  the estimated up toward the measured one at **kp = 0.5 /s** (a 2 s time constant; walking's
-  accelerations, at a few Hz, are left to the gyro), weighted down to nothing as |a| moves from
-  10 % to 20 % away from 1 g, so an impact does not tilt the horizon. Mahony over Madgwick: the
-  same cost, and its correction is a rate whose gain is a time constant, so the gate and the gain
-  have a meaning one can check (`fusion_accelerometer_corrects_a_tilt_error`: 10° closes to 3.7°
-  in 2 s, e⁻¹).
-- **No integral term.** The gyro bias comes from **rest**: one second in which every gyro axis
-  stays within 0.05 rad/s (max − min), every accelerometer axis within 0.5 m/s², the mean rate
-  under 0.05 rad/s on every axis and the mean |a| within 10 % of 1 g. Its mean gyro is the bias,
-  yaw included, which an integral on the accelerometer's error cannot see; every later rest
-  measures it again (`still_windows`), so a bias that drifts with temperature is followed while
-  the robot stands.
-- **No magnetometer.** Yaw starts at 0 at the first rest and drifts only with what is left of the
-  bias — the game rotation vector the XL330 robots' LSM6DSV16X gave (`duck-control/src/imu.rs`).
-
-**`ready`, honestly.** False from start (and from any restart of the chip) until the first rest
-has been measured: the bias is known and the tilt is the rest's mean accelerometer. So a board
-lying still is ready about 1.4 s after power-on (0.4 s of start-up, 1 s of rest), and one that is
-moving is not ready until it has been still for a second — what `robotd` already tells the person
-("IMU converging (keep the robot still)"). Once ready it stays ready through impacts, saturation
-and walking; only a gap of more than 100 ms between samples (the attitude across it is unknown)
-or a restart of the chip clears it. Before ready the estimate follows the accelerometer quickly
-(kp 5 /s) so a view of it is not stale, but it is flagged.
-
-**Frames**, as the host's (`duck-control/src/imu.rs` `ImuData`; the simulator sends the same):
-trunk x forward, y left, z up; `gyro` in the trunk frame; `gravity` world down seen from the trunk,
-`q⁻¹·[0,0,−1]·q`, upright `[0,0,−1]` and pitched forward `+x` (`fall.rs`); `quat` trunk → world,
-scalar first, with w ≥ 0 as the LSM6DSV16X's was. `coproc_tool.py check` checks that a ready
-frame's gravity and quat are unit and agree.
-
-**Mounting.** `IMU_BOARD_TO_TRUNK` (`imu_config.h`) rotates each sample from the board's frame —
-the BMI270's own axes — into the trunk's, accelerometer and gyro alike, before the fusion: the
-role `SflpDecoder::DEFAULT_MOUNT` played on the host. It is **identity until the board is
-mounted** (lying flat, components up, reads upright): neither `porting.md` nor the replica (whose
-body IMU was a separate board) says where it goes. The README's bench plan reads the board's axes;
-the robot standing upright sets the rotation.
-
-**Not yet known, for the bench** (the README's bench plan walks them): that the chip starts on
-this board as it does in the simulator (`state` `running`, `init_failures` 0) and at 400 kHz
-(`i2c_errors` 0); the board's axes against its silkscreen; the gyro's signs; `read_max_us` on
-the real bus; the noise at rest against the rest thresholds (a robot whose servos buzz may never
-look still); that `missed` stays near 0 while the loop carries USB and the servo bus; the time to
-`ready`.
+**Checked on a bare board** (2026-12-01, PR #13; the README has the table): it starts at 400 kHz
+with no I2C error, the axes and gyro signs are as above, a read costs ~1.3 ms on the real bus,
+yaw drifts ~0.01° a minute at rest, and heavy USB traffic costs it 0.3 % of samples. **Still
+open**: the rest thresholds against a robot whose servos hold (one that buzzes may never look
+still), and `missed` while the loop also carries the servo bus.
 
 ## 7. Not covered yet
 
