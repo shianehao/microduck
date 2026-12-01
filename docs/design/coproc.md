@@ -399,6 +399,45 @@ The decision is `coproc-firmware/core/status_led.h`, tested on the host; the ske
 and writes a pin only when it changes. The orange LED is D13, also SPI's SCK: an SPI device on the
 board would take it over.
 
+### 6.4 Reading `cmd` lines: the scanner, and what was measured against it
+
+A `cmd` is the line the firmware reads 50 times a second, so its cost decides how much input the
+loop can absorb in a burst. The firmware reads the host's `cmd` shape in place
+(`coproc-firmware/core/cmd_scan.h`), with ArduinoJson's own number parser, and hands any other line
+— or any `cmd` it does not recognise or that is damaged — to ArduinoJson. So a line's answer does
+not depend on which path read it; the host tests feed the same normal, odd and damaged lines to
+both and require identical answers, `applied`, watchdog and bus traffic. `link.fast_cmds`
+(§3.2.1) counts the lines the scanner took.
+
+Instructions per line on a Cortex-M4F (qemu, the board's flags, 2026-12-01), the decode step only:
+
+| parser | 383-byte `cmd` | 195-byte `cmd` |
+|---|---|---|
+| the scanner (firmware 0.4) | 15.9k | 10.3k |
+| ArduinoJson 7.4.2, as 0.3 used it | 30.1k | 22.5k |
+| mjson (cesanta, `696969c`), `mjson_find` + `mjson_next` | 2,370k | 641k |
+| mjson, one `mjson()` pass with a callback, its fastest use | 547k | 141k |
+| the same, with mjson's `double` changed to `float` | 23k | 18k |
+
+**mjson is not used**, for three reasons:
+
+- **Speed.** It parses every number in `double`, which is software on the M4F (about 12k
+  instructions for one 19-digit target), re-reads the line for each lookup, and `mjson_next`
+  re-tokenises an array from its start on every call. Even a `float` build in its fastest use
+  loses to the scanner.
+- **Damaged lines.** `mjson_find` returns the same result for "member absent" and "line does not
+  parse", and it stops at the member it finds. A `cmd` cut after `targets` would be applied, and
+  one cut inside `targets` would be taken as having none and would still feed the watchdog. Today
+  both are refused with -32700, which is what §6.2's check counts on. Closing that gap needs a full
+  validation pass, which alone costs 3–11 times the scanner's whole decode.
+- **No saving.** ArduinoJson still writes `state` and reads `hello` and `reboot`, so mjson would be
+  added code, not a replacement. Its `double` `id` also cannot carry a u64 exactly.
+
+On the board, 0.4 against 0.3 under `coproc_tool.py bench` (30 s, 1616 `cmd`s, PR #11): 0 refused,
+`fast_cmds` 1616, the longest drain pass 10.9 → 7.3 ms, the receive ring's peak 3899 → 3264 bytes.
+Not the full 2.4 times the instruction counts promise, because a drain pass also pays for the USB
+interrupts that land during it.
+
 ## 7. Not covered yet
 
 - `servo_identity` and the impact guard are `None` from this backend; neither is needed to walk.
