@@ -25,6 +25,7 @@ test/                 host unit tests (a small self-written harness; no framewor
 host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal
 arduino/coproc/       the sketch: the core wired to USB CDC, millis() and (for now) fakes
 tools/coproc_tool.py  a Python fake co-processor, and a conformance checker for any co-processor
+tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
 ```
 
@@ -263,7 +264,15 @@ Sketch uses 101776 bytes (10%) of program storage space. Maximum is 983040 bytes
 Global variables use 56488 bytes (21%) of dynamic memory, leaving 205656 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-One `#warning` from the core about the low-frequency clock source is expected and harmless.
+One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
+figure moves by some tens of bytes with where the core is installed (it embeds source paths).
+
+`coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
+`--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
+prints the two lines above. It fails on a compile error, or when flash or RAM use is over
+`--max-flash-pct` / `--max-ram-pct` (80 each by default). It needs `arduino-cli` on `PATH` (or
+`ARDUINO_CLI`); `--install` first installs the core at the version above, and it passes
+`HTTPS_PROXY` on as `ARDUINO_NETWORK_PROXY`. Run it after every firmware change.
 
 ### 5. Upload
 
