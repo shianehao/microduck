@@ -7,7 +7,8 @@
     coproc_tool.py check --port PATH      the host's side, checking a co-processor against §3/§5
     coproc_tool.py check                  starts `fake` itself and checks that
     coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
-    coproc_tool.py stats --port PATH      the link counters a co-processor reports in hello
+    coproc_tool.py stats --port PATH      the link and bus counters a co-processor reports in hello
+    coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
 
 Standard library only. A real serial port is opened with termios; pyserial is used instead when it
 is installed and termios cannot set the requested speed.
@@ -729,23 +730,63 @@ def run_check(args) -> int:
     return finish(ok, h)
 
 
-def link_stats(h: Host) -> dict | None:
-    """The `link` counters from a hello answer (§3.2.1: members beyond `protocol` are allowed).
-    A hello without durations changes no setting."""
+def hello_result(h: Host) -> dict | None:
+    """The hello answer's result (§3.2.1: members beyond `protocol` are allowed). A hello without
+    durations changes no setting."""
     rid, _ = h.request("hello", {"protocol": PROTOCOL})
     a = h.answer(rid, timeout=1.0)
     result = (a or {}).get("result")
-    return result.get("link") if isinstance(result, dict) else None
+    return result if isinstance(result, dict) else None
+
+
+def link_stats(h: Host) -> dict | None:
+    """The `link` counters from a hello answer."""
+    result = hello_result(h)
+    return result.get("link") if result else None
 
 
 def run_stats(args) -> int:
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
-    stats = link_stats(h)
+    result = hello_result(h)
+    stats = result.get("link") if result else None
     if stats is None:
         print("no `link` in the hello answer: a co-processor without the counters, or no answer")
         return 1
     print(json.dumps(stats))
+    # A real servo bus driver's counters (firmware 0.6 with the Feetech driver built in).
+    if isinstance(result.get("bus"), dict):
+        print("bus " + json.dumps(result["bus"]))
+    return 0
+
+
+def run_watch(args) -> int:
+    """Listen only: print one joint's readings a few times a second, sending nothing. For a servo
+    bench where nothing may move — a co-processor with no `cmd` goes limp at its watchdog, and a
+    read-only build cannot do otherwise. Turn the horn by hand and watch the angle and speed."""
+    h = Host(Link(args.port, args.baud))
+    j = args.joint
+    end = time.monotonic() + args.seconds
+    slow = None
+    last_seq = None
+    while time.monotonic() < end:
+        time.sleep(args.every)
+        p = h.latest()
+        if p is None:
+            print("no state yet (a bus read failing: `stats` says why)")
+            continue
+        if p.get("slow"):
+            slow = p["slow"]
+        seq = p.get("seq")
+        cur = p.get("currents_ma")
+        hw = p.get("hw")
+        print(f"seq {seq}{' (repeat)' if seq == last_seq else ''} | joint {j}: "
+              f"{p['positions'][j]:+.4f} rad {p['velocities'][j]:+.3f} rad/s"
+              + (f" {cur[j]:.0f} mA" if cur else "")
+              + (f" | {slow['volts']:.2f} V {slow['temps_c'][j]:.0f} C" if slow else "")
+              + (f" | hw {hw[j]:#04x}" if hw else "")
+              + f" | torque {p.get('torque')} watchdog {p.get('watchdog')}")
+        last_seq = seq
     return 0
 
 
@@ -894,6 +935,13 @@ def main() -> int:
     st = sub.add_parser("stats", help="print the link counters a co-processor reports in its hello result")
     st.add_argument("--port", required=True)
     st.add_argument("--baud", type=int, default=1_000_000)
+    w = sub.add_parser("watch", help="listen only: one joint's angle, speed, current, volts, "
+                                     "temperature and hw, a few times a second; sends nothing")
+    w.add_argument("--port", required=True)
+    w.add_argument("--baud", type=int, default=1_000_000)
+    w.add_argument("--joint", type=int, default=0, help="index in JOINT_NAMES order (0..14)")
+    w.add_argument("--seconds", type=float, default=30.0)
+    w.add_argument("--every", type=float, default=0.2, help="seconds between lines")
     sr = sub.add_parser("stress", help="robotd's cmd traffic, with bursts; every refusal is a damaged line")
     sr.add_argument("--port", required=True)
     sr.add_argument("--baud", type=int, default=1_000_000)
@@ -913,6 +961,8 @@ def main() -> int:
         return run_bench(args)
     if args.mode == "stats":
         return run_stats(args)
+    if args.mode == "watch":
+        return run_watch(args)
     if args.mode == "stress":
         return run_stress(args)
 

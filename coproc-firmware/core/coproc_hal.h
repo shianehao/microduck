@@ -43,6 +43,24 @@ enum class BusStatus : uint8_t {
   Busy,   // a reboot is still in progress (code 2)
 };
 
+// What a real bus driver can say about itself, for a person reading the hello result's `bus`
+// member (coproc.md §3.2.1). Counts since boot; maxima since boot.
+struct BusStats {
+  const char* driver = "";    // which driver, and how it was built ("feetech", "read-only", …)
+  uint32_t cycles = 0;        // read transactions finished
+  uint32_t replies = 0;       // servo answers that were used
+  uint32_t timeouts = 0;      // answers that never came (a servo per missing answer)
+  uint32_t badChecksum = 0;   // answers whose checksum did not match
+  uint32_t badFrames = 0;     // malformed, unexpected id or length, or an echo that did not match
+  uint32_t echoSeen = 0;      // our own broadcast read back while no echo was expected
+  uint32_t queueFull = 0;     // writes refused because the transmit queue was full
+  uint32_t refused = 0;       // writes refused because the build is read-only
+  uint32_t reboots = 0;       // servo reboots sent
+  uint32_t cycleMaxUs = 0;    // the longest read transaction, request to last answer
+  uint32_t pollMaxUs = 0;     // the longest the driver held the loop in one step
+  uint16_t stale = 0;         // a bit per joint (JOINT_IDS order) with no fresh reading now
+};
+
 // The servo bus. Every call is for all joints at once except `reboot`.
 //
 // Contract the core keeps, so a driver need not defend against it: `writeGoals` is only called
@@ -61,6 +79,11 @@ class Bus {
   virtual BusStatus setPwmLimit(uint16_t pwm) = 0;
   // `joint` is an index into JOINT_IDS, not a bus ID.
   virtual BusStatus reboot(size_t joint) = 0;
+  // A driver's own counters, reported in the hello result; false (the default) reports none.
+  virtual bool stats(BusStats& out) {
+    (void)out;
+    return false;
+  }
 };
 
 // The IMU after fusion, already in the trunk frame (§3.3.1 `imu`).

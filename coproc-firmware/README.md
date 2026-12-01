@@ -7,8 +7,10 @@ not restate it. `duck-control/src/coproc.rs` is the host half.
 
 First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with the onboard BMI270.
 
-**Status: step 1.** The protocol core is complete and tested on the host, and runs against the real
-`robotd`. The servo and IMU drivers do not exist yet: the sketch runs the core on fakes.
+**Status: step 1, and the servo driver written.** The protocol core is complete and tested on the
+host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
+host-tested on simulated servos but has **not yet run on a servo**; the default build still runs on
+fake servos, and the IMU is a fake. See [The Feetech HD-1910 bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo).
 
 ## Layout
 
@@ -22,12 +24,18 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   cmd_scan.h            the host's every-tick `cmd`, read in place; any other line goes to ArduinoJson
   status_led.h          what the board's status LEDs show, decided where the tests can see it
   fake_hal.h            a body made of nothing: for tests, the pty simulator and the sketch
+  feetech_regs.h        the HD-1910's instructions and registers, each with its source
+  feetech_protocol.h/.cpp  Feetech packets: build, checksum, sign-magnitude, a status parser
+  feetech_bus.h/.cpp    FeetechBus, the HD-1910 bus as a coproc::Bus over a HalfDuplexPort
+  feetech_config.h      the per-robot table: each joint's direction and zero (calibration fills it)
   library.properties    so the board build can take core/ as an Arduino library
 test/                 host unit tests (a small self-written harness; no framework is needed)
+  sim_feetech.h         fifteen simulated HD-1910s on one half-duplex line, for the driver's tests
 host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal
-arduino/coproc/       the sketch: the core wired to USB CDC, millis() and (for now) fakes
-tools/coproc_tool.py  a Python fake co-processor, and a conformance checker for any co-processor
-tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits
+arduino/coproc/       the sketch: the core wired to USB CDC, millis(), fakes or the Feetech bus
+tools/coproc_tool.py  a Python fake co-processor, a conformance checker, and bench helpers
+tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits and
+                        --define for the sketch's build switches
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
 ```
 
@@ -182,9 +190,9 @@ It ends `PASSED: 0 check(s) failed`.
 > `cmd` under `bench` or `robotd`. (Steps 2 and 4 were first run in a Linux
 > container with `arduino-cli` 1.3.1; the results matched.)
 
-The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
-drivers are still to do), so for now the board needs **nothing connected but USB**, and every
-step below is safe on a bare board.
+The sketch, as built by default, runs the core on **fake** servos and a **fake** IMU (the
+Feetech driver is behind a build switch that is off, and the BMI270 driver is still to do), so the
+board needs **nothing connected but USB**, and every step below is safe on a bare board.
 
 ### 1. What you need
 
@@ -270,13 +278,14 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 105088 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Sketch uses 105656 bytes (10%) of program storage space. Maximum is 983040 bytes.
 Global variables use 68920 bytes (26%) of dynamic memory, leaving 193224 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.5 usbfix`, with the 8 KB receive ring; 0.4, with the in-place `cmd`
-reader and a 4 KB ring, was 105088 and 64824; 0.3, with the status LEDs, was 103408 and 64816;
-0.2 was 103080 and 64792.)
+(That is `microduck-coproc/0.6 usbfix`, fake servos; with `--define COPROC_BUS_FEETECH=1` it is
+109240 and 71248. 0.5, with the 8 KB receive ring, was 105088 and 68920; 0.4, with the in-place
+`cmd` reader and a 4 KB ring, was 105088 and 64824; 0.3, with the status LEDs, was 103408 and
+64816; 0.2 was 103080 and 64792.)
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
 figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
@@ -610,7 +619,7 @@ To compare builds, reboot (re-upload, or unplug the board's own USB) before each
 per-phase maxima vary two- to three-fold between runs, so one run says little about them.
 
 **To check a later build**, as in the final state above: `check` (hello's `firmware` reads
-`microduck-coproc/0.5 usbfix`), then `bench --seconds 30` — want `refused 0`, `rx_ring_full` 0,
+`microduck-coproc/0.6 usbfix` on the default build), then `bench --seconds 30` — want `refused 0`, `rx_ring_full` 0,
 `fast_cmds` equal to `sent`, `rx_size_fixed` above 0, and `rx_ring_peak` near one burst, ~1900 bytes, on a fresh boot (a larger
 peak is not a regression unless it comes with `rx_ring_full`) — then `robotd` for 30 s and three
 restarts: no `refused a request`, and `stats` with `garbled` 0, `errors` 0 and `fast_cmds` equal
@@ -696,12 +705,113 @@ The `arduino-cli` and core versions (`arduino-cli version`, `arduino-cli core li
 compile's last lines (flash and RAM use), any step that needed changing, and the checker's output.
 That is what turns steps 3, 5 and 6 into checked instructions.
 
+## The Feetech HD-1910 bus (0.6, not yet on a servo)
+
+[`docs/design/coproc.md`](../docs/design/coproc.md) §6.5 owns the driver's decisions — where each
+register comes from, the gain mapping, the rule that only SRAM is written, the timing budget, the
+error-bit mapping, reboot. This is how to build it and how to bring up the first servo.
+
+**What is done.** `core/feetech_*` is the driver: one sync read of registers 56..70 of every joint,
+run as a state machine the loop steps (`FeetechBus::poll`), so no call waits for a servo; writes
+queued and sent between reads as broadcast sync writes. `test/test_feetech_protocol.cpp` checks the
+packets byte for byte against the replica's vectors; `test/test_feetech_bus.cpp` runs the driver on
+fifteen simulated HD-1910s (`test/sim_feetech.h`), alone and under the real core: reads within
+budget, a silent servo (code 1), bad checksums, an echoing line, error bits, writes that never
+collide with answers and keep their order, read-only, a partial bus, reboot (Busy, then the gain and
+torque limit re-applied), and not one EPROM write. **Nothing has run on a servo.**
+
+**The build switch.** Off by default. In the sketch, or without editing it:
+
+```sh
+coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
+  --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x0008
+```
+
+| switch | default | meaning |
+|---|---|---|
+| `COPROC_BUS_FEETECH` | 0 | 1: the HD-1910 driver on Serial1; 0: fake servos |
+| `COPROC_FEETECH_READ_ONLY` | 1 | reads only — goals, torque on, gain and torque limit are refused and never sent |
+| `COPROC_FEETECH_PRESENT` | `0x7FFF` | a bit per joint (`JOINT_IDS` order) on the bus; `0x0008` is joint 3, ID 23, alone |
+| `COPROC_FEETECH_ECHO` | 0 | 1 when the line hands back what the board sends |
+
+hello's `firmware` ends in ` feetech-ro` (read-only) or ` feetech`; `coproc_tool.py stats` prints
+the driver's counters as `bus` (coproc.md §3.2.1). In the IDE, edit the `#define`s at the top of
+`coproc.ino`.
+
+**Wiring assumed — check before powering anything.** Serial1 is nRF52840 P1.03 (TX) and P1.10 (RX),
+the board's TX and RX pads, 3.3 V and **not 5 V tolerant**. The servo has one signal wire, so a
+stage that switches direction by itself sits between: the URT-2 if it offers its UART side to a
+microcontroller (the replica only ever used it as a USB adapter, CH343 → its `TTL-Bus` port; this
+is unverified), or a tri-state buffer as the official HAT has. Its logic side at 3.3 V (the URT-2's
+level switch). Grounds common. Servo power from a bench supply, not the board.
+
+### Bringing up one servo (a plan for the bench)
+
+Each step says what it can move. **Steps 1–4 cannot move anything**: the build is read-only, so
+goals, torque on and gains never leave the board; at most torque *off* is sent. **Step 5 enables
+torque and needs the owner's go-ahead**, given at the bench for that step.
+
+1. **The servo, before the board.** One HD-1910 already commissioned (its ID set, zeroed with
+   0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
+   `JOINT_IDS` (`coproc_config.h`; e.g. ID 23 is joint 3). With FD, read and note registers 33
+   (mode, expect 4), 18 (phase), 21/22 (P/D, factory 32/40) and 0/1 (firmware). Bench supply at
+   7.4 V, current limit 1 A. Horn free, nothing attached.
+2. **Wire, power off.** As above. Plug the board's USB first, then servo power (the replica found
+   the URT-2 holds the bus low if powered the other way, `调试记录.md`).
+3. **Build read-only for that one joint, upload, and look.**
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x0008
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P
+   ```
+   Want `firmware` `… feetech-ro`, and in `bus`: `cycles` growing, `replies` equal to `cycles`,
+   `timeouts`, `bad_checksum`, `bad_frames` 0, `stale` 0. What else means:
+   - `echo_seen` equal to `cycles`: the line echoes — rebuild with `--define COPROC_FEETECH_ECHO=1`.
+   - `replies` 0 and `timeouts` equal to `cycles`: no answer — wiring, levels, the adapter's
+     direction, the ID, or the baud (register 6 must be 0).
+   - `bad_checksum` or `bad_frames` rising: signal quality or level — a scope on the line.
+   - `poll_max_us` and `link`'s `tick_max_us`: what the bus costs the loop (coproc.md §6.5).
+4. **Read it by hand, still read-only.** `python3 coproc-firmware/tools/coproc_tool.py watch
+   --port $P --joint 3` listens and sends nothing. Turn the horn by hand:
+   - the angle should change smoothly, 0 at the commissioned zero, about ±1.57 at a quarter turn —
+     **its sign is the direction to record** in `feetech_config.h` (the replica found −1 for every
+     joint of its build);
+   - turn a quarter turn in about a second: the speed should read about 1.5 rad/s. About 75 rad/s
+     means the speed unit is 50 steps/s, not 1 (`SPEED_STEPS_PER_LSB`, `feetech_regs.h`);
+   - volts near the supply, temperature near room, `hw` 0. The current (`mA`) is unverified;
+     note what it reads at rest.
+   Report `stats`, a few `watch` lines, and the sign and speed observations.
+5. **Torque — only with the owner's approval at the bench.** Rebuild with
+   `--define COPROC_FEETECH_READ_ONLY=0` as well, upload, and start `watch` in one terminal. From
+   another, hold the pose it is in at a low gain and a low cap, then step it by 0.05 rad:
+   ```sh
+   python3 - "$P" <<'EOF'
+   import sys, time; sys.path.insert(0, "coproc-firmware/tools"); import coproc_tool as t
+   h = t.Host(t.Link(sys.argv[1], 1_000_000)); time.sleep(0.3)
+   pose = h.latest()["positions"]
+   h.stream_cmds(2.0, targets=pose, torque=None)          # kp/pwm first, torque still off
+   h.cmd(targets=pose, kp=50, torque=True, pwm=300)       # P 2, torque limit 34 %: holds in place
+   h.stream_cmds(3.0, targets=pose, torque=True)
+   step = list(pose); step[3] += 0.05
+   h.stream_cmds(3.0, targets=step, torque=True)         # 0.05 rad, about 3 degrees
+   h.cmd(targets=step, torque=False)                     # limp again
+   EOF
+   ```
+   (`stream_cmds` sends no `kp`; the core keeps the 50 it was given.) Want: no movement when torque
+   comes on, a small step that settles, limp at the end. Then `coproc_tool.py stats`: `queue_full`
+   and `refused` 0. The reboot: with torque on, send `{"id":1,"method":"reboot","params":{"servo":23}}`
+   (answer `{}`), a second at once (code 2), and after about a second the servo should be back at
+   P 2 (read register 50 with FD later, or feel it) and limp until a `cmd` asks for torque.
+
 ## Still to do
 
-- **The Feetech HD-1910 driver**, a `coproc::Bus` on `Serial1` through the URT-2: sync read of all
-  fifteen joints, the mapping from `JOINT_IDS` and from the XL330 gain units `kp` arrives in, the
-  real joint limits (the core clamps to ±π until then), currents, voltage, temperatures and error
-  bits.
+- **The HD-1910 driver on a servo**: the bench plan above, then fifteen. Open until then: whether
+  the URT-2 can sit between the board's UART and the bus, echo, the speed and current units, the
+  direction table, the receive interrupt's cost at 1 Mbps, whether a missing servo in a sync read
+  delays the ones after it, whether mode 4 honours the torque limit, the gain scale (coproc.md
+  §6.5), and the real joint limits (the core clamps to ±π until then).
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),
   no loss (see [Receive headroom](#receive-headroom-04-and-05)). The drain, `tick` and `pump`
