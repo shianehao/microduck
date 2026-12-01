@@ -602,6 +602,25 @@ void Coproc::sendHelloResult(uint64_t id) {
   link["rx_size_fixed"] = linkStats_.rxSizeFixed;
   link["connects"] = linkStats_.connects;
   link["fast_cmds"] = counters_.fastCmds;
+  // A real bus driver's counters beside the link's, for the same reader: what the servo bus has
+  // been through, off a board whose only port is this one.
+  BusStats bs;
+  if (bus_.stats(bs)) {
+    JsonObject b = result["bus"].to<JsonObject>();
+    b["driver"] = bs.driver;
+    b["cycles"] = bs.cycles;
+    b["replies"] = bs.replies;
+    b["timeouts"] = bs.timeouts;
+    b["bad_checksum"] = bs.badChecksum;
+    b["bad_frames"] = bs.badFrames;
+    b["echo_seen"] = bs.echoSeen;
+    b["queue_full"] = bs.queueFull;
+    b["refused"] = bs.refused;
+    b["reboots"] = bs.reboots;
+    b["cycle_max_us"] = bs.cycleMaxUs;
+    b["poll_max_us"] = bs.pollMaxUs;
+    b["stale"] = bs.stale;
+  }
   sendDoc(doc);
 }
 

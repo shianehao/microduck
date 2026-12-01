@@ -1,8 +1,8 @@
 // A body made of nothing, behind the core's interfaces.
 //
-// For the host tests, the pty simulator, and the sketch until the Feetech and BMI270 drivers
-// exist — so the protocol can be brought up on the board, and checked with `coproc_tool.py check`,
-// before a single servo is wired. Header-only and allocation-free for that last reason.
+// For the host tests, the pty simulator, and the sketch's default build (the Feetech driver is
+// behind a build switch; the BMI270 driver does not exist yet) — so the protocol can be brought up
+// on the board, and checked with `coproc_tool.py check`, before a single servo is wired. Header-only and allocation-free for that last reason.
 #pragma once
 
 #include <string.h>

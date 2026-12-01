@@ -11,7 +11,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # compiles here.
 set(COPROC_FLAGS -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
-add_library(coproc_core STATIC core/coproc.cpp)
+set(COPROC_CORE_SOURCES core/coproc.cpp core/feetech_protocol.cpp core/feetech_bus.cpp)
+
+add_library(coproc_core STATIC ${COPROC_CORE_SOURCES})
 target_include_directories(coproc_core PUBLIC core third_party/ArduinoJson)
 target_compile_options(coproc_core PRIVATE ${COPROC_FLAGS})
 
@@ -24,7 +26,9 @@ set(COPROC_TEST_SOURCES
   test/test_byte_ring.cpp
   test/test_state_json.cpp
   test/test_memory.cpp
-  test/test_status_led.cpp)
+  test/test_status_led.cpp
+  test/test_feetech_protocol.cpp
+  test/test_feetech_bus.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.
 # They use a thread too: the receive ring is checked with a writer and a reader running at once.
@@ -34,7 +38,7 @@ target_link_libraries(coproc_tests PRIVATE coproc_core Threads::Threads)
 target_compile_options(coproc_tests PRIVATE -Wall -Wextra -Werror)
 
 # The same core with an arena small enough to exhaust on purpose.
-add_library(coproc_core_small STATIC core/coproc.cpp)
+add_library(coproc_core_small STATIC ${COPROC_CORE_SOURCES})
 target_include_directories(coproc_core_small PUBLIC core third_party/ArduinoJson)
 target_compile_definitions(coproc_core_small PUBLIC COPROC_JSON_ARENA_BYTES=4096)
 target_compile_options(coproc_core_small PRIVATE ${COPROC_FLAGS})

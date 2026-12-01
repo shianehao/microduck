@@ -29,6 +29,10 @@ Options:
                        (default: \${TMPDIR:-/tmp}/coproc-firmware-build)
   --max-flash-pct N    fail if the sketch uses more than N% of flash (default 80)
   --max-ram-pct N      fail if global variables use more than N% of RAM (default 80)
+  --define NAME[=VAL]  a preprocessor definition for the sketch, e.g. COPROC_BUS_FEETECH=1 (the
+                       sketch's build switches); repeatable. Passed as arduino-cli's
+                       --build-property compiler.cpp.extra_flags, so the plain compile without
+                       it is unchanged; arduino-cli rebuilds in full when the set changes
   -h, --help           show this help
 
 Environment:
@@ -51,6 +55,7 @@ install=0
 build_path="${TMPDIR:-/tmp}/coproc-firmware-build"
 max_flash_pct=80
 max_ram_pct=80
+defines=()
 
 while (($# > 0)); do
     case "$1" in
@@ -68,6 +73,12 @@ while (($# > 0)); do
     --max-ram-pct)
         is_pct "${2:-}" || die "--max-ram-pct needs a whole number from 0 to 100"
         max_ram_pct=$((10#$2))
+        shift
+        ;;
+    --define)
+        [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_x]*)?$ ]] ||
+            die "--define needs NAME or NAME=VALUE (letters, digits, underscore)"
+        defines+=("-D$2")
         shift
         ;;
     -h | --help)
@@ -116,9 +127,13 @@ trap 'rm -f "$log"' EXIT
 # changes what is built: the plain command, the IDE and this script build the same firmware.
 cd "$repo_root"
 started=$SECONDS
+extra=()
+if ((${#defines[@]} > 0)); then
+    extra=(--build-property "compiler.cpp.extra_flags=${defines[*]}")
+fi
 if ! "$cli" compile --no-color --fqbn "$FQBN" \
     --library coproc-firmware/core --library coproc-firmware/third_party/ArduinoJson \
-    --build-path "$build_path" --warnings default \
+    --build-path "$build_path" --warnings default ${extra[@]+"${extra[@]}"} \
     coproc-firmware/arduino/coproc 2>&1 | tee "$log"; then
     die "compile failed"
 fi
@@ -140,7 +155,7 @@ ram_used=$(used "$ram_line")
 ram_max=$(maximum "$ram_line")
 
 echo
-echo "== $FQBN, built in ${elapsed}s at $build_path"
+echo "== $FQBN, built in ${elapsed}s at $build_path${defines[*]:+ with ${defines[*]}}"
 echo "$flash_line"
 echo "$ram_line"
 

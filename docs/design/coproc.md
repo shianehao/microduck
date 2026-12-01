@@ -160,7 +160,11 @@ interrupt), `rx_size_fixed` (packets whose length the USB driver misreported and
 corrected, §6.2), `connects`, and `fast_cmds`
 (`cmd`s read by the firmware's in-place scanner rather than its general JSON parser — every
 `cmd` the host sends should be one; the scanner hands any other line to the parser, so a line's
-answer does not depend on which read it). The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
+answer does not depend on which read it). Since firmware 0.6 a build with a real servo bus
+driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`, `timeouts`,
+`bad_checksum`, `bad_frames`, `echo_seen`, `queue_full`, `refused`, `reboots`, `cycle_max_us`,
+`poll_max_us`, and `stale` (a bit per joint with no fresh reading). The host ignores all three;
+`coproc_tool.py stats` prints `link` and `bus`. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
@@ -444,13 +448,122 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 2 KB, since it bounds how long a pass delays the watchdog's tick (`coproc-firmware/README.md`,
 "Receive headroom").
 
+### 6.5 The Feetech HD-1910 bus
+
+The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
+`feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
+per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
+core (`test/test_feetech_bus.cpp`) and **has not yet run on a servo**. The sketch selects it with
+`COPROC_BUS_FEETECH=1`, off by default.
+
+**Sources.** The register map was checked against the replica repository
+(`shianehao/microduck-replica`), whose tools ran on real HD-1910s: the Rust tester
+`tools/FeeTech_HD1910M_Servo` (`registers.rs`, `protocol.rs`, `servo.rs`), the robot's bench tool
+`tools/servo-web/feetech.py`, the adaptation study `software/飞特适配架构.md` (which quotes Feetech's
+2026 protocol and STS memory-table manuals) and the field notes `踩坑记录.md`. `feetech_regs.h`
+cites file and line for each number. Where they correct the usual STS folklore:
+
+| claim | what the replica shows |
+|---|---|
+| register 40 = 128 sets the current position as 2048 | not on the HD-1910 (firmware 3.46): acknowledged and ignored; zeroing is instruction 0x0B, at commissioning only. 40 takes 0 off, 1 on, 2 damped |
+| writing Kp (21) with the lock (55) at 1 changes the live gain | 21–23 are EPROM, copied to the running gains **50–52** at power-up and on REBOOT; the robot's runtimes write 50–52 and never 21. Whether 21 under the lock is live was never shown, so it is not relied on |
+| register 7 is Return Delay Time; set it to 0 | on the HD-1910's table 7 is the secondary ID (`registers.rs`), on the STS manual a reserved address "not functional on STS" with a default of 0. **Never write it**: there is no return delay to remove |
+| register 44 limits PWM | 44 is goal current (6.5 mA) in the tester, an open-loop PWM speed in servo-web. Not used |
+| status bits: 0 voltage, 2 overheat, 5 overload | also bit 1 magnetic encoder and bit 3 overcurrent |
+| present speed 58 in steps/s | 1 or 50 steps/s depending on phase (18) bit 2; the tester labels it 0.732 RPM (= 50 steps/s). **Unverified**; the driver assumes 1 step/s |
+| present current 69 | 6.5 mA a count, sign in bit 15, from the STS manual. **Unverified** on an HD-1910 |
+| SYNC READ 0x82 | supported: the robot's runtimes and servo-web use it; fifteen servos answered one in 4.8 ms through the URT-2 (`调试记录.md`), each with its own status packet |
+
+**Only SRAM is written, ever.** Goals 42, torque 40, the running gains 50–52, the torque limit 48.
+No EPROM register (5–39) and never the lock (55): EPROM wears, and a robot whose settings live in
+RAM goes back to its factory values at every power cycle, which is how the replica's runtimes work
+too. Commissioning (IDs, baud, 0x0B zeroing) is a separate tool's job, never this firmware's. The
+simulated bus counts any write below 40 or to 55, and the tests require none.
+
+**Gain.** `kp` arrives in XL330 Position P Gain units. The mapping keeps the motor duty for a given
+angle error the same: the XL330 drives `(kp/128)·error/885` of full duty, the HD-1910 `P·error/4000`
+(Feetech: P = 1 is full duty at 4000 steps of error), so **P = kp · 4000/(128·885) ≈ kp · 0.0353**,
+rounded and clamped to 1..254, in `feetech::kpFromXl330`. `robotd`'s 200 is 7, its 160 is 6, its
+limp 50 is 2 — next to the P 5–6 the replica's robot walks at (its policy was trained at
+`kp_fw = 5`). The derivation, not a tuning, sets it; a bench step response checks it. With every
+Kp the driver writes Kd and Ki 0, as the XL330 backend pins them: the policy's actuator model has no
+D, and D 0 is what stopped the replica's shaking (`踩坑记录.md`, 2026-10-13/14). The replica's
+training BAM script models the XL330 at `kp/256` rather than the e-manual's `kp/128`; on that
+reading the scale would halve (200 → 4). The bench decides.
+
+**Duty cap.** `pwm` (out of 885) becomes the torque limit 48 (out of 1000): `round(pwm·1000/885)`.
+The EPROM's max torque (16) is only 48's power-up value.
+
+**Joints.** Each joint's bus ID is `JOINT_IDS` (the replica's servos carry them). A joint angle is
+`dir · (steps − 2048 − zero) · 2π/4096`; a goal is the inverse, rounded and clamped to 0..4095 so
+the sign bit is never set; the core has already clamped it to the joint's limits. `dir` and `zero`
+are `feetech_config.h`'s table, +1 and 0 until calibration fills it — the replica measured −1 on
+all fifteen joints of its build (an HD-1910 counts the other way from an XL330).
+
+**Hardware errors** go to the XL330 layout the host counts (`duck-ipc-proto` vetbook `Trips`: bit 2
+overheating, 3 motor encoder, 4 electrical shock, 5 overload; bit 0 input voltage is reported and
+not counted): HD-1910 bit 0 → 0, bit 1 (encoder) → 3, bit 2 → 2, bit 3 (overcurrent: current over
+its protection limit for its protection time, a sustained overload) → 5, bit 5 (load) → 5. XL330
+bit 4 has no counterpart. Register 65 and each answer's ERR byte are OR-ed.
+
+**Timing, and why nothing waits.** At 1 Mbps a byte is 10 µs. One sync read of 56..70 from fifteen
+servos is a 23-byte request (0.23 ms) and fifteen 21-byte answers (0.21 ms each) with a turnaround
+of 20–50 µs per servo: **3.7–4.1 ms** by count, 4.8 ms as the replica measured it through the URT-2
+from a PC. The writes a `cmd` can cause are sync writes no servo answers: goals 53 bytes
+(0.53 ms), torque 38, gains 68, torque limit 53. Reading only 56..61 would save 1.35 ms a read but
+lose current, voltage, temperature and status to a slow round-robin; the full block costs the loop
+nothing, so it is read every time and `slow` comes from it with no transaction of its own.
+
+Four milliseconds is too long to block the loop for each `state` frame, so the driver is a state
+machine stepped by `poll()` every loop pass (the core's reads call it too): send the request, take
+answers as their bytes arrive, finish when every answer is in or the deadline (request + 0.31 ms an
+answer + 1 ms) passes. A read starts at most every 10 ms (half the line's time; the rest is for
+writes). The `Bus` reads return the newest complete readings at once and fail (code 1 where the core
+answers) when a joint's newest reading is older than 30 ms — three missed reads; a frame is then
+skipped, never sent with an old angle. Writes are queued and sent whole between two reads, never
+while servos answer, in the core's order ("goals, then torque on" stays in that order); goals
+superseded before they were sent are replaced. What still blocks is handing a packet to the UART:
+0.53 ms for a tick's goals, about 2 ms for the `cmd` that turns torque on with a new gain and cap,
+5 ms at most (the 512-byte queue full). `bus.poll_max_us` reports it.
+
+The sample a frame carries is up to one read period plus one read old (≤ ~15 ms, ~7 ms on
+average), and its fifteen positions span the ~4 ms of the read — the same order as `DynamixelIo`'s
+single sync read. §4's measurement covers it.
+
+**Half-duplex.** The board's `HalfDuplexPort` writes, reads without waiting, flushes and tells the
+time; the direction switching is the adapter's. Whether the line hands back what was sent is the
+driver's `echo` option: with it the driver checks and skips its own request; without it an echo is
+read as a packet from 0xFE, counted as `echo_seen` (the bench's sign to set it), and the answers
+behind it are still read. A missing answer is a `timeout`, a corrupted one `bad_checksum`; neither
+reading is used.
+
+**Reboot.** `reboot` queues a torque-off for that servo then REBOOT 0x08 (no answer; ~800 ms; the
+manual asks for torque off first) and returns `Ok`; another reboot is `Busy` (code 2) until the
+servo answers a read again (or 2 s pass). While it restarts its last reading stands in for it and
+its silence is not a timeout. REBOOT reloads its RAM from EPROM — P 32, D 40, torque limit 1000 —
+and anything the core re-sent meanwhile was lost on it, so when it answers again the driver
+re-applies, to that servo, the gain and torque limit last set, and torque (a goal first) only if
+the core asked for torque since the reboot: the core's latch decides torque, not the driver.
+
+**Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
+driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
+but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, the others reading
+0 — never for a robot.
+
+**Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
+between the board's UART and the bus and whether it echoes; the speed and current units; the
+direction table; whether a missing servo in a sync read delays the ones after it; the receive
+interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; the gain scale.
+
 ## 7. Not covered yet
 
 - `servo_identity` and the impact guard are `None` from this backend; neither is needed to walk.
 - `robotd` has no `[bus]` key for this; `--coproc` on the command line (a systemd drop-in on a
   robot) is the switch until it earns one.
-- The firmware's hardware drivers: the Feetech HD-1910 bus and BMI270 fusion are stubs; the
-  sketch runs on a bare board with fakes for both. `coproc-firmware/README.md` tracks them.
+- The firmware's hardware drivers: the HD-1910 driver (§6.5) is host-tested and has not run on a
+  servo; BMI270 fusion is a stub. The default build runs on a bare board with fakes for both.
+  `coproc-firmware/README.md` tracks them.
 - The measurement §4 asks for.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
-  the servos; the HD-1910 driver can read it back.
+  the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the
+  56..70 block it reads.

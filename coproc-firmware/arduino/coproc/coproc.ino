@@ -5,9 +5,10 @@
 // and is tested on the host. This file only connects the core to the board's serial port, clock,
 // servo bus and IMU.
 //
-// The bus and IMU are the core's fakes until the drivers exist, so the protocol can be brought up
-// on the board — and checked with `tools/coproc_tool.py check --port /dev/ttyACM0` — before any
-// servo is wired. Build: see coproc-firmware/README.md; no flags beyond its plain compile.
+// The IMU is the core's fake until its driver exists; the servo bus is the fake too unless the
+// build switch below selects the Feetech HD-1910 driver, so by default the protocol runs on a bare
+// board — checked with `tools/coproc_tool.py check --port /dev/ttyACM0` — with no servo wired.
+// Build: see coproc-firmware/README.md; no flags beyond its plain compile.
 //
 // ---------------------------------------------------------------------------------------------
 // The USB link (coproc.md §6.2 owns why it is built this way).
@@ -53,19 +54,68 @@
 // the internal I2C, the servo bus on Serial1), but an SPI device would take the orange LED from
 // us. LED_PWR is the core's and is left alone.
 
+// ---------------------------------------------------------------------------------------------
+// The servo bus: the build switch (coproc.md §6.5, README "The Feetech HD-1910 bus").
+//
+// COPROC_BUS_FEETECH 0 (the default): fake servos, as every build before 0.6 — the board needs
+// nothing but USB. 1: the Feetech HD-1910 driver on Serial1's pins. Set it here, or without editing
+// with `tools/cross_compile.sh --define COPROC_BUS_FEETECH=1` (arduino-cli
+// `--build-property compiler.cpp.extra_flags=-DCOPROC_BUS_FEETECH=1`).
+//
+// With the driver, three more switches, all defaulting to the safe side:
+//   COPROC_FEETECH_READ_ONLY 1   reads only: goals, torque on, gain and torque limit are refused
+//                                without a byte sent. 0 only once a bench step that may move a
+//                                joint has been approved.
+//   COPROC_FEETECH_PRESENT       a bit per joint (JOINT_IDS order) that is on the bus; 0x7FFF is all
+//                                fifteen. A bench with one servo on joint 3 (ID 23) sets 0x0008.
+//   COPROC_FEETECH_ECHO 0        1 when the line hands back what the board sends (TX and RX joined
+//                                by a resistor; an adapter that does not gate its receiver).
+//
+// Wiring assumed (TODO(board): confirm on the bench, coproc.md §6.5):
+//   Serial1 TX = nRF52840 P1.03, RX = P1.10 (the core 4.6.0 variant: SERIAL1_TX / SERIAL1_RX; its
+//   own digital numbers call them D0 and D1 — go by the pad labels TX and RX on the board) at
+//   1 Mbps 8N1, 3.3 V logic, not 5 V tolerant. Between them and the servos' single signal wire
+//   there must be a half-duplex stage that switches direction by itself: the URT-2 (its level
+//   switch at 3.3 V) if it offers its UART side to a microcontroller, or a tri-state buffer as the
+//   official HAT has. Ground shared with the servo supply.
+#ifndef COPROC_BUS_FEETECH
+#define COPROC_BUS_FEETECH 0
+#endif
+#ifndef COPROC_FEETECH_READ_ONLY
+#define COPROC_FEETECH_READ_ONLY 1
+#endif
+#ifndef COPROC_FEETECH_PRESENT
+#define COPROC_FEETECH_PRESENT 0x7FFF
+#endif
+#ifndef COPROC_FEETECH_ECHO
+#define COPROC_FEETECH_ECHO 0
+#endif
+
 #include <USB/PluggableUSBSerial.h>
 #include <byte_ring.h>
 #include <coproc.h>
 #include <fake_hal.h>
 #include <status_led.h>
 #include <string.h>
+#if COPROC_BUS_FEETECH
+#include <drivers/UnbufferedSerial.h>
+#include <feetech_bus.h>
+#endif
 
 extern "C" {
 #include "nrf_drv_usbd.h"
 }
 
 // "usbfix": the received-length fix of coproc.md §6.2 is in this build (every build has it).
-#define COPROC_FIRMWARE "microduck-coproc/0.5 usbfix"
+// "feetech" / "feetech-ro": the HD-1910 driver, read-only or not; nothing: fake servos.
+#if !COPROC_BUS_FEETECH
+#define COPROC_BUS_NAME ""
+#elif COPROC_FEETECH_READ_ONLY
+#define COPROC_BUS_NAME " feetech-ro"
+#else
+#define COPROC_BUS_NAME " feetech"
+#endif
+#define COPROC_FIRMWARE "microduck-coproc/0.6 usbfix" COPROC_BUS_NAME
 
 namespace {
 
@@ -162,10 +212,64 @@ class UsbLink : public coproc::Link {
   uint32_t dropped_ = 0;
 };
 
-// TODO(driver): the Feetech HD-1910 bus — Serial1 through the URT-2 half-duplex adapter — as a
-// coproc::Bus. It owns the mapping from JOINT_IDS to the servos' own IDs, kp to the servo's gain,
-// and the sync read of all fifteen joints per frame.
+#if COPROC_BUS_FEETECH
+// Serial1's pins as the driver's HalfDuplexPort. Not the core's `Serial1`: its receive interrupt
+// stores into a 256-byte ring, and one sync read's fifteen answers are 315 bytes, which a loop
+// pass busy with USB (drain passes reach several ms) would let overflow. This port's interrupt
+// stores into a 1 KB ring instead. TODO(board): measure the receive interrupt's cost per byte at
+// 1 Mbps (mbed's serial driver interrupts per byte); if it eats the loop, move to the nRF52's
+// UARTE with EasyDMA.
+class Serial1Port : public coproc::HalfDuplexPort {
+ public:
+  void begin() {
+    // Constructed here, in setup(), not before main(): mbed drivers want the OS up.
+    static mbed::UnbufferedSerial serial(SERIAL1_TX, SERIAL1_RX, coproc::feetech::DEFAULT_BAUD);
+    serial_ = &serial;
+    serial.format(8, mbed::SerialBase::None, 1);
+    serial.attach(&Serial1Port::onRx, mbed::SerialBase::RxIrq);
+  }
+  // Blocks while the bytes go out: 10 µs each, 68 at most per packet (BusStats::pollMaxUs).
+  void write(const uint8_t* data, size_t len) override { serial_->write(data, len); }
+  size_t read(uint8_t* data, size_t max) override { return rx_.read(data, max); }
+  void flushInput() override {
+    uint8_t sink[64];
+    while (rx_.read(sink, sizeof sink) > 0) {
+    }
+  }
+  uint32_t micros() override { return ::micros(); }
+  static uint32_t overflow() { return overflow_; }
+
+ private:
+  static void onRx() {
+    while (serial_->readable()) {
+      uint8_t c;
+      serial_->read(&c, 1);
+      if (rx_.write(&c, 1) == 0) overflow_ = overflow_ + 1;
+    }
+  }
+  static mbed::UnbufferedSerial* serial_;
+  static coproc::ByteRing<1024> rx_;
+  static volatile uint32_t overflow_;
+};
+mbed::UnbufferedSerial* Serial1Port::serial_ = nullptr;
+coproc::ByteRing<1024> Serial1Port::rx_;
+volatile uint32_t Serial1Port::overflow_ = 0;
+
+Serial1Port busPort;
+
+coproc::FeetechOptions makeBusOptions() {
+  coproc::FeetechOptions o;
+  o.present = COPROC_FEETECH_PRESENT;
+  o.readOnly = COPROC_FEETECH_READ_ONLY;
+  o.echo = COPROC_FEETECH_ECHO;
+  o.name = COPROC_FEETECH_READ_ONLY ? "feetech read-only" : "feetech";
+  return o;
+}
+coproc::FeetechBus bus(busPort, makeBusOptions());
+#else
+// The fake servos: COPROC_BUS_FEETECH 0.
 coproc::FakeBus bus;
+#endif
 
 // TODO(driver): the onboard BMI270, fused to orientation on the MCU and rotated into the trunk
 // frame, as a coproc::Imu. Must report `ready` honestly and never smooth the gyro into a constant.
@@ -337,6 +441,9 @@ void setup() {
   NRF_NVMC->ICACHECNF = NVMC_ICACHECNF_CACHEEN_Msk;
   leds.begin();
   attachFirst();
+#if COPROC_BUS_FEETECH
+  busPort.begin();
+#endif
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on
   // whether one is there or not.
   core.begin();
@@ -369,6 +476,10 @@ void loop() {
   uint32_t t0 = micros();
   drainInput();
   uint32_t t1 = micros();
+#if COPROC_BUS_FEETECH
+  // The servo bus's state machine: never waits for a servo (coproc.md §6.5). Timed inside `tick`.
+  bus.poll();
+#endif
   core.tick();
   uint32_t t2 = micros();
   link.pump();
