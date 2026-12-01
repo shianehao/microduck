@@ -13,7 +13,7 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 ## Layout
 
 ```text
-core/                 the portable core: C++17, no Arduino headers, no heap per line
+core/                 the portable core: C++14 (the board's gnu++14), no Arduino headers, no heap per line
   coproc.h/.cpp         requests, answers, desired state, the watchdog, the `state` stream
   coproc_hal.h          what the core needs from the board: Bus, Imu, Clock, Link
   coproc_config.h       the numbers shared with the host, and how ArduinoJson is built
@@ -25,6 +25,7 @@ test/                 host unit tests (a small self-written harness; no framewor
 host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal
 arduino/coproc/       the sketch: the core wired to USB CDC, millis() and (for now) fakes
 tools/coproc_tool.py  a Python fake co-processor, and a conformance checker for any co-processor
+tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
 ```
 
@@ -168,11 +169,12 @@ It ends `PASSED: 0 check(s) failed`.
   against `robotd`'s 50 Hz loop. `coproc_pty` streams at 100 Hz for that reason.
 - **`robot relax` refuses:** it asks for `--yes`, because on a robot it drops it.
 
-## On the board: building and flashing (draft — not yet run)
+## On the board: building and flashing (compiled, not yet flashed)
 
-> **Draft.** Nothing in this section has been run yet: this repository's CI does not build the
-> sketch, and the environment it was written in had no Arduino toolchain and no board. Follow it,
-> and correct it where reality differs — that is how it stops being a draft.
+> **Compiled, not yet flashed.** Steps 2 and 4 have been run (2026-12-01, in a Linux container:
+> `arduino-cli` 1.3.1, core `arduino:mbed_nano` 4.6.0, its `arm-none-eabi-gcc` 7.2.1). Steps 3, 5
+> and 6 need a board and have not been run yet. Follow them, and correct them where reality
+> differs.
 
 The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
 drivers are still to do), so for now the board needs **nothing connected but USB**, and every
@@ -202,7 +204,8 @@ arduino-cli core install arduino:mbed_nano
 arduino-cli core list
 ```
 
-The last should list `arduino:mbed_nano`. The Nano 33 BLE Sense Rev2 uses the same board as the
+The last should list `arduino:mbed_nano` (4.6.0 when this was checked). Expect about 120 MB of
+downloads and about 590 MB in `~/.arduino15`. The Nano 33 BLE Sense Rev2 uses the same board as the
 Nano 33 BLE: FQBN `arduino:mbed_nano:nano33ble`.
 
 **Linux only — the port's permissions.** Either add yourself to the group that owns the port and
@@ -213,7 +216,22 @@ sudo usermod -aG dialout "$USER"
 ```
 
 or install the udev rules the core ships with: its `post_install.sh`, under
-`~/.arduino15/packages/arduino/hardware/mbed_nano/<version>/`, run with `sudo`.
+`~/.arduino15/packages/arduino/hardware/mbed_nano/<version>/` (for example `.../4.6.0/`), run
+with `sudo`.
+
+**Behind an HTTPS proxy.** `arduino-cli` does not read `HTTPS_PROXY`. Give it the proxy itself,
+and, if the proxy re-signs TLS, the CA bundle:
+
+```sh
+export ARDUINO_NETWORK_PROXY="$HTTPS_PROXY"
+export SSL_CERT_FILE=/path/to/proxy-ca-bundle.crt
+```
+
+(`arduino-cli config set network.proxy …` does the same persistently.) The package index lists
+the core's archive at an `http://` URL; a proxy that only tunnels HTTPS refuses it. If `core
+install` fails that way, fetch the same file over `https://` from `downloads.arduino.cc` into
+`~/.arduino15/staging/packages/` and run `core install` again — it checks the archive's checksum
+and uses it.
 
 ### 3. Find the board
 
@@ -237,12 +255,24 @@ arduino-cli compile --fqbn arduino:mbed_nano:nano33ble \
   coproc-firmware/arduino/coproc
 ```
 
-If it fails on a C++ language feature, the core may be compiling with an older `-std` than the
-C++17 the core is written for; try adding:
+It needs no extra flags: the board's core compiles with `-std=gnu++14`, and the firmware is
+written to that. A cold build takes a few seconds (about 7 s in the container), a rebuild about
+1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
-```sh
---build-property "compiler.cpp.extra_flags=-std=gnu++17"
+```text
+Sketch uses 101776 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Global variables use 56488 bytes (21%) of dynamic memory, leaving 205656 bytes for local variables. Maximum is 262144 bytes.
 ```
+
+One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
+figure moves by some tens of bytes with where the core is installed (it embeds source paths).
+
+`coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
+`--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
+prints the two lines above. It fails on a compile error, or when flash or RAM use is over
+`--max-flash-pct` / `--max-ram-pct` (80 each by default). It needs `arduino-cli` on `PATH` (or
+`ARDUINO_CLI`); `--install` first installs the core at the version above, and it passes
+`HTTPS_PROXY` on as `ARDUINO_NETWORK_PROXY`. Run it after every firmware change.
 
 ### 5. Upload
 
@@ -285,23 +315,71 @@ RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
 3. Open `coproc-firmware/arduino/coproc/coproc.ino` and **Upload**. Close the IDE's serial
    monitor before running the checker — two programs cannot share the port.
 
+### Claude Code and the board (Remote Control)
+
+A Claude Code session that runs in the cloud cannot reach a USB port. Whatever touches the board
+runs on the machine it is plugged into. First, on that machine, once:
+
+- Clone this repository into a folder that is not your home folder itself and not under a hidden
+  folder (`~/.something`) or `~/Library`, e.g. `~/work/microduck`.
+- Install the toolchain from step 2 above (and, on Linux, the port permissions). For the host tests
+  and `coproc_pty`: `python3`, `cmake`, `g++`; to run `robotd` too, Rust 1.89+ and the C libraries
+  `CONTRIBUTING.md` lists.
+- Plug in the board — **nothing else on it yet**.
+
+Then pick one of two ways.
+
+**A local session (recommended).** Start Claude Code on that machine, in the repository folder:
+the Claude desktop app, or `claude remote-control` in a terminal there. It compiles, flashes and
+runs the checker itself. Turn on Remote Control for it (the switch in the session's environment
+panel, or *Settings → Code → Remote Control → Connect new sessions to Remote Control* for every new
+session), and you can follow it from your phone or claude.ai — and a cloud session on the same
+account can see it and send it tasks. Work moves between them through branches and pull requests.
+
+**A cloud session running commands on the machine.** In the desktop app, signed in to the same
+account: *Settings → Code → Remote Control*:
+
+1. Turn on **Let your phone and claude.ai start sessions here**. The machine's name and each listed
+   folder's name, path, Git branch and repository URL are then sent to Anthropic.
+2. Turn on **Let cloud sessions run commands here in auto mode**. Without it, cloud sessions are not
+   shown the folders.
+3. Under **Folders**, *Add folder* the repository folder. Keep the app running and the machine awake.
+4. Tell the cloud session the folder is shared. It asks to use it; the machine shows a prompt, and
+   nothing is attached until you approve it.
+
+These are settings for the whole machine, not for one session. **Step 2 is a wide grant:** a cloud
+session can then read and edit files and run commands anywhere on the machine, not only in the
+listed folders, and in auto mode it does not ask each time. With servos on the bus, prefer the local
+session.
+
+Things to know:
+
+- A cloud session attaches to one folder at a time, and stays tied to the first machine it attached
+  to; another machine means a new session. Only you can disconnect it — from the conversation's
+  menu, or in the desktop app's Remote Control settings.
+- Using a folder from a cloud session is not available to every account yet. If the settings above
+  are not there, use the local session.
+- Safety is yours on the bench, either way. Before servos are on the bus, a session should stop and
+  ask; a command that can move a servo should be explained and approved first. The checker's
+  `--skip-watchdog` and a stand apply as above.
+
 ### When it does not work
 
 | symptom | likely cause |
 |---|---|
 | `Platform 'arduino:mbed_nano' not found` | step 2's `core install` was not run, or `update-index` first |
 | `coproc.h: No such file or directory` | the `--library` paths are not relative to where you ran the command; run from the repo root |
-| errors about C++ features (`if constexpr`, structured bindings, …) | the `-std` flag in step 4 |
+| errors about C++ features (`if constexpr`, structured bindings, …) | code that needs more than the board's gnu++14 (step 4); `tools/cross_compile.sh` catches it before the board does |
 | `permission denied` on `/dev/ttyACM0` | Linux permissions, step 2; log in again after `usermod` |
 | `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
 | the checker sees no `state` | another program has the port open, or the wrong port |
-| the checker's rate check fails | report it — it is one of the things this draft has not seen; see the `Serial.write` TODO in the sketch |
+| the checker's rate check fails | report it — it is not yet seen on a board; see the `Serial.write` TODO in the sketch |
 
 ### What to report back
 
 The `arduino-cli` and core versions (`arduino-cli version`, `arduino-cli core list`), the
 compile's last lines (flash and RAM use), any step that needed changing, and the checker's output.
-That is what turns this section from a draft into instructions.
+That is what turns steps 3, 5 and 6 into checked instructions.
 
 ## Still to do
 
