@@ -353,6 +353,67 @@ in a 30 s run of about 1500 `cmd`s; `robotd` logs the 1st, 2nd, 4th, 8th… refu
 the watchdog never left `ok`. Against `coproc_pty` there are none, so the board loses host bytes
 on the USB receive side. This is not diagnosed yet; the firmware is unchanged.
 
+The refusals as `robotd` logged them (`RUST_LOG=info`). First run, from a fresh board; the
+`hello` answer and `following commands` are kept for timing:
+
+```text
+2026-12-01T03:59:57.329745Z  INFO duck_control::coproc: co-processor answered hello protocol=2
+2026-12-01T03:59:57.337641Z  WARN duck_control::coproc: the co-processor refused a request code=-32700 parse error refused=1
+2026-12-01T03:59:57.352272Z  INFO duck_control::coproc: co-processor watchdog: following commands
+2026-12-01T03:59:57.378849Z  WARN duck_control::coproc: the co-processor refused a request code=-32700 parse error refused=2
+2026-12-01T03:59:57.558678Z  WARN duck_control::coproc: the co-processor refused a request code=-32700 parse error refused=4
+2026-12-01T03:59:58.518636Z  WARN duck_control::coproc: the co-processor refused a request code=-32700 parse error refused=8
+2026-12-01T03:59:59.718597Z  WARN duck_control::coproc: the co-processor refused a request code=-32700 parse error refused=16
+```
+
+The 30 s run, started about 3 s after a previous `robotd` stopped:
+
+```text
+2026-12-01T04:00:22.978217Z  INFO duck_control::coproc: co-processor answered hello protocol=2
+2026-12-01T04:00:23.001849Z  INFO duck_control::coproc: co-processor watchdog: following commands
+2026-12-01T04:00:23.829978Z  WARN duck_control::coproc: the co-processor refused a request id=45 code=-32602 targets has 11 entries, not 15 refused=1
+2026-12-01T04:00:24.527992Z  WARN duck_control::coproc: the co-processor refused a request code=-32700 parse error refused=2
+2026-12-01T04:00:52.129170Z  WARN duck_control::coproc: the co-processor refused a request id=1461 code=-32602 targets has 11 entries, not 15 refused=4
+```
+
+The checker's full output, from a second run on the same board after the `robotd` runs (the
+watchdog timings differ from the first run's 145 ms / 795 ms):
+
+```text
+PASS hello is answered with a result carrying protocol: {"id": 1, "result": {"protocol": 2, "firmware": "microduck-coproc/0.1"}}
+PASS state streams at >= 50 Hz: 100.0 Hz over 200 frames
+PASS every state has the shape the host parses: 200 frames
+PASS seq counts up by one per frame: 96511..96710
+PASS the gyro is not a frozen block (§3.3.1): 8 distinct readings
+PASS slow arrives about once a second: 2 in 2 s
+PASS imu_ready is reported: True
+PASS every state reports torque (protocol 2): False
+PASS applied reaches the last cmd id sent, ids with gaps: last id 63, worst lag 2 cmds
+PASS applied never trails the host by more than ten cmds: worst 2
+PASS watchdog is ok while cmds flow: ['ok']
+PASS a smaller id (a new host) is applied, not ignored
+PASS an unknown method is answered -32601 with its id: {"id": 64, "error": {"code": -32601, "message": "method not found"}}
+PASS a cmd with 14 targets is answered -32602: {"id": 65, "error": {"code": -32602, "message": "targets has 14 entries, not 15"}}
+PASS a refused cmd is not applied: applied 3, before 3
+PASS a cmd with a non-integer kp is answered -32602
+PASS a reboot of an unknown servo is answered -32602: {"id": 67, "error": {"code": -32602, "message": "no servo 99"}}
+PASS a request without a method is answered -32600: {"id": 68, "error": {"code": -32600, "message": "no method"}}
+PASS a line that is not JSON is answered -32700: {"id": null, "error": {"code": -32700, "message": "parse error"}}
+PASS an over-long line costs one line: the next is served
+PASS the stream carries on after bad lines
+PASS hold at the default 100 ms / 2 s after the last cmd: 110 ms (want 100..150)
+PASS limp at the default 100 ms / 2 s after the last cmd: 2009 ms (want 2000..2050)
+PASS a hello with other durations is accepted
+PASS hold at hello's 150 ms / 800 ms after the last cmd: 165 ms (want 150..200)
+PASS limp at hello's 150 ms / 800 ms after the last cmd: 815 ms (want 800..850)
+PASS after limp, state reports torque false: torque False
+PASS a cmd after limp returns the watchdog to ok: ok
+PASS after limp, a cmd with torque null leaves torque off: torque False
+PASS torque false keeps it off: torque False
+PASS torque true brings it back: torque True
+PASSED: 0 check(s) failed
+```
+
 ### The Arduino IDE instead
 
 1. **Boards Manager:** install "Arduino Mbed OS Nano Boards"; select *Arduino Nano 33 BLE* and the
