@@ -7,10 +7,14 @@ not restate it. `duck-control/src/coproc.rs` is the host half.
 
 First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with the onboard BMI270.
 
-**Status: step 1, and the servo driver written.** The protocol core is complete and tested on the
+**Status: step 1, and both drivers written.** The protocol core is complete and tested on the
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
-host-tested on simulated servos but has **not yet run on a servo**; the default build still runs on
-fake servos, and the IMU is a fake. See [The Feetech HD-1910 bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo).
+host-tested on simulated servos but has **not yet run on a servo**; the BMI270 driver and fusion
+(0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
+agrees with the accelerometer on every axis. The default build still runs on fake servos and a
+fake IMU. See [The Feetech HD-1910
+bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo) and [The BMI270 and the
+fusion](#the-bmi270-and-the-fusion-07-checked-on-a-bare-board).
 
 ## Layout
 
@@ -28,15 +32,22 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   feetech_protocol.h/.cpp  Feetech packets: build, checksum, sign-magnitude, a status parser
   feetech_bus.h/.cpp    FeetechBus, the HD-1910 bus as a coproc::Bus over a HalfDuplexPort
   feetech_config.h      the per-robot table: each joint's direction and zero (calibration fills it)
+  bmi270_regs.h         the BMI270's registers and values, each with its source
+  bmi270.h/.cpp         Bmi270 (the chip's start-up and reads over an I2cPort) and Bmi270Imu, a coproc::Imu
+  bmi270_config.cpp     Bosch's 8 KB configuration file as one array (from third_party/bosch_bmi270)
+  imu_fusion.h/.cpp     ImuFusion: Mahony, the gyro bias from rest, an honest `ready`
+  imu_config.h          the per-robot table: the board's rotation into the trunk
   library.properties    so the board build can take core/ as an Arduino library
 test/                 host unit tests (a small self-written harness; no framework is needed)
   sim_feetech.h         fifteen simulated HD-1910s on one half-duplex line, for the driver's tests
-host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal
-arduino/coproc/       the sketch: the core wired to USB CDC, millis(), fakes or the Feetech bus
+  sim_bmi270.h          a BMI270 simulated register by register on an I2C bus, for the IMU's tests
+host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal (`--bmi270`: the IMU driver on sim_bmi270.h)
+arduino/coproc/       the sketch: the core wired to USB CDC, millis(), fakes, the Feetech bus, the BMI270
 tools/coproc_tool.py  a Python fake co-processor, a conformance checker, and bench helpers
 tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits and
                         --define for the sketch's build switches
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
+third_party/bosch_bmi270/ the BMI270's configuration file from Bosch's BMI270_SensorAPI v2.71.8, BSD-3-Clause
 ```
 
 ArduinoJson is the single header built from tag `v7.4.2` (commit `733bc4ee`) with the library's
@@ -44,6 +55,12 @@ own `extras/scripts/build-single-header.sh`; its licence is beside it. It is con
 `coproc_config.h`, so the host tests run the number handling the board runs (floats, 64-bit ids,
 NaN written as `null`). It allocates only from an 8 KB arena inside `Coproc`, reset after every
 line; the tests print the high-water mark of the worst traffic.
+
+The BMI270's configuration file is the bytes of `bmi270_config_file[]` from Bosch Sensortec's
+BMI270_SensorAPI v2.71.8 (`bmi270.c`), as Arduino ships it inside `Arduino_BMI270_BMM150` 1.2.4,
+unchanged; the file's header records its CRC-32 and SHA-256, `test_bmi270` checks the CRC, and
+Bosch's licence is beside it. Only that array is vendored: the driver is this repository's own,
+over an `I2cPort`, so it builds and runs in the host tests.
 
 ## Host tests
 
@@ -67,6 +84,10 @@ fake body; `coproc_tool.py fake` is a Python one, standard library only, streami
 python3 coproc-firmware/tools/coproc_tool.py fake --link /tmp/coproc-pty
 ```
 
+`coproc_pty --bmi270` puts the real BMI270 driver and fusion under the core instead of the fake
+IMU, on the tests' simulated chip lying flat and still with the chip's noise: its start-up runs,
+`imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
+
 The checker plays the host against any co-processor — either fake now, the board later — and
 prints PASS or FAIL per check, exiting non-zero on any FAIL:
 
@@ -76,7 +97,8 @@ python3 coproc-firmware/tools/coproc_tool.py check --port /tmp/coproc-pty
 python3 coproc-firmware/tools/coproc_tool.py check --port /dev/ttyACM0   # the board
 ```
 
-It checks the hello answer, the stream (rate, shape, `seq`, a gyro that is not frozen, `slow`),
+It checks the hello answer, the stream (rate, shape, `seq`, a gyro that is not frozen, `slow`, and
+on frames with `imu_ready` true that gravity and quat are unit and agree),
 `applied` against the ids sent, the error answers, and the watchdog's timings with the default and
 with `hello`'s durations. The latch is checked from `state`'s `torque`: false after limp, still
 false on a `cmd` with `torque` null or false, true after `"torque":true` — with targets at the pose
@@ -191,8 +213,8 @@ It ends `PASSED: 0 check(s) failed`.
 > container with `arduino-cli` 1.3.1; the results matched.)
 
 The sketch, as built by default, runs the core on **fake** servos and a **fake** IMU (the
-Feetech driver is behind a build switch that is off, and the BMI270 driver is still to do), so the
-board needs **nothing connected but USB**, and every step below is safe on a bare board.
+Feetech and BMI270 drivers are behind build switches that are off), so the board needs **nothing
+connected but USB**, and every step below is safe on a bare board.
 
 ### 1. What you need
 
@@ -283,7 +305,10 @@ Global variables use 68920 bytes (26%) of dynamic memory, leaving 193224 bytes f
 ```
 
 (That is `microduck-coproc/0.6 usbfix`, fake servos; with `--define COPROC_BUS_FEETECH=1` it is
-109240 and 71248. 0.5, with the 8 KB receive ring, was 105088 and 68920; 0.4, with the in-place
+109240 and 71248. 0.7, in the container on 2026-12-01: 106488 and 68920 by default (the hello's
+`imu` member, which a fake IMU leaves empty, is the 832 bytes more); with
+`--define COPROC_IMU_BMI270=1` 131760 and 70720 — 8 KB of it Bosch's configuration file, the rest
+the driver, the fusion, the board core's Wire library and the float sine and cosine. 0.5, with the 8 KB receive ring, was 105088 and 68920; 0.4, with the in-place
 `cmd` reader and a 4 KB ring, was 105088 and 64824; 0.3, with the status LEDs, was 103408 and
 64816; 0.2 was 103080 and 64792.)
 
@@ -805,6 +830,122 @@ torque and needs the owner's go-ahead**, given at the bench for that step.
    (answer `{}`), a second at once (code 2), and after about a second the servo should be back at
    P 2 (read register 50 with FD later, or feel it) and limp until a `cmd` asks for torque.
 
+## The BMI270 and the fusion (0.7, checked on a bare board)
+
+[`docs/design/coproc.md`](../docs/design/coproc.md) §6.6 owns the decisions — the chip's settings
+and why, the start-up, the fusion, what `ready` means, the frames, the mounting rotation, the
+stats. This is how to build it and how to try it on a bare board.
+
+**What is done.** `core/bmi270*` is the driver: Bosch's start-up sequence (reset, chip id, the
+8 KB configuration upload, INTERNAL_STATUS, the gyro's cross-axis factor, ±8 g and ±2000 °/s at
+200 Hz, read back) as a state machine of short I2C steps, then a 24-byte read every 4 ms;
+`core/imu_fusion*` is the orientation (Mahony, proportional only; the gyro bias from rest; `ready`
+after the first rest). `test/test_bmi270.cpp` runs the driver on a BMI270 simulated register by
+register (`test/sim_bmi270.h`): the start-up byte for byte (power save off before the upload, no
+write inside its 450 µs gap, the whole file loaded), units and the cross-axis correction,
+saturation, every sample read and missed ones counted by the chip's clock, both clocks wrapping, an
+absent chip, a wrong chip id, a configuration that will not load, a bus error mid-upload, data
+that stops, reads failing (frames skipped, then a restart) — and under the real core: `imu_ready`
+false then true, a gyro that is never a frozen block, the `imu` counters in hello.
+`test/test_imu_fusion.cpp` holds the fusion to synthetic motion: ready after a second of rest and
+not before, tilts in every quadrant, the bias measured and removed (yaw included) and measured
+again as it drifts, constant rates on each axis, a fall-speed rotation, noise, motion at start-up,
+a gap, an impact and a stride's push, and the accelerometer's pull at its stated speed.
+**Nothing has run on the board.**
+
+**The build switch.** Off by default. It needs no wiring — the BMI270 is on the board:
+
+```sh
+coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-imu --define COPROC_IMU_BMI270=1
+```
+
+| switch | default | meaning |
+|---|---|---|
+| `COPROC_IMU_BMI270` | 0 | 1: the onboard BMI270 on `Wire1`; 0: the fake IMU (upright, still, always ready) |
+| `COPROC_IMU_I2C_HZ` | 400000 | the internal bus's clock; 100000 if `imu.i2c_errors` climbs |
+
+It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1 --define COPROC_IMU_BMI270=1`).
+hello's `firmware` ends in ` bmi270`; `coproc_tool.py stats` prints the driver's counters as `imu`
+(coproc.md §3.2.1). The board's rotation into the trunk is `core/imu_config.h`, identity until the
+board is mounted.
+
+### Trying it on a bare board (a plan for the bench)
+
+**Nothing moves in any step**: the servo bus stays the fake, and nothing is wired but USB. Each
+step says what to look for; report the outputs.
+
+1. **Build, upload, and look.**
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-imu --define COPROC_IMU_BMI270=1
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-imu
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P
+   ```
+   Want `firmware` `microduck-coproc/0.7 usbfix bmi270`, and in `imu`: `state` `running`,
+   `init_failures` 0, `chip_id` 36 (0x24), `internal_status` 1, `i2c_errors` 0, `init_ms` about
+   500, and — if the board lay still since it started — `ready` true with `ready_ms` about 1500.
+   What else means:
+   - `state` `failed`, `last_error` `no answer from the BMI270`: the chip is not answering at 0x68 on
+     `Wire1` — rebuild with `--define COPROC_IMU_I2C_HZ=100000`; report it if that changes nothing.
+   - `last_error` `CHIP_ID is not 0x24` with another `chip_id`: not a Rev2 (a Rev1 has an LSM9DS1).
+   - `last_error` `config not loaded (INTERNAL_STATUS)`: note `internal_status`; the upload or the
+     file is wrong.
+   - `i2c_errors` rising while running: try 100 kHz.
+2. **The checker, board lying still.** `python3 coproc-firmware/tools/coproc_tool.py check --port $P`
+   should end `PASSED: 0 check(s) failed`, with `PASS a ready IMU's gravity and quat are unit and
+   agree`. (Its watchdog checks enable torque on the fake servos only.)
+3. **Flat, components up.** `python3 coproc-firmware/tools/coproc_tool.py watch --imu --port $P`
+   listens and sends nothing. Want `ready True`, gravity about `[+0.000,+0.000,-1.000]` (each within
+   0.02), roll and pitch within a degree of 0, the gyro within ±0.005 rad/s with its last digits
+   moving.
+4. **The board's axes.** Stand the board on each edge in turn, about 3 s each, `watch --imu`
+   running. Gravity reads +1 on one axis and about 0 on the others in each pose: the edge pointing
+   **down** when gravity reads `[+1,0,0]` is the board's +x end, likewise +y; components facing
+   down read `[0,0,+1]`. Note which edges these are against the silkscreen (the USB end, the end
+   with the antenna, the side with D2, …). Four edges and two faces should give ±1 on each axis
+   once, and the three form a right-handed set. Check that without turning anything: components
+   up and the USB connector pointing away from you, the +x side should be on your right when +y
+   is the USB end. (Judging "counter-clockwise" while turning the board misled the first bench.) This is what `IMU_BOARD_TO_TRUNK` will
+   be set from.
+5. **The gyro's signs**, checked against the accelerometer rather than by eye: record `watch
+   --imu` through tilts from one resting pose to another, and compare the gyro integrated over each
+   with `angle · unit(g_after × g_before)` — sign and size should agree. For z, stand the board on
+   an edge and turn it in its own plane from one edge-down pose to the next. (By eye: a turn
+   counter-clockwise seen from above reads +z and yaw grows.) Lower the +x end (found in 4) a quarter turn: the gyro's y is positive, pitch grows
+   to about +90, gravity goes to `[+1,0,0]`. Lift the +y end: the gyro's x is positive, roll grows
+   positive. A sign the other way is a bug to report, not to correct in the mounting.
+6. **Time to ready.** Press reset with the board flat and start `watch --imu` at once: the line
+   `-- imu_ready True at …` should come about 1.5 s after the reset; `stats` then shows `ready_ms`.
+   Press reset again while holding the board in your hand and keep holding it: `ready` should stay
+   false until it has been put down still for a second or two (a full 1 s rest window has to
+   fit). If it never becomes ready on the bench at
+   all, report `still_windows` (0) and a `watch --imu` sample: the rest thresholds are too tight for
+   this board.
+7. **A minute at rest.** Leave it flat for 60 s with `watch --imu --seconds 60 --every 5`, then
+   `stats`. Want yaw drifting less than a degree, `still_windows` growing about one a second,
+   `missed` 0 or close, `duplicates` about a quarter of `samples`, `saturated` 0. Report `bias`,
+   `read_max_us` (~1300 seen at 400 kHz), `step_max_us` (~2000) and `link`'s `tick_max_us`.
+8. **A shake.** Shake it hard for a second and put it down: `ready` stays true, gravity comes back
+   to `[0,0,-1]` within a few seconds (the accelerometer's pull is slow on purpose), `saturated`
+   may count.
+
+Report the `stats` of steps 1 and 7, a `watch --imu` line per pose of step 4 with the edge names,
+the signs of step 5, and the time of step 6.
+
+**On the bare board** (2026-12-01, PR #13; `0.7 usbfix bmi270`, 131544 B flash, 70720 B RAM):
+
+| | seen |
+|---|---|
+| start | `running`, `chip_id` 36, `internal_status` 1, `i2c_errors` 0 throughout, `init_ms` 495, `ready_ms` 1535 flat (four boots alike); no 100 kHz fallback needed |
+| `check` | PASSED, the IMU check over 201 ready frames |
+| flat | gravity `[-0.011,+0.013,-1.000]`, roll and pitch within 1°, gyro within ±0.005 rad/s |
+| axes | **+x = the D2–D12 side, +y = the USB end, +z = out of the component side**: right-handed (D2–D12 on the right with USB pointing away) |
+| gyro signs | x and y over 10 tilts, z over 5 in-plane turns in both directions: the integrated gyro matches `angle · unit(g_after × g_before)` in sign and size |
+| rest, 60 s | yaw drift ~0.01°, `missed` 3, `bias` ~[0.003, 0.002, 0.002] rad/s, `read_max_us` ~1270, `step_max_us` ~2000 |
+| shake | `saturated` 21, `ready` stayed true, gravity back flat |
+| after a hand-held boot | ready ~2 s after being put down |
+| `bench` 30 s, fresh boot | refused 0, `rx_ring_peak` 1915: the IMU costs the USB path nothing; the other way, `missed` 22 of 7511 samples (0.3 %) and `read_max_us` 5638 under that load |
+
 ## Still to do
 
 - **The HD-1910 driver on a servo**: the bench plan above, then fifteen. Open until then: whether
@@ -812,7 +953,11 @@ torque and needs the owner's go-ahead**, given at the bench for that step.
   direction table, the receive interrupt's cost at 1 Mbps, whether a missing servo in a sync read
   delays the ones after it, whether mode 4 honours the torque limit, the gain scale (coproc.md
   §6.5), and the real joint limits (the core clamps to ±π until then).
-- **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
+- **The BMI270 under load**: benched on a bare board (see above). Still open: whether the rest
+  thresholds suit a board whose servos hold (a buzzing robot may never look still — coproc.md
+  §6.6), and `missed` while the loop also carries the servo bus.
+- **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
+  it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),
   no loss (see [Receive headroom](#receive-headroom-04-and-05)). The drain, `tick` and `pump`
   maxima still reach 3–8 ms in a pass and vary run to run, mostly USB interrupt time; look at it

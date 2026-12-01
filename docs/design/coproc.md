@@ -163,8 +163,14 @@ corrected, §6.2), `connects`, and `fast_cmds`
 answer does not depend on which read it). Since firmware 0.6 a build with a real servo bus
 driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`, `timeouts`,
 `bad_checksum`, `bad_frames`, `echo_seen`, `queue_full`, `refused`, `reboots`, `cycle_max_us`,
-`poll_max_us`, and `stale` (a bit per joint with no fresh reading). The host ignores all three;
-`coproc_tool.py stats` prints `link` and `bus`. Protocol 2 added
+`poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.7 a build
+with the BMI270 driver adds `imu` (§6.6): `driver`, `state` (`running`, `failed`, or the start-up
+step it is on), `last_error` (why the last start-up failed or running stopped), `ready`,
+`ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
+succeeded), `init_attempts`, `init_failures`, `restarts`, `reads`, `samples`, `duplicates`,
+`missed`, `i2c_errors`, `saturated`, `still_windows`, `read_max_us`, `step_max_us`, `chip_id`,
+`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame). The host ignores all four;
+`coproc_tool.py stats` prints `link`, `bus` and `imu`. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
@@ -550,10 +556,11 @@ driver is built) refuses goals, torque on, gain and torque limit with a bus erro
 but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, the others reading
 0 — never for a robot.
 
-**Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
-between the board's UART and the bus and whether it echoes; the speed and current units; the
-direction table; whether a missing servo in a sync read delays the ones after it; the receive
-interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; the gain scale.
+**Checked on a bare board** (2026-12-01, PR #13; the README has the table): it starts at 400 kHz
+with no I2C error, the axes and gyro signs are as above, a read costs ~1.3 ms on the real bus,
+yaw drifts ~0.01° a minute at rest, and heavy USB traffic costs it 0.3 % of samples. **Still
+open**: the rest thresholds against a robot whose servos hold (one that buzzes may never look
+still), and `missed` while the loop also carries the servo bus.
 
 ## 7. Not covered yet
 
@@ -561,8 +568,10 @@ interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; th
 - `robotd` has no `[bus]` key for this; `--coproc` on the command line (a systemd drop-in on a
   robot) is the switch until it earns one.
 - The firmware's hardware drivers: the HD-1910 driver (§6.5) is host-tested and has not run on a
-  servo; BMI270 fusion is a stub. The default build runs on a bare board with fakes for both.
+  servo; the BMI270 driver and fusion (§6.6) are host-tested on a simulated chip and have not run
+  on the board. The default build runs on a bare board with fakes for both.
   `coproc-firmware/README.md` tracks them.
+- Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The measurement §4 asks for.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
   the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the

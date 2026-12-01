@@ -7,8 +7,9 @@
     coproc_tool.py check --port PATH      the host's side, checking a co-processor against §3/§5
     coproc_tool.py check                  starts `fake` itself and checks that
     coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
-    coproc_tool.py stats --port PATH      the link and bus counters a co-processor reports in hello
+    coproc_tool.py stats --port PATH      the link, bus and imu counters a co-processor reports in hello
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
+    coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
 
 Standard library only. A real serial port is opened with termios; pyserial is used instead when it
 is installed and termios cannot set the requested speed.
@@ -520,6 +521,51 @@ def shape_problems(s) -> list[str]:
     return p
 
 
+def imu_problems(s) -> list[str]:
+    """What a converged IMU must be (§3.3.1, coproc.md §6.6): gravity a unit vector, quat a unit
+    quaternion, and the two the same orientation — gravity is world down seen from the trunk,
+    q⁻¹·[0,0,-1]·q. Only for a state whose `imu_ready` is true."""
+    imu = s.get("imu") or {}
+    g, q = imu.get("gravity"), imu.get("quat")
+    if not (numbers(g, 3) and numbers(q, 4)):
+        return ["imu.gravity or imu.quat missing"]
+    p = []
+    gn = math.sqrt(sum(x * x for x in g))
+    qn = math.sqrt(sum(x * x for x in q))
+    if abs(gn - 1) > 0.01:
+        p.append(f"|gravity| {gn:.4f} is not 1")
+    if abs(qn - 1) > 0.01:
+        p.append(f"|quat| {qn:.4f} is not 1")
+    if qn > 0:
+        down = quat_rotate_inverse([x / qn for x in q], [0.0, 0.0, -1.0])
+        err = max(abs(a - b) for a, b in zip(down, g))
+        if err > 0.02:
+            p.append(f"gravity {fmt3(g)} is not quat's down {fmt3(down)}")
+    return p
+
+
+def quat_rotate_inverse(q, v):
+    """q⁻¹·v·q, q scalar first: a world vector seen in the frame q maps to the world."""
+    w, x, y, z = q
+    t = [2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])]
+    return [v[0] - w * t[0] + (y * t[2] - z * t[1]),
+            v[1] - w * t[1] + (z * t[0] - x * t[2]),
+            v[2] - w * t[2] + (x * t[1] - y * t[0])]
+
+
+def euler_deg(q):
+    """Roll, pitch, yaw (degrees, Z-Y-X) of q trunk → world, scalar first."""
+    w, x, y, z = q
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return [math.degrees(a) for a in (roll, pitch, yaw)]
+
+
+def fmt3(v, f="+.3f"):
+    return "[" + ",".join(format(x, f) for x in v) + "]"
+
+
 class Report:
     def __init__(self):
         self.failed = 0
@@ -577,6 +623,15 @@ def run_check(args) -> int:
     ok(slows >= 1, "slow arrives about once a second", f"{slows} in {args.window:g} s")
     ok("imu_ready" in (window[-1][1] if window else {}), "imu_ready is reported",
        f"{(window[-1][1] or {}).get('imu_ready')}" if window else "")
+    ready = [s for _, s in window if s.get("imu_ready") is True]
+    if ready:
+        bad_imu = [p for s in ready for p in imu_problems(s)]
+        ok(not bad_imu, "a ready IMU's gravity and quat are unit and agree (§6.6)",
+           f"{len(bad_imu)} problems, first: {bad_imu[0]}" if bad_imu else f"{len(ready)} ready frames")
+    else:
+        print("NOTE no frame with imu_ready true in the window: the IMU is starting or resting "
+              "(about 1.4 s after a BMI270 board starts, if it lies still), or it failed — "
+              "`stats` prints its `imu` counters")
     reports_torque = bool(window) and all("torque" in (s or {}) for _, s in window)
     ok(reports_torque, "every state reports torque (protocol 2)",
        f"{(window[-1][1] or {}).get('torque')}" if reports_torque else
@@ -757,14 +812,48 @@ def run_stats(args) -> int:
     # A real servo bus driver's counters (firmware 0.6 with the Feetech driver built in).
     if isinstance(result.get("bus"), dict):
         print("bus " + json.dumps(result["bus"]))
+    # A real IMU driver's (firmware 0.7 with the BMI270 driver built in).
+    if isinstance(result.get("imu"), dict):
+        print("imu " + json.dumps(result["imu"]))
+    return 0
+
+
+def watch_imu(h: "Host", args) -> int:
+    """Listen only: the IMU as the host reads it — gyro, gravity, the attitude as roll/pitch/yaw,
+    and when `imu_ready` changes. For the IMU bench (coproc-firmware/README.md): lay the board
+    flat, tilt it, spin it, and compare with what each should read."""
+    end = time.monotonic() + args.seconds
+    t0 = time.monotonic()
+    last_ready = None
+    while time.monotonic() < end:
+        time.sleep(args.every)
+        p = h.latest()
+        if p is None:
+            print("no state yet (a bus read failing: `stats` says why)")
+            continue
+        imu = p.get("imu") or {}
+        ready = p.get("imu_ready")
+        if ready != last_ready:
+            print(f"-- imu_ready {ready} at {time.monotonic() - t0:.2f} s into watch")
+            last_ready = ready
+        gyro, gravity, quat = imu.get("gyro"), imu.get("gravity"), imu.get("quat")
+        if not (numbers(gyro, 3) and numbers(gravity, 3) and numbers(quat, 4)):
+            print(f"seq {p.get('seq')} | imu malformed: {json.dumps(imu)}")
+            continue
+        roll, pitch, yaw = euler_deg(quat)
+        print(f"seq {p.get('seq')} | ready {ready!s:5} | gyro {fmt3(gyro)} rad/s | "
+              f"gravity {fmt3(gravity)} | roll {roll:+7.2f} pitch {pitch:+7.2f} yaw {yaw:+7.2f} deg")
     return 0
 
 
 def run_watch(args) -> int:
     """Listen only: print one joint's readings a few times a second, sending nothing. For a servo
     bench where nothing may move — a co-processor with no `cmd` goes limp at its watchdog, and a
-    read-only build cannot do otherwise. Turn the horn by hand and watch the angle and speed."""
+    read-only build cannot do otherwise. Turn the horn by hand and watch the angle and speed.
+    With `--imu`, the IMU instead."""
     h = Host(Link(args.port, args.baud))
+    if args.imu:
+        return watch_imu(h, args)
     j = args.joint
     end = time.monotonic() + args.seconds
     slow = None
@@ -936,12 +1025,15 @@ def main() -> int:
     st.add_argument("--port", required=True)
     st.add_argument("--baud", type=int, default=1_000_000)
     w = sub.add_parser("watch", help="listen only: one joint's angle, speed, current, volts, "
-                                     "temperature and hw, a few times a second; sends nothing")
+                                     "temperature and hw (or with --imu the IMU), a few times a "
+                                     "second; sends nothing")
     w.add_argument("--port", required=True)
     w.add_argument("--baud", type=int, default=1_000_000)
     w.add_argument("--joint", type=int, default=0, help="index in JOINT_NAMES order (0..14)")
     w.add_argument("--seconds", type=float, default=30.0)
     w.add_argument("--every", type=float, default=0.2, help="seconds between lines")
+    w.add_argument("--imu", action="store_true",
+                   help="the IMU instead of a joint: gyro, gravity, roll/pitch/yaw, imu_ready")
     sr = sub.add_parser("stress", help="robotd's cmd traffic, with bursts; every refusal is a damaged line")
     sr.add_argument("--port", required=True)
     sr.add_argument("--baud", type=int, default=1_000_000)

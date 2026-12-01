@@ -1,7 +1,8 @@
 // What the core needs from the board, as small interfaces.
 //
-// The core knows no servo protocol and no IMU: the Feetech HD-1910 driver and the BMI270 fusion
-// implement these on the board, `fake_hal.h` implements them for the tests and the pty simulator.
+// The core knows no servo protocol and no IMU: the Feetech HD-1910 driver (`feetech_bus.h`) and
+// the BMI270 with its fusion (`bmi270.h`) implement these on the board, `fake_hal.h` implements
+// them for the tests and the pty simulator.
 #pragma once
 
 #include <stddef.h>
@@ -94,11 +95,45 @@ struct ImuSample {
   bool ready;        // the filter has converged
 };
 
+// What a real IMU driver can say about itself, for a person reading the hello result's `imu`
+// member (coproc.md §3.2.1, §6.6). Counts since boot; maxima since boot.
+struct ImuStats {
+  const char* driver = "";      // which driver ("bmi270")
+  const char* state = "";       // where its start-up is ("upload", "running", "failed", …)
+  const char* lastError = "";   // why the last start-up failed or running stopped; "" if never
+  uint32_t initAttempts = 0;    // start-ups begun (the first, retries, re-starts)
+  uint32_t initFailures = 0;    // start-ups that failed (no chip, config not loaded, …)
+  uint32_t restarts = 0;        // start-ups begun again after running (read errors, a stall)
+  uint32_t reads = 0;           // data reads while running
+  uint32_t samples = 0;         // new samples taken
+  uint32_t duplicates = 0;      // reads that found no new sample
+  uint32_t missed = 0;          // samples the reads skipped over, by the sensor's own clock
+  uint32_t i2cErrors = 0;       // transactions that failed (NACK, bus error)
+  uint32_t saturated = 0;       // samples with an axis at full scale
+  uint32_t stillWindows = 0;    // rests long enough to measure the gyro bias
+  uint32_t readMaxUs = 0;       // the longest data read
+  uint32_t stepMaxUs = 0;       // the longest the driver held the loop in one step
+  uint32_t initMs = 0;          // how long the last start-up that succeeded took
+  uint32_t readyMs = 0;         // from the driver's first step to the first `ready`; 0: not yet
+  uint8_t chipId = 0;           // CHIP_ID as last read
+  uint8_t internalStatus = 0;   // INTERNAL_STATUS as last read
+  int16_t crossSense = 0;       // the gyro's cross-axis factor, from the chip
+  bool ready = false;
+  float bias[3] = {};           // the gyro bias in use, rad/s, trunk frame
+};
+
 class Imu {
  public:
   virtual ~Imu() = default;
   // False when there is no fresh reading: the frame is skipped rather than sent with an old one.
+  // An IMU that is not running at all (starting, or failed) is not a stale one: it reads true
+  // with `ready` false, so the servos' readings still reach the host (coproc.md §6.6).
   virtual bool read(ImuSample& out) = 0;
+  // A driver's own counters, reported in the hello result; false (the default) reports none.
+  virtual bool stats(ImuStats& out) {
+    (void)out;
+    return false;
+  }
 };
 
 // The host link: where the core's lines go. `write` is handed one whole line, newline included;

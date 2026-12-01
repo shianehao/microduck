@@ -2,7 +2,10 @@
 //
 // The firmware's own protocol code, not a model of it: what `robotd --coproc` and
 // `coproc_tool.py check` are run against until the board exists. Prints the pty's path; with
-// `--link PATH`, also makes PATH a symlink to it so the path is stable across runs.
+// `--link PATH`, also makes PATH a symlink to it so the path is stable across runs. With
+// `--bmi270`, the IMU is the real BMI270 driver and fusion (core/bmi270.h) on the tests' simulated
+// chip (test/sim_bmi270.h), lying still and flat, with the chip's noise: `imu_ready` goes true about
+// 1.4 s after start, as on a bare board.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -14,21 +17,25 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bmi270.h"
 #include "coproc.h"
 #include "fake_hal.h"
+#include "sim_bmi270.h"
 
 namespace {
 
 volatile sig_atomic_t stop = 0;
 void onSignal(int) { stop = 1; }
 
+uint64_t monotonicUs() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000u + static_cast<uint64_t>(ts.tv_nsec) / 1000u;
+}
+
 class SteadyClock : public coproc::Clock {
  public:
-  uint32_t nowMs() override {
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint32_t>(ts.tv_sec * 1000u + ts.tv_nsec / 1000000);
-  }
+  uint32_t nowMs() override { return static_cast<uint32_t>(monotonicUs() / 1000u); }
 };
 
 // Writes to the pty's master side. A host that is not reading fills the pty's buffer; rather than
@@ -66,14 +73,17 @@ const char* name(coproc::Watchdog w) {
 
 int main(int argc, char** argv) {
   const char* link = nullptr;
+  bool bmi270 = false;
   coproc::Config config;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--link") == 0 && i + 1 < argc) {
       link = argv[++i];
     } else if (strcmp(argv[i], "--interval-ms") == 0 && i + 1 < argc) {
       config.stateIntervalMs = static_cast<uint32_t>(atoi(argv[++i]));
+    } else if (strcmp(argv[i], "--bmi270") == 0) {
+      bmi270 = true;
     } else {
-      fprintf(stderr, "usage: %s [--link PATH] [--interval-ms N]\n", argv[0]);
+      fprintf(stderr, "usage: %s [--link PATH] [--interval-ms N] [--bmi270]\n", argv[0]);
       return 2;
     }
   }
@@ -103,7 +113,17 @@ int main(int argc, char** argv) {
 
   SteadyClock clock;
   coproc::FakeBus bus;
-  coproc::FakeImu imu;
+  coproc::FakeImu fakeImu;
+  // The simulated chip runs on the real clock; its transactions take no time of their own.
+  static sim::Bmi270 chip;
+  chip.chargeTime = false;
+  chip.gyroNoise = 0.0012;  // about the BMI270's, so the gyro is never a frozen block
+  chip.accNoise = 0.015;
+  const uint64_t startUs = monotonicUs();
+  chip.t_us = 1000000;
+  static coproc::Bmi270Imu bmiImu(chip);
+  coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
+  if (bmi270) config.firmware = "microduck-coproc/0.7 pty bmi270-sim";
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();
@@ -126,6 +146,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "coproc_pty: hello from a host\n");
       }
       core.receive(buf, static_cast<size_t>(n));
+    }
+    if (bmi270) {
+      chip.t_us = 1000000 + (monotonicUs() - startUs);
+      bmiImu.poll();
     }
     core.tick();
     if (core.watchdog() != wd) {
