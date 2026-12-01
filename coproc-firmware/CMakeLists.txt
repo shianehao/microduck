@@ -22,7 +22,8 @@ set(COPROC_TEST_SOURCES
   test/test_framing.cpp
   test/test_byte_ring.cpp
   test/test_state_json.cpp
-  test/test_memory.cpp)
+  test/test_memory.cpp
+  test/test_status_led.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.
 # They use a thread too: the receive ring is checked with a writer and a reader running at once.

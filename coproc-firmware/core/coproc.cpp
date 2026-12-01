@@ -295,6 +295,7 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
   wd_ = Watchdog::Ok;
   haveApplied_ = true;
   applied_ = id;
+  ++cmdsApplied_;
   bool busFailed = false;
 
   // null is "not set yet: leave it as it is"; an unchanged value is not re-sent.

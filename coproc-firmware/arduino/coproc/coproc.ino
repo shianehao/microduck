@@ -43,11 +43,21 @@
 // The hello result's `link` names where time and bytes went: `rx_peak` (bytes waiting in the
 // core's ring), `rx_ring_peak` / `rx_ring_full` (the sketch's 4 KB ring), `rx_size_fixed`, and the
 // per-phase maxima.
+//
+// ---------------------------------------------------------------------------------------------
+// The status LEDs (coproc.md §6.3 owns what they mean; core/status_led.h decides, tested on the
+// host). From the core 4.6.0 variant (variants/ARDUINO_NANO33BLE/pins_arduino.h, variant.cpp):
+// LEDR 22 = P0.24, LEDG 23 = P0.16, LEDB 24 = P0.06, the RGB LED, lit by driving a pin LOW (its
+// polarity is reversed: the core's Scheduler/examples/MultipleBlinks says so); LED_BUILTIN 13 =
+// P0.13, the orange LED, lit HIGH. Pin 13 is also SPI SCK: nothing here uses SPI (the BMI270 is on
+// the internal I2C, the servo bus on Serial1), but an SPI device would take the orange LED from
+// us. LED_PWR is the core's and is left alone.
 
 #include <USB/PluggableUSBSerial.h>
 #include <byte_ring.h>
 #include <coproc.h>
 #include <fake_hal.h>
+#include <status_led.h>
 #include <string.h>
 
 extern "C" {
@@ -55,7 +65,7 @@ extern "C" {
 }
 
 // "usbfix": the received-length fix of coproc.md §6.2 is in this build (every build has it).
-#define COPROC_FIRMWARE "microduck-coproc/0.2 usbfix"
+#define COPROC_FIRMWARE "microduck-coproc/0.3 usbfix"
 
 namespace {
 
@@ -260,6 +270,42 @@ void attachFirst() {
   cdc.unlock();
 }
 
+// The status LEDs. A pin is written only when what it shows changes, so a loop pass costs a few
+// comparisons; digitalWrite on a pin not yet used configures it as an output at the level given,
+// so setup() turns each off without a flash.
+class StatusLeds {
+ public:
+  void begin() {
+    for (int i = 0; i < 4; ++i) write(i, false);
+  }
+
+  void update(uint32_t now) {
+    coproc::Rgb c = coproc::statusColour(hostOpen, core.watchdog(), core.torque());
+    set(0, c.red);
+    set(1, c.green);
+    set(2, c.blue);
+    set(3, activity_.update(now, core.cmdsApplied()));
+  }
+
+ private:
+  static constexpr pin_size_t kPins[4] = {LEDR, LEDG, LEDB, LED_BUILTIN};
+
+  void set(int i, bool on) {
+    if (on != lit_[i]) write(i, on);
+  }
+  void write(int i, bool on) {
+    lit_[i] = on;
+    bool high = i == 3 ? on : !on;  // the RGB LED is lit low, the orange one high
+    digitalWrite(kPins[i], high ? HIGH : LOW);
+  }
+
+  bool lit_[4] = {};
+  coproc::ActivityPulse activity_;
+};
+constexpr pin_size_t StatusLeds::kPins[4];
+
+StatusLeds leds;
+
 // Input to the core. Bounded per pass so a host flooding the port cannot starve the watchdog.
 void drainInput() {
   if (heldBack) {
@@ -281,6 +327,7 @@ void drainInput() {
 }  // namespace
 
 void setup() {
+  leds.begin();
   attachFirst();
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on
   // whether one is there or not.
@@ -309,6 +356,8 @@ void loop() {
       core.restartInput();
     }
   }
+  // Outside the timed phases (the loop's maximum still counts it): a few comparisons a pass.
+  leds.update(millis());
   uint32_t t0 = micros();
   drainInput();
   uint32_t t1 = micros();

@@ -19,6 +19,7 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   coproc_config.h       the numbers shared with the host, and how ArduinoJson is built
   coproc_json.h         the fixed arena ArduinoJson allocates from
   line_framer.h         bytes to bounded lines
+  status_led.h          what the board's status LEDs show, decided where the tests can see it
   fake_hal.h            a body made of nothing: for tests, the pty simulator and the sketch
   library.properties    so the board build can take core/ as an Arduino library
 test/                 host unit tests (a small self-written harness; no framework is needed)
@@ -268,9 +269,11 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 103080 bytes (10%) of program storage space. Maximum is 983040 bytes.
-Global variables use 64792 bytes (24%) of dynamic memory, leaving 197352 bytes for local variables. Maximum is 262144 bytes.
+Sketch uses 103408 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Global variables use 64816 bytes (24%) of dynamic memory, leaving 197328 bytes for local variables. Maximum is 262144 bytes.
 ```
+
+(That is `microduck-coproc/0.3 usbfix`, with the status LEDs; 0.2 was 103080 and 64792.)
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
 figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
@@ -331,6 +334,37 @@ RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
 
 Keep `--socket` short: a Unix socket path over about 100 characters fails with `path must be
 shorter than SUN_LEN`.
+
+### The status LEDs
+
+From `microduck-coproc/0.3`. [`docs/design/coproc.md`](../docs/design/coproc.md) §6.3 owns what
+they mean and why; in short, the RGB LED says first whether the servos may be stiff, and only then
+whether a host is there:
+
+| LED | shows | when |
+|---|---|---|
+| RGB | green | torque on and `cmd`s arriving (watchdog `ok`) |
+| RGB | yellow (red and green lit together; on this board they read as two dots, not as yellow) | the servos may be stiff but are not following: watchdog `hold` with torque on, or torque unknown since power-up |
+| RGB | red | torque off, and a host holds the port open — including after `limp` while `cmd`s with `torque` null flow |
+| RGB | blue | torque off, and no host has the port open |
+| orange | a 30 ms flash, at most every 200 ms | a `cmd` was applied: 5 blinks a second while a host streams, dark when none arrive |
+
+The green power LED is the board's own. What to expect on a bare board:
+
+| situation | RGB | orange |
+|---|---|---|
+| power-up, no host | yellow for 2 s (torque unknown), then blue | dark |
+| `coproc_tool.py check` running | changes with its checks: green while it streams `cmd`s, yellow then red during its watchdog checks, green again after `"torque":true` | blinking while it sends `cmd`s |
+| the checker ends (port closed, torque left on) | yellow at 100 ms, blue at 2 s | dark |
+| `robotd` started on a board alone for more than 2 s | red: torque off until `robot init` | blinking |
+| after `robot init` | green | blinking |
+| `robotd` stopped with torque on | yellow at 100 ms, blue at 2 s | dark |
+| a host that holds the port but stops sending (Ctrl-Z) | yellow at 100 ms, red at 2 s | dark |
+
+Checked by eye on the bare board, 2026-12-01 (PR #10), every row. The checker's watchdog phases
+pass too quickly to watch; a host that sends `hello` with a long `watchdog_limp_ms` (10 s) holds
+`hold` long enough to see. Unplugging the board's own USB is the power cycle: the reset button and
+replugging a hub did not reboot it.
 
 ### First flash (2026-12-01)
 
