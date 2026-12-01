@@ -285,6 +285,36 @@ RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
 3. Open `coproc-firmware/arduino/coproc/coproc.ino` and **Upload**. Close the IDE's serial
    monitor before running the checker — two programs cannot share the port.
 
+### Letting a Claude Code cloud session drive the board (Remote Control)
+
+A Claude Code session that runs in the cloud cannot reach a USB port. To let one compile, flash and
+check the board for you, share a folder on the machine the board is plugged into:
+
+1. **Prepare the machine once.** Clone this repository into a folder that is not your home folder
+   itself and not under a hidden folder (`~/.something`) or `~/Library`, e.g. `~/work/microduck`.
+   Install the toolchain from step 2 above (and, on Linux, the port permissions). For the host
+   tests and `coproc_pty`: `python3`, `cmake`, `g++`; to run `robotd` too, Rust 1.89+ and the C
+   libraries `CONTRIBUTING.md` lists. Plug in the board — **nothing else on it yet**.
+2. **Share the folder.** In the Claude desktop app, signed in to the same account as the session:
+   *Settings → Claude Code → Remote Control*, add the repository folder. Keep the app running and
+   the machine awake.
+3. **Let the session attach.** Tell the session the folder is shared. It asks to use it; the
+   machine shows a prompt, and nothing is attached until you approve it. From then on its commands
+   run on that machine, in that folder.
+
+Things to know:
+
+- A session attaches to one folder at a time, and stays tied to the first machine it attached to;
+  another machine means a new session. Only you can disconnect it — from the conversation's menu,
+  or in the desktop app's Remote Control settings.
+- **Using a folder from a cloud session is not available to every account yet.** If the setting is
+  not there, or the session cannot see the folder, run Claude Code on that machine instead (the
+  desktop app, or `claude remote-control` in a terminal in the repository folder): it works on the
+  board directly.
+- Safety is yours on the bench. Before servos are on the bus, a session should stop and ask; a
+  command that can move a servo should be explained and approved first. The checker's
+  `--skip-watchdog` and a stand apply as above.
+
 ### When it does not work
 
 | symptom | likely cause |
