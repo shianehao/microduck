@@ -564,6 +564,7 @@ void Coproc::sendHelloResult(uint64_t id) {
   link["pump_max_us"] = linkStats_.pumpMaxUs;
   link["gap_max_us"] = linkStats_.gapMaxUs;
   link["rx_isr_max_us"] = linkStats_.rxIsrMaxUs;
+  link["rx_size_fixed"] = linkStats_.rxSizeFixed;
   link["connects"] = linkStats_.connects;
   sendDoc(doc);
 }
@@ -590,14 +591,20 @@ void Coproc::sendError(uint64_t id, int code, const char* message) {
 }
 
 void Coproc::sendDoc(JsonDocument& doc) {
-  // Measured first, so a line is written whole or not at all: half a line would cost the host the
-  // next one too, which it would read glued to this one.
-  size_t n = ArduinoJson::measureJson(doc);
-  if (doc.overflowed() || n + 1 >= sizeof out_) {
+  // Written whole or not at all: half a line would cost the host the next one too, which it would
+  // read glued to this one. Serialized once, into out_, and dropped if it filled out_ — measuring
+  // first would format every number twice, and number formatting is most of a frame's cost on the
+  // board (README, "Round 3").
+  if (doc.overflowed()) {
     ++counters_.outOverflow;
     return;
   }
-  ArduinoJson::serializeJson(doc, out_, sizeof out_);
+  // At most sizeof out_ - 1 characters and a NUL; a line that filled that much may have been cut.
+  size_t n = ArduinoJson::serializeJson(doc, out_, sizeof out_);
+  if (n + 1 >= sizeof out_) {
+    ++counters_.outOverflow;
+    return;
+  }
   out_[n] = '\n';
   link_.write(out_, n + 1);
 }

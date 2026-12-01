@@ -24,6 +24,7 @@ import errno
 import json
 import math
 import os
+import re
 import select
 import subprocess
 import sys
@@ -748,18 +749,21 @@ def run_stats(args) -> int:
     return 0
 
 
-def run_stress(args) -> int:
+def stress_traffic(args) -> dict | None:
     """robotd's traffic on the link: a `cmd` with fifteen full-precision targets every 20 ms while
     the co-processor streams, and every second a burst of back-to-back `cmd`s, as a host that
-    stalled and caught up sends. Torque is left alone (null). Every refusal is a damaged line."""
+    stalled and caught up sends. Torque is left alone (null). Every refusal is a damaged line.
+
+    Returns what `stress` and `bench` print from, or None when hello went unanswered."""
     import random
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
     rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
                                  "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
-    if h.answer(rid, timeout=1.0) is None:
-        print("FAIL no answer to hello")
-        return 1
+    first = h.answer(rid, timeout=1.0)
+    if first is None:
+        return None
+    firmware = str((first.get("result") or {}).get("firmware", "?"))
     before = link_stats(h) or {}
     with h.cv:
         answers_before = len(h.answers)
@@ -786,20 +790,77 @@ def run_stress(args) -> int:
     after = link_stats(h) or {}
     with h.cv:
         errors = [a for _, a in h.answers[answers_before:] if "error" in a]
+    return {"firmware": firmware, "sent": sent, "sizes": sizes, "errors": errors,
+            "before": before, "after": after}
+
+
+def is_peak(k: str) -> bool:
+    """Peaks and maxima are since boot; every other `link` member is a count."""
+    return k.endswith("_peak") or k.endswith("_max_us")
+
+
+def run_stress(args) -> int:
+    r = stress_traffic(args)
+    if r is None:
+        print("FAIL no answer to hello")
+        return 1
+    sent, sizes, errors, before, after = r["sent"], r["sizes"], r["errors"], r["before"], r["after"]
     for a in errors[:10]:
         print(f"refused: {json.dumps(a)}")
     print(f"sent {sent} cmds of {min(sizes, default=0)}..{max(sizes, default=0)} bytes "
           f"(without the newline), {len(errors)} refused")
     if before and after:
         # Peaks and maxima are since boot; everything else is a count, reported over the run.
-        def is_peak(k):
-            return k.endswith("_peak") or k.endswith("_max_us")
         delta = {k: after[k] - before.get(k, 0) for k in after if not is_peak(k)}
         peaks = {k: after[k] for k in after if is_peak(k)}
         print(f"link counters over the run: {json.dumps(delta)}")
         print(f"link peaks since boot: {json.dumps(peaks)} (rx_peak 256 = the USB driver's ring "
               f"filled; rx_ring_full > 0 = the firmware's ring did)")
     print(f"{'FAILED' if errors else 'PASSED'}: {len(errors)} refused cmd(s)")
+    return 1 if errors else 0
+
+
+def run_bench(args) -> int:
+    """One A/B row for the board's receive variants (README, "Round 3"): stats, stress, stats,
+    summarised on one line. Flash the variant first; peaks are since boot, so a freshly flashed
+    board gives a row that is this run's alone."""
+    r = stress_traffic(args)
+    if r is None:
+        print("FAIL no answer to hello")
+        return 1
+    before, after, errors = r["before"], r["after"], r["errors"]
+    if not after:
+        print("FAIL no `link` in the hello answer after the run")
+        return 1
+
+    def d(k):
+        return after.get(k, 0) - before.get(k, 0)
+
+    # "(N-byte line)" in a refusal: how long the damaged line arrived. Against the cmds sent, the
+    # shortfall says how much was lost (64 = a whole USB packet).
+    lens = sorted(int(m.group(1)) for a in errors
+                  for m in [re.search(r"\((\d+)-byte line\)", str((a.get("error") or {}).get("message", "")))] if m)
+    sizes = r["sizes"]
+    typical = sorted(sizes)[len(sizes) // 2] if sizes else 0
+    short = sorted({typical - n for n in lens})
+    row = {
+        "firmware": r["firmware"],
+        "seconds": args.seconds,
+        "sent": r["sent"],
+        "refused": len(errors),
+        "garbled": d("garbled"),
+        "rx_size_fixed": d("rx_size_fixed"),
+        "rx_peak": after.get("rx_peak"),
+        "rx_ring_peak": after.get("rx_ring_peak"),
+        "rx_ring_full": d("rx_ring_full"),
+        **{k: after.get(k) for k in ("loop_max_us", "drain_max_us", "tick_max_us", "pump_max_us",
+                                     "gap_max_us", "rx_isr_max_us")},
+        "short_by": short[:8],
+    }
+    if args.json:
+        print(json.dumps(row))
+    else:
+        print(" | ".join(f"{k} {v}" for k, v in row.items()))
     return 1 if errors else 0
 
 
@@ -838,8 +899,17 @@ def main() -> int:
     sr.add_argument("--seconds", type=float, default=30.0)
     sr.add_argument("--burst", type=int, default=5,
                     help="cmds sent back to back once a second (0: none)")
+    b = sub.add_parser("bench", help="stats, stress, stats on one port, summarised on one line "
+                                     "(variant, refused, peaks) for an A/B table")
+    b.add_argument("--port", required=True)
+    b.add_argument("--baud", type=int, default=1_000_000)
+    b.add_argument("--seconds", type=float, default=30.0)
+    b.add_argument("--burst", type=int, default=5, help="as for stress")
+    b.add_argument("--json", action="store_true", help="the row as one JSON object")
     args = ap.parse_args()
 
+    if args.mode == "bench":
+        return run_bench(args)
     if args.mode == "stats":
         return run_stats(args)
     if args.mode == "stress":

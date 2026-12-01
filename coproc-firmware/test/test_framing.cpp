@@ -227,6 +227,7 @@ TEST(hello_reports_the_links_counters) {
   r->core.linkStats().pumpMaxUs = 7;
   r->core.linkStats().gapMaxUs = 8;
   r->core.linkStats().rxIsrMaxUs = 9;
+  r->core.linkStats().rxSizeFixed = 10;
   r->raw("{oops\n");
   r->clear();
   std::string hello = "{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}";
@@ -248,5 +249,6 @@ TEST(hello_reports_the_links_counters) {
   CHECK_EQ(link["pump_max_us"].as<uint32_t>(), uint32_t(7));
   CHECK_EQ(link["gap_max_us"].as<uint32_t>(), uint32_t(8));
   CHECK_EQ(link["rx_isr_max_us"].as<uint32_t>(), uint32_t(9));
+  CHECK_EQ(link["rx_size_fixed"].as<uint32_t>(), uint32_t(10));
   CHECK_EQ(a[0]["result"]["protocol"].as<uint32_t>(), coproc::PROTOCOL);
 }

@@ -29,6 +29,11 @@ Options:
                        (default: \${TMPDIR:-/tmp}/coproc-firmware-build)
   --max-flash-pct N    fail if the sketch uses more than N% of flash (default 80)
   --max-ram-pct N      fail if global variables use more than N% of RAM (default 80)
+  --define NAME=VALUE  pass -DNAME=VALUE to the sketch's compile; repeatable. The sketch's
+                       build-time switches (COPROC_RX_VARIANT, COPROC_TX_QUEUE, COPROC_USBD_FIX)
+                       are listed at the top of arduino/coproc/coproc.ino. COPROC_USBD_FIX=1
+                       also adds the linker flag it needs:
+                       -Wl,--wrap=nrf_drv_usbd_epout_size_get
   -h, --help           show this help
 
 Environment:
@@ -51,6 +56,8 @@ install=0
 build_path="${TMPDIR:-/tmp}/coproc-firmware-build"
 max_flash_pct=80
 max_ram_pct=80
+defines=()
+link_flags=()
 
 while (($# > 0)); do
     case "$1" in
@@ -68,6 +75,15 @@ while (($# > 0)); do
     --max-ram-pct)
         is_pct "${2:-}" || die "--max-ram-pct needs a whole number from 0 to 100"
         max_ram_pct=$((10#$2))
+        shift
+        ;;
+    --define)
+        [[ "${2:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*(=[^[:space:]]*)?$ ]] ||
+            die "--define needs NAME or NAME=VALUE (no spaces)"
+        defines+=("-D$2")
+        if [[ "$2" =~ ^COPROC_USBD_FIX=([0-9]+)$ ]] && ((BASH_REMATCH[1] != 0)); then
+            link_flags+=("-Wl,--wrap=nrf_drv_usbd_epout_size_get")
+        fi
         shift
         ;;
     -h | --help)
@@ -112,12 +128,21 @@ mkdir -p "$build_path"
 log="$(mktemp "${TMPDIR:-/tmp}/coproc-compile.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 
-# The command of README step 4, plus a build path and the default warning level.
+# The command of README step 4, plus a build path and the default warning level, and --define's
+# flags as build properties (compiler.cpp.extra_flags reaches every C++ compile, the
+# compiler.c.elf.extra_flags only the link).
+props=()
+if ((${#defines[@]} > 0)); then
+    props+=(--build-property "compiler.cpp.extra_flags=${defines[*]}")
+fi
+if ((${#link_flags[@]} > 0)); then
+    props+=(--build-property "compiler.c.elf.extra_flags=${link_flags[*]}")
+fi
 cd "$repo_root"
 started=$SECONDS
 if ! "$cli" compile --no-color --fqbn "$FQBN" \
     --library coproc-firmware/core --library coproc-firmware/third_party/ArduinoJson \
-    --build-path "$build_path" --warnings default \
+    --build-path "$build_path" --warnings default "${props[@]}" \
     coproc-firmware/arduino/coproc 2>&1 | tee "$log"; then
     die "compile failed"
 fi
@@ -139,7 +164,7 @@ ram_used=$(used "$ram_line")
 ram_max=$(maximum "$ram_line")
 
 echo
-echo "== $FQBN, built in ${elapsed}s at $build_path"
+echo "== $FQBN, built in ${elapsed}s at $build_path${defines[*]:+ with ${defines[*]}}"
 echo "$flash_line"
 echo "$ram_line"
 

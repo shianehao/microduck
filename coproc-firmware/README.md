@@ -391,6 +391,54 @@ and `robotd` with 0 refused; `garbled` 0; `rx_peak` at most 64 (one packet) and 
 `pump_max_us`, `gap_max_us` and `rx_isr_max_us`: the largest of them is where `loop_max_us`
 went.
 
+**Round 2 on the board: fewer drops, not fixed** (PR #9): `stress` 77 refused of 1616, `robotd`
+16–32 per run, every refused line one packet short — with `rx_peak` 64 and `rx_ring_full` 0 over
+the stress run, so packets were lost below the firmware's rings. `rx_isr_max_us` 597, and
+`drain`/`tick` maxima of ~30 ms on a CPU that needs ~1 ms for a frame.
+
+**Round 3: variants (not yet flashed).** What the mbed core shows, and what the sketch's header
+comment details: the core's `read()`/`available()` take USB's lock and re-run its receive
+callback on every call (~9 µs a byte with interrupts off — round 2's 597 µs interrupt, and most of
+the 30 ms phases under bursts); and the length of each received packet is read from the nRF
+USBD's SIZE.EPOUT register when software completes the transfer, after the hardware may already
+have taken the next packet (mbed's precompiled `USBPhy_Nordic.o`, disassembled; the same race as
+ArduinoCore-mbed issue #129). Any interrupts-off time between the two widens that window. So the
+sketch now builds in four ways, plus a fix for the register, to A/B on one board in one session:
+
+| switch | values |
+|---|---|
+| `COPROC_RX_VARIANT` | `0` the first flash (byte reads in the loop, blocking writes) · `1` one short lock a pass, the core's ring copied with `memcpy` · `2` the core's ring bypassed: the receive interrupt takes each packet straight from USBCDC into a 4 KB ring · `3` (default) round 2 with a `memcpy` in the interrupt and no lock in the loop |
+| `COPROC_TX_QUEUE` | `1` queued, non-blocking output (default for 3) · `0` the core's blocking `write` (default for 0–2: a host that stops reading stops the loop — bare board only) |
+| `COPROC_USBD_FIX` | `1` the packet length is the byte count the driver's DMA moved (`nrf_drv_usbd_ep_status_get`), through `-Wl,--wrap=nrf_drv_usbd_epout_size_get`; `link.rx_size_fixed` counts the packets it corrected |
+
+`tools/cross_compile.sh --define NAME=VALUE` passes them (and adds the linker flag for the fix;
+without it the build fails rather than silently dropping the fix); hello's `firmware` names the
+build, e.g. `microduck-coproc/0.1 rx2 txb szfix`. `coproc_tool.py bench` runs stats, `stress`,
+stats and prints one row. The state frame also got cheaper (serialized once, not measured first;
+float thresholds for ArduinoJson): ~45 k instructions instead of ~71 k on a Cortex-M4F
+(qemu, `-Os`), about 1 ms at 64 MHz.
+
+The bench, on a bare board at `/dev/ttyACM1`, from the repository root:
+
+```sh
+P=/dev/ttyACM1
+for v in "0 0" "1 0" "2 0" "3 0" "0 1" "1 1" "2 1" "3 1"; do
+  set -- $v; B=/tmp/coproc-rx$1-fix$2
+  coproc-firmware/tools/cross_compile.sh --build-path $B \
+      --define COPROC_RX_VARIANT=$1 --define COPROC_USBD_FIX=$2 >/dev/null || break
+  arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir $B || break
+  sleep 3   # the port comes back after the reset; check it is still $P
+  python3 coproc-firmware/tools/coproc_tool.py bench --port $P --seconds 30
+done
+```
+
+A fresh flash per row makes the peaks that run's own. Confirmed looks like: with `szfix`,
+`refused 0` and `rx_size_fixed` > 0 (the register was wrong that often, and the fix covered it);
+without it, refusals that rise with the time interrupts are off (`rx_isr_max_us`, and variant
+0's lock per byte). Refusals with
+`szfix` and `rx_ring_full 0` would mean a different loss than the register race. Then run
+`robotd` (above) on the best row before choosing it as the default.
+
 The refusals as `robotd` logged them (`RUST_LOG=info`). First run, from a fresh board; the
 `hello` answer and `following commands` are kept for timing:
 

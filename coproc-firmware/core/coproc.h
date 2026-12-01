@@ -76,6 +76,9 @@ struct LinkStats {
   uint32_t pumpMaxUs = 0;   // the longest hand-over of output to USB
   uint32_t gapMaxUs = 0;    // the longest time between two loop passes
   uint32_t rxIsrMaxUs = 0;  // the longest receive interrupt
+  // Received packets whose length the USB driver's size register misreported and the sketch's
+  // fix corrected (README, "Round 3"); 0 on a build without the fix.
+  uint32_t rxSizeFixed = 0;
   uint32_t connects = 0;    // times a host opened the port
 
   static void noteMax(uint32_t& max, uint32_t value) {
