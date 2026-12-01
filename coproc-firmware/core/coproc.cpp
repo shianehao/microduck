@@ -621,6 +621,34 @@ void Coproc::sendHelloResult(uint64_t id) {
     b["poll_max_us"] = bs.pollMaxUs;
     b["stale"] = bs.stale;
   }
+  // And a real IMU driver's (coproc.md §6.6): whether it started, and what its samples cost.
+  ImuStats ims;
+  if (imu_.stats(ims)) {
+    JsonObject m = result["imu"].to<JsonObject>();
+    m["driver"] = ims.driver;
+    m["state"] = ims.state;
+    m["last_error"] = ims.lastError;
+    m["ready"] = ims.ready;
+    m["ready_ms"] = ims.readyMs;
+    m["init_ms"] = ims.initMs;
+    m["init_attempts"] = ims.initAttempts;
+    m["init_failures"] = ims.initFailures;
+    m["restarts"] = ims.restarts;
+    m["reads"] = ims.reads;
+    m["samples"] = ims.samples;
+    m["duplicates"] = ims.duplicates;
+    m["missed"] = ims.missed;
+    m["i2c_errors"] = ims.i2cErrors;
+    m["saturated"] = ims.saturated;
+    m["still_windows"] = ims.stillWindows;
+    m["read_max_us"] = ims.readMaxUs;
+    m["step_max_us"] = ims.stepMaxUs;
+    m["chip_id"] = ims.chipId;
+    m["internal_status"] = ims.internalStatus;
+    m["cross_sense"] = ims.crossSense;
+    JsonArray bias = m["bias"].to<JsonArray>();
+    for (size_t i = 0; i < 3; ++i) bias.add(ims.bias[i]);
+  }
   sendDoc(doc);
 }
 

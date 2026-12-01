@@ -1,0 +1,384 @@
+#include "bmi270.h"
+
+#include "bmi270_regs.h"
+
+namespace coproc {
+
+namespace b = bmi270;
+
+namespace {
+
+constexpr float DEG_TO_RAD = 3.14159265f / 180.0f;
+constexpr float ACC_MS2_PER_LSB = b::ACC_G_PER_LSB * GRAVITY;
+constexpr float GYR_RADS_PER_LSB = b::GYR_DPS_PER_LSB * DEG_TO_RAD;
+// Sample numbers are the sensor time's top 17 bits, so they wrap with it.
+constexpr uint32_t INDEX_MASK = b::SENSORTIME_MASK / b::TICKS_PER_SAMPLE;  // 0x1FFFF
+constexpr float SAMPLE_SECONDS = static_cast<float>(b::TICKS_PER_SAMPLE) / b::SENSORTIME_HZ;
+
+void noteMax(uint32_t& max, uint32_t value) {
+  if (value > max) max = value;
+}
+
+int16_t le16(const uint8_t* p) {
+  return static_cast<int16_t>(static_cast<uint16_t>(p[0] | (p[1] << 8)));
+}
+
+bool atFullScale(int32_t v) { return v >= 32767 || v <= -32768; }
+
+}  // namespace
+
+Bmi270::Bmi270(I2cPort& port, const Bmi270Options& options) : port_(port), opt_(options) {}
+
+const char* Bmi270::stateName(State s) {
+  switch (s) {
+    case State::Probe:
+      return "probe";
+    case State::ApsOff:
+      return "aps_off";
+    case State::Prepare:
+      return "prepare";
+    case State::Upload:
+      return "upload";
+    case State::Load:
+      return "load";
+    case State::LoadWait:
+      return "load_wait";
+    case State::CrossSense:
+      return "cross_sense";
+    case State::Configure:
+      return "configure";
+    case State::Verify:
+      return "verify";
+    case State::Settle:
+      return "settle";
+    case State::Running:
+      return "running";
+    case State::Retry:
+      return "retry";
+    case State::Failed:
+    default:
+      return "failed";
+  }
+}
+
+bool Bmi270::write(uint8_t reg, const uint8_t* data, size_t len) {
+  if (port_.write(opt_.address, reg, data, len)) return true;
+  ++i2cErrors_;
+  return false;
+}
+
+bool Bmi270::read(uint8_t reg, uint8_t* data, size_t len) {
+  if (port_.read(opt_.address, reg, data, len)) return true;
+  ++i2cErrors_;
+  return false;
+}
+
+void Bmi270::fail(uint32_t now, const char* why) {
+  (void)now;  // the retry's wait runs from after the transaction that failed
+  lastError_ = why;
+  ++initFailures_;
+  if (attempts_ >= opt_.maxInitAttempts) {
+    state_ = State::Failed;
+    return;
+  }
+  state_ = State::Retry;
+  waitFor(opt_.retryUs);
+}
+
+void Bmi270::restart(uint32_t now) {
+  ++restarts_;
+  attempts_ = 0;
+  state_ = State::Probe;
+  waitUntilUs_ = now;
+}
+
+bool Bmi270::poll(Bmi270Sample& out) {
+  uint32_t start = port_.micros();
+  if (!begun_) {
+    begun_ = true;
+    waitUntilUs_ = start;
+  }
+  bool got = false;
+  if (state_ == State::Running) {
+    got = readData(start, out);
+  } else if (state_ != State::Failed && due(start)) {
+    step(start);
+  }
+  noteMax(stepMaxUs_, port_.micros() - start);
+  return got;
+}
+
+// One start-up step: one or two short transactions, or a few for the settings.
+void Bmi270::step(uint32_t now) {
+  if (state_ == State::Retry) state_ = State::Probe;  // the retry is due
+  switch (state_) {
+    case State::Probe: {
+      ++initAttempts_;
+      ++attempts_;
+      initStartUs_ = now;
+      haveIndex_ = false;
+      readFailures_ = 0;
+      uint8_t id = 0;
+      if (!read(b::REG_CHIP_ID, &id, 1)) return fail(now, "no answer from the BMI270");
+      chipId_ = id;
+      if (id != b::CHIP_ID) return fail(now, "CHIP_ID is not 0x24");
+      // Every register back to its default, and advanced power save on, whatever state a reset
+      // of the board left the chip in.
+      if (!write1(b::REG_CMD, b::CMD_SOFT_RESET)) return fail(now, "soft reset not acknowledged");
+      state_ = State::ApsOff;
+      waitFor(opt_.resetWaitUs);
+      return;
+    }
+    case State::ApsOff:
+      if (!write1(b::REG_PWR_CONF, b::PWR_CONF_APS_OFF)) return fail(now, "PWR_CONF write failed");
+      state_ = State::Prepare;
+      waitFor(opt_.apsGapUs);
+      return;
+    case State::Prepare:
+      if (!write1(b::REG_INIT_CTRL, 0x00)) return fail(now, "INIT_CTRL write failed");
+      uploaded_ = 0;
+      state_ = State::Upload;
+      return;
+    case State::Upload: {
+      // bmi2.c `upload_file`: the chunk's word address (bytes / 2) in INIT_ADDR_0 (bits 3:0) and
+      // INIT_ADDR_1 (bits 11:4), then the bytes to INIT_DATA.
+      size_t n = b::CONFIG_SIZE - uploaded_;
+      if (n > opt_.uploadChunk) n = opt_.uploadChunk;
+      uint16_t word = static_cast<uint16_t>(uploaded_ / 2);
+      uint8_t addr[2] = {static_cast<uint8_t>(word & 0x0F), static_cast<uint8_t>(word >> 4)};
+      if (!write(b::REG_INIT_ADDR_0, addr, 2)) return fail(now, "config upload failed");
+      if (!write(b::REG_INIT_DATA, b::CONFIG_FILE + uploaded_, n)) {
+        return fail(now, "config upload failed");
+      }
+      uploaded_ = static_cast<uint16_t>(uploaded_ + n);
+      if (uploaded_ >= b::CONFIG_SIZE) state_ = State::Load;
+      return;
+    }
+    case State::Load:
+      if (!write1(b::REG_INIT_CTRL, 0x01)) return fail(now, "INIT_CTRL write failed");
+      state_ = State::LoadWait;
+      loadDeadlineUs_ = now + opt_.loadTimeoutUs;
+      waitFor(opt_.loadWaitUs);
+      return;
+    case State::LoadWait: {
+      uint8_t s = 0;
+      bool ok = read(b::REG_INTERNAL_STATUS, &s, 1);
+      if (ok) internalStatus_ = s;
+      if (ok && (s & b::INTERNAL_STATUS_MESSAGE_MASK) == b::INTERNAL_STATUS_INIT_OK) {
+        state_ = State::CrossSense;
+        return;
+      }
+      if (static_cast<int32_t>(now - loadDeadlineUs_) >= 0) {
+        return fail(now, ok ? "config not loaded (INTERNAL_STATUS)" : "no answer after config");
+      }
+      waitFor(opt_.loadPollUs);
+      return;
+    }
+    case State::CrossSense: {
+      // bmi2.c:10429 `get_gyro_cross_sense`: feature page 0, byte 0x0C, 7 bits signed.
+      uint8_t page[16];
+      if (!write1(b::REG_FEAT_PAGE, b::FEAT_PAGE_CROSS_SENSE) ||
+          !read(b::REG_FEATURES, page, sizeof page)) {
+        return fail(now, "feature page read failed");
+      }
+      uint8_t v = page[b::FEAT_OFFSET_CROSS_SENSE] & b::CROSS_SENSE_MASK;
+      crossSense_ = (v & b::CROSS_SENSE_SIGN) ? static_cast<int16_t>(v - 128) : static_cast<int16_t>(v);
+      state_ = State::Configure;
+      return;
+    }
+    case State::Configure: {
+      const uint8_t acc[2] = {b::ACC_CONF_200HZ_NORMAL_PERF, b::ACC_RANGE_8G};
+      const uint8_t gyr[2] = {b::GYR_CONF_200HZ_NORMAL_PERF, b::GYR_RANGE_2000DPS};
+      if (!write1(b::REG_PWR_CTRL, b::PWR_CTRL_ACC_GYR) || !write(b::REG_ACC_CONF, acc, 2) ||
+          !write(b::REG_GYR_CONF, gyr, 2) || !write1(b::REG_PWR_CONF, b::PWR_CONF_RUN)) {
+        return fail(now, "settings write failed");
+      }
+      state_ = State::Verify;
+      return;
+    }
+    case State::Verify: {
+      uint8_t conf[4];
+      uint8_t pwr = 0;
+      uint8_t err = 0;
+      if (!read(b::REG_ACC_CONF, conf, sizeof conf) || !read(b::REG_PWR_CTRL, &pwr, 1) ||
+          !read(b::REG_ERR, &err, 1)) {
+        return fail(now, "settings read-back failed");
+      }
+      if (conf[0] != b::ACC_CONF_200HZ_NORMAL_PERF || conf[1] != b::ACC_RANGE_8G ||
+          conf[2] != b::GYR_CONF_200HZ_NORMAL_PERF || conf[3] != b::GYR_RANGE_2000DPS ||
+          (pwr & b::PWR_CTRL_ACC_GYR) != b::PWR_CTRL_ACC_GYR) {
+        return fail(now, "settings did not read back");
+      }
+      if (err != 0) return fail(now, "ERR_REG set after configuring");
+      state_ = State::Settle;
+      waitFor(opt_.settleUs);
+      return;
+    }
+    case State::Settle:
+      state_ = State::Running;
+      initMs_ = (now - initStartUs_) / 1000;
+      attempts_ = 0;
+      lastNewUs_ = now;
+      haveIndex_ = false;
+      readFailures_ = 0;
+      waitUntilUs_ = now;
+      return;
+    case State::Retry:
+    case State::Running:
+    case State::Failed:
+    default:
+      return;
+  }
+}
+
+bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
+  if (!due(now)) return false;
+  waitUntilUs_ = now + opt_.readPeriodUs;  // a period from this read's start
+  uint8_t buf[b::BURST_LEN];
+  ++reads_;
+  uint32_t t0 = port_.micros();
+  bool ok = read(b::BURST_FIRST, buf, sizeof buf);
+  noteMax(readMaxUs_, port_.micros() - t0);
+  if (!ok) {
+    if (++readFailures_ >= opt_.maxReadFailures) {
+      lastError_ = "data reads failing";
+      restart(now);
+    }
+    return false;
+  }
+  readFailures_ = 0;
+  if (!(buf[0] & b::STATUS_DRDY_GYR)) {
+    ++duplicates_;
+    if (now - lastNewUs_ > opt_.stallUs) {
+      lastError_ = "no new sample (stalled)";
+      restart(now);
+    }
+    return false;
+  }
+
+  // How many sample periods since the last new sample, by the chip's own clock: its data registers
+  // update as sensor-time bit 7 toggles, so time >> 7 numbers the samples. A read that lands on the
+  // edge may see 0 — counted as 1; the next one then sees one fewer, so the total stays right.
+  uint32_t time = buf[b::BURST_TIME] | (static_cast<uint32_t>(buf[b::BURST_TIME + 1]) << 8) |
+                  (static_cast<uint32_t>(buf[b::BURST_TIME + 2]) << 16);
+  uint32_t index = time / b::TICKS_PER_SAMPLE;
+  uint32_t periods = 1;
+  if (haveIndex_) {
+    uint32_t d = (index - lastIndex_) & INDEX_MASK;
+    if (d > 1) {
+      periods = d;
+      missed_ += d - 1;
+    }
+  }
+  haveIndex_ = true;
+  lastIndex_ = index;
+  lastNewUs_ = now;
+  ++samples_;
+
+  int32_t ax = le16(buf + b::BURST_ACC), ay = le16(buf + b::BURST_ACC + 2),
+          az = le16(buf + b::BURST_ACC + 4);
+  int32_t gx = le16(buf + b::BURST_GYR), gy = le16(buf + b::BURST_GYR + 2),
+          gz = le16(buf + b::BURST_GYR + 4);
+  bool sat = atFullScale(ax) || atFullScale(ay) || atFullScale(az) || atFullScale(gx) ||
+             atFullScale(gy) || atFullScale(gz);
+  if (sat) ++saturated_;
+  // bmi2.c:8585 `comp_gyro_cross_axis_sensitivity`, in the same integer arithmetic.
+  int32_t gxc = gx - (crossSense_ * gz) / 512;
+  if (gxc > 32767) gxc = 32767;
+  if (gxc < -32768) gxc = -32768;
+
+  out.acc[0] = static_cast<float>(ax) * ACC_MS2_PER_LSB;
+  out.acc[1] = static_cast<float>(ay) * ACC_MS2_PER_LSB;
+  out.acc[2] = static_cast<float>(az) * ACC_MS2_PER_LSB;
+  out.gyro[0] = static_cast<float>(gxc) * GYR_RADS_PER_LSB;
+  out.gyro[1] = static_cast<float>(gy) * GYR_RADS_PER_LSB;
+  out.gyro[2] = static_cast<float>(gz) * GYR_RADS_PER_LSB;
+  out.periods = periods;
+  out.saturated = sat;
+  return true;
+}
+
+void Bmi270::stats(ImuStats& out) const {
+  out.driver = "bmi270";
+  out.state = stateName(state_);
+  out.lastError = lastError_;
+  out.initAttempts = initAttempts_;
+  out.initFailures = initFailures_;
+  out.restarts = restarts_;
+  out.reads = reads_;
+  out.samples = samples_;
+  out.duplicates = duplicates_;
+  out.missed = missed_;
+  out.i2cErrors = i2cErrors_;
+  out.saturated = saturated_;
+  out.readMaxUs = readMaxUs_;
+  out.stepMaxUs = stepMaxUs_;
+  out.initMs = initMs_;
+  out.chipId = chipId_;
+  out.internalStatus = internalStatus_;
+  out.crossSense = crossSense_;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+Bmi270ImuOptions::Bmi270ImuOptions() {
+  for (int i = 0; i < 4; ++i) mount[i] = IMU_BOARD_TO_TRUNK[i];
+}
+
+Bmi270Imu::Bmi270Imu(I2cPort& port, const Bmi270ImuOptions& options)
+    : port_(port), opt_(options), sensor_(port, options.sensor), fusion_(options.fusion) {
+  quat::normalize(opt_.mount);
+}
+
+void Bmi270Imu::poll() {
+  uint32_t now = port_.micros();
+  if (!begun_) {
+    begun_ = true;
+    firstPollUs_ = now;
+  }
+  Bmi270Sample s;
+  bool got = sensor_.poll(s);
+  bool running = sensor_.running();
+  if (running != wasRunning_) {
+    // Started, or stopped to start again: the attitude integrated so far is not this chip's.
+    fusion_.restart();
+    haveSample_ = false;
+    wasRunning_ = running;
+  }
+  if (!got) return;
+  float acc[3], gyro[3];
+  quat::rotate(opt_.mount, s.acc, acc);
+  quat::rotate(opt_.mount, s.gyro, gyro);
+  fusion_.update(acc, gyro, static_cast<float>(s.periods) * SAMPLE_SECONDS);
+  lastSampleUs_ = port_.micros();
+  haveSample_ = true;
+  if (readyMs_ == 0 && fusion_.ready()) {
+    uint32_t ms = (lastSampleUs_ - firstPollUs_) / 1000;
+    readyMs_ = ms > 0 ? ms : 1;
+  }
+}
+
+bool Bmi270Imu::read(ImuSample& out) {
+  fusion_.output(out);
+  if (sensor_.running() && haveSample_) {
+    // Running, but its newest sample is old (reads failing): skip the frame rather than send it.
+    return port_.micros() - lastSampleUs_ <= opt_.maxAgeUs;
+  }
+  // Not running — starting, restarting or failed. Not a stale reading but no reading: the frame
+  // still carries the servos, with `ready` false and a gyro of zeros, which the checker's
+  // frozen-gyro rule fails on purpose for an IMU that never starts (coproc.md §6.6).
+  for (int i = 0; i < 3; ++i) out.gyro[i] = 0.0f;
+  out.ready = false;
+  return true;
+}
+
+bool Bmi270Imu::stats(ImuStats& out) {
+  sensor_.stats(out);
+  out.ready = sensor_.running() && haveSample_ && fusion_.ready();
+  out.readyMs = readyMs_;
+  out.stillWindows = fusion_.stillWindows();
+  for (int i = 0; i < 3; ++i) out.bias[i] = fusion_.bias()[i];
+  return true;
+}
+
+}  // namespace coproc

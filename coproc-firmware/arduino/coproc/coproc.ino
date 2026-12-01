@@ -5,8 +5,8 @@
 // and is tested on the host. This file only connects the core to the board's serial port, clock,
 // servo bus and IMU.
 //
-// The IMU is the core's fake until its driver exists; the servo bus is the fake too unless the
-// build switch below selects the Feetech HD-1910 driver, so by default the protocol runs on a bare
+// By default both the servo bus and the IMU are the core's fakes; the build switches below select
+// the Feetech HD-1910 driver and the onboard BMI270, so by default the protocol runs on a bare
 // board — checked with `tools/coproc_tool.py check --port /dev/ttyACM0` — with no servo wired.
 // Build: see coproc-firmware/README.md; no flags beyond its plain compile.
 //
@@ -91,6 +91,32 @@
 #define COPROC_FEETECH_ECHO 0
 #endif
 
+// ---------------------------------------------------------------------------------------------
+// The IMU: the build switch (coproc.md §6.6, README "The BMI270 and the fusion").
+//
+// COPROC_IMU_BMI270 0 (the default): the fake IMU, upright and still, as every build before 0.7.
+// 1: the onboard BMI270, fused on the board (core/bmi270.h). It is on the board itself, so this
+// needs no wiring. `--define COPROC_IMU_BMI270=1` with tools/cross_compile.sh, as for the bus.
+//   COPROC_IMU_I2C_HZ 400000   the internal bus's clock. 100000 if `imu.i2c_errors` climbs.
+//
+// What the core 4.6.0 variant shows (variants/ARDUINO_NANO33BLE/):
+// - The sensors sit on the internal I2C, `Wire1`: PIN_WIRE_SDA1 30 / PIN_WIRE_SCL1 31
+//   (pins_arduino.h:120-121), which are P0.14 SDA2 and P0.15 SCL2 (variant.cpp:121-122). The
+//   BMI270 answers at 0x68 (the Arduino_BMI270_BMM150 library's address on this board).
+// - Their supply and the bus's pull-ups are switched: PIN_ENABLE_SENSORS_3V3 33 = P0.22
+//   VDD_ENV_ENABLE and PIN_ENABLE_I2C_PULLUP 32 = P1.00 (pins_arduino.h:123-124,
+//   variant.cpp:125-126). The core's initVariant() drives both high before setup(), the supply in
+//   high-drive mode, 10 ms apart (variant.cpp:153-169). The sketch leaves them alone: a
+//   pinMode() here would put the supply pin back to standard drive.
+// - Wire1's begin() allocates its mbed::I2C once, in setup(); every transaction after blocks until
+//   done (a data read: 24 bytes, ~0.6 ms at 400 kHz; a config chunk at start-up, ~1.6 ms).
+#ifndef COPROC_IMU_BMI270
+#define COPROC_IMU_BMI270 0
+#endif
+#ifndef COPROC_IMU_I2C_HZ
+#define COPROC_IMU_I2C_HZ 400000
+#endif
+
 #include <USB/PluggableUSBSerial.h>
 #include <byte_ring.h>
 #include <coproc.h>
@@ -101,6 +127,10 @@
 #include <drivers/UnbufferedSerial.h>
 #include <feetech_bus.h>
 #endif
+#if COPROC_IMU_BMI270
+#include <Wire.h>
+#include <bmi270.h>
+#endif
 
 extern "C" {
 #include "nrf_drv_usbd.h"
@@ -108,6 +138,7 @@ extern "C" {
 
 // "usbfix": the received-length fix of coproc.md §6.2 is in this build (every build has it).
 // "feetech" / "feetech-ro": the HD-1910 driver, read-only or not; nothing: fake servos.
+// "bmi270": the onboard IMU; nothing: the fake IMU.
 #if !COPROC_BUS_FEETECH
 #define COPROC_BUS_NAME ""
 #elif COPROC_FEETECH_READ_ONLY
@@ -115,7 +146,12 @@ extern "C" {
 #else
 #define COPROC_BUS_NAME " feetech"
 #endif
-#define COPROC_FIRMWARE "microduck-coproc/0.6 usbfix" COPROC_BUS_NAME
+#if COPROC_IMU_BMI270
+#define COPROC_IMU_NAME " bmi270"
+#else
+#define COPROC_IMU_NAME ""
+#endif
+#define COPROC_FIRMWARE "microduck-coproc/0.7 usbfix" COPROC_BUS_NAME COPROC_IMU_NAME
 
 namespace {
 
@@ -271,9 +307,41 @@ coproc::FeetechBus bus(busPort, makeBusOptions());
 coproc::FakeBus bus;
 #endif
 
-// TODO(driver): the onboard BMI270, fused to orientation on the MCU and rotated into the trunk
-// frame, as a coproc::Imu. Must report `ready` honestly and never smooth the gyro into a constant.
+#if COPROC_IMU_BMI270
+// Wire1, the internal I2C, as the driver's I2cPort. One transaction a call, blocking until done;
+// false on a NACK or a bus error (endTransmission's non-zero, a short requestFrom).
+class Wire1Port : public coproc::I2cPort {
+ public:
+  void begin() {
+    Wire1.begin();
+    Wire1.setClock(COPROC_IMU_I2C_HZ);
+  }
+  bool write(uint8_t addr, uint8_t reg, const uint8_t* data, size_t len) override {
+    Wire1.beginTransmission(addr);
+    Wire1.write(reg);
+    // Wire's buffer is 256 bytes with the register; the driver's longest is 64 + 1.
+    if (len > 0 && Wire1.write(data, static_cast<int>(len)) != len) return false;
+    return Wire1.endTransmission() == 0;
+  }
+  bool read(uint8_t addr, uint8_t reg, uint8_t* data, size_t len) override {
+    // Register, stop, then the read — as the Arduino_BMI270_BMM150 library does on this board:
+    // the chip keeps its register pointer across the stop.
+    Wire1.beginTransmission(addr);
+    Wire1.write(reg);
+    if (Wire1.endTransmission() != 0) return false;
+    if (Wire1.requestFrom(addr, len) != len) return false;
+    for (size_t i = 0; i < len; ++i) data[i] = static_cast<uint8_t>(Wire1.read());
+    return true;
+  }
+  uint32_t micros() override { return ::micros(); }
+};
+
+Wire1Port imuPort;
+coproc::Bmi270Imu imu(imuPort);
+#else
+// The fake IMU: COPROC_IMU_BMI270 0.
 coproc::FakeImu imu;
+#endif
 
 coproc::Config makeConfig() {
   coproc::Config config;
@@ -444,6 +512,11 @@ void setup() {
 #if COPROC_BUS_FEETECH
   busPort.begin();
 #endif
+#if COPROC_IMU_BMI270
+  // Only the bus: the chip's start-up runs from the loop, a step a pass (coproc.md §6.6), so the
+  // watchdog and the link run from power-on while it does.
+  imuPort.begin();
+#endif
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on
   // whether one is there or not.
   core.begin();
@@ -479,6 +552,11 @@ void loop() {
 #if COPROC_BUS_FEETECH
   // The servo bus's state machine: never waits for a servo (coproc.md §6.5). Timed inside `tick`.
   bus.poll();
+#endif
+#if COPROC_IMU_BMI270
+  // The IMU's: a start-up step, or a data read every 4 ms and the fusion (coproc.md §6.6). Timed
+  // inside `tick` too; its own longest step is `imu.step_max_us`.
+  imu.poll();
 #endif
   core.tick();
   uint32_t t2 = micros();

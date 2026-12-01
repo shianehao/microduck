@@ -11,7 +11,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # compiles here.
 set(COPROC_FLAGS -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
-set(COPROC_CORE_SOURCES core/coproc.cpp core/feetech_protocol.cpp core/feetech_bus.cpp)
+set(COPROC_CORE_SOURCES core/coproc.cpp core/feetech_protocol.cpp core/feetech_bus.cpp
+  core/bmi270.cpp core/bmi270_config.cpp core/imu_fusion.cpp)
+
+# The IMU's arithmetic is float on the board's single-precision FPU: a double that creeps in is a
+# software routine there, so these files refuse one.
+set_source_files_properties(core/bmi270.cpp core/imu_fusion.cpp PROPERTIES
+  COMPILE_OPTIONS "-Wdouble-promotion;-Wfloat-conversion")
 
 add_library(coproc_core STATIC ${COPROC_CORE_SOURCES})
 target_include_directories(coproc_core PUBLIC core third_party/ArduinoJson)
@@ -28,7 +34,9 @@ set(COPROC_TEST_SOURCES
   test/test_memory.cpp
   test/test_status_led.cpp
   test/test_feetech_protocol.cpp
-  test/test_feetech_bus.cpp)
+  test/test_feetech_bus.cpp
+  test/test_imu_fusion.cpp
+  test/test_bmi270.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.
 # They use a thread too: the receive ring is checked with a writer and a reader running at once.
@@ -50,6 +58,8 @@ target_compile_options(coproc_tests_small PRIVATE -Wall -Wextra -Werror)
 # run against before the board exists.
 add_executable(coproc_pty host/coproc_pty.cpp)
 target_link_libraries(coproc_pty PRIVATE coproc_core)
+# `--bmi270`: the real IMU driver and fusion on the tests' simulated chip.
+target_include_directories(coproc_pty PRIVATE test)
 target_compile_options(coproc_pty PRIVATE ${COPROC_FLAGS})
 
 enable_testing()
