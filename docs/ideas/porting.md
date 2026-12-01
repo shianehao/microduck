@@ -533,6 +533,91 @@ watch -n 2 'vcgencmd measure_temp; vcgencmd measure_clock arm; top -bn1 | head -
 
 想用 Pi 生態：Pi 4 桌上驗證、CM4＋自製載板裝機。要最少移植工作，仍是 Rockchip（§2.6）。
 
+### 6.7 協處理器方向下的 Pi 4＋IMX708（2026-12）
+
+§6.6 的評估是以「主板自己驅動伺服匯流排」為前提。方向改成協處理器之後（[`coproc.md`](../design/coproc.md)），
+伺服匯流排和身體 IMU 都交給 MCU，主板只需要 USB — Pi 最大的顧慮之一（UART 品質、半雙工方向切換、
+`serial-getty` 佔用序列埠）因此消失，Pi 4 只負責它擅長的：相機、硬體編碼、網路、跑策略。
+
+**IMX708 是什麼**：Raspberry Pi Camera Module 3 的感測器，12 MP、HDR、PDAF 自動對焦（音圈馬達）。
+標準版水平視角約 66°，接近 alpha 的 IMX219（62°，`robotd-params` 的 `CameraIntrinsics::alpha`）；
+避開廣角版（約 102°）。
+
+**在 Rockchip 上不建議**：`mediad` 只接受有設定檔的感測器（`mediad/src/sensor.rs` 只有 IMX219、GC2093），
+而且要自己解決核心驅動與 overlay（Radxa 記錄的只有 IMX219、OV5647，見
+[`media-bringup.md`](../project/media-bringup.md)）、rkaiq IQ 檔、對焦馬達控制。留在 Rockchip 就繼續用 IMX219。
+
+| 項目 | Pi 4＋IMX708 | Zero 3W＋IMX219（現行） |
+|---|---|---|
+| 伺服匯流排 | 交給協處理器，Pi 4 只要 USB | 交給協處理器（或主板 UART） |
+| 驅動與 ISP | ✅ libcamera 原生支援，AE／AWB／對焦由官方 IPA 處理 | IMX219 已調好；IMX708 沒有 |
+| 自動對焦 | ✅ libcamera 連續對焦，或固定鏡頭位置 | `mediad` 沒有對焦控制 |
+| 硬體 H.264 | ✅ `v4l2h264enc`（約 1080p30，未重新查證） | ✅ `mpph264enc` |
+| 相機排線 | Pi 4 是 15-pin，Camera Module 3 附 15-pin | 22-pin |
+| NPU | ❌，偵測器改 CPU（2 Hz 下 4×A72 應夠，待量） | 約 1 TOPS |
+| 尺寸 | 85×56 mm，**只做桌上驗證**；裝機走 CM4 | 65×30 mm |
+
+**不用改的**：`robotd`、`CoprocIo`、協處理器韌體 — 都和主板無關。
+
+**要改的（主要在 `mediad`，交給 sub-agent）**：
+
+| 項目 | 說明 |
+|---|---|
+| 相機來源 | v4l2＋rkisp 改成 `libcamerasrc` |
+| 編碼器 | 加 `v4l2h264enc` 路徑（現在只認 `mpph264enc`、`x264enc`） |
+| 曝光控制 | **最大的設計改動**：`mediad` 自己跑 AE（`Metering::Mediad`，用感測器原始單位）；Pi 上 AE／AWB 由 libcamera 的 IPA 負責，要加「交給 libcamera」的方式 |
+| 像素格式 | 偵測器與快照的取樣（`uyvy` crate）是為 UYVY 寫的；確認 libcamera 能出的格式，必要時加一種 |
+| 感測器 | 新增 `Imx708` 與其設定檔；重新做相機內參校正（`duckslam calib intrinsics`） |
+| 板子與系統 | `Board` 加 Pi 4 變體、Pi 版作業系統／overlay／`hooks/` |
+| 偵測器 | `duck_detect.onnx` 改 CPU；視角接近，可能不必重訓，要實測 |
+
+#### 驗證順序
+
+1. **第 1 步 — 不碰 Microduck 程式碼**，只量 Pi 4＋IMX708 的能力（下面的清單）。
+2. **第 2 步 — 接協處理器**：Pi 4 用 USB 接 Arduino，跑 `robotd --coproc /dev/ttyACM0`，不必改程式
+   （`coproc-firmware/README.md` 的「On the board」）。
+3. **第 3 步 — 改 `mediad`**（sub-agent）：相機來源、`v4l2h264enc`、交給 libcamera 的曝光、IMX708 設定檔。
+
+#### 第 1 步清單（Pi 4＋Camera Module 3，Raspberry Pi OS 64-bit Bookworm）
+
+以下指令依 Raspberry Pi 官方工具撰寫，**尚未在本專案實際執行**；照做後把結果填回本節。
+
+**A. 準備**
+
+- [ ] Pi 4 接 Camera Module 3（標準版，非廣角），排線藍面朝向乙太網路孔那側。
+- [ ] 散熱片（量溫度那一項要記下有沒有裝、有沒有風扇）。
+- [ ] 更新系統：`sudo apt update && sudo apt full-upgrade`，重開機。
+
+**B. 相機能出畫面、能對焦**
+
+- [ ] `rpicam-hello --list-cameras`：列出 `imx708`，記下可用的模式。
+- [ ] `rpicam-hello -t 10000`：預覽 10 秒（需要螢幕；SSH 下改用 C 的錄影檢查）。
+- [ ] `rpicam-still -o af.jpg --autofocus-mode auto`：對焦後拍一張，看清不清楚。
+- [ ] `rpicam-still -o fixed.jpg --autofocus-mode manual --lens-position 2`：固定對焦（約 50 cm），比較兩張。
+
+**C. 720p30 硬體編碼，量 CPU 與溫度**
+
+- [ ] 錄 60 秒：`rpicam-vid -t 60000 --width 1280 --height 720 --framerate 30 --codec h264 -o test.h264`
+- [ ] 同時在另一個終端記錄：`vcgencmd measure_temp; vcgencmd measure_clock arm; top -bn1 | head -12`（每 5 秒一次）。
+- [ ] 確認是硬體編碼：錄影時 `top` 裡 CPU 應該很低；用 `--codec libav` 對照一次軟體編碼的 CPU。
+- [ ] GStreamer 版本（`mediad` 會走這條）：
+  `gst-launch-1.0 libcamerasrc ! video/x-raw,width=1280,height=720,framerate=30/1 ! v4l2convert ! v4l2h264enc ! 'video/x-h264,level=(string)4' ! h264parse ! fakesink sync=false`
+  （需要 `gstreamer1.0-libcamera`；元件或 caps 不合就記下錯誤訊息。）
+- [ ] 記下 libcamera 能輸出哪些格式：`gst-inspect-1.0 libcamerasrc`、`v4l2-ctl --list-formats-ext -d /dev/video0`，看有沒有 YUYV／UYVY。
+
+**D. 偵測器在 CPU 上的速度**
+
+- [ ] 從 Hugging Face `pollen-robotics/microduck-duck-detector` 下載 `duck_detect.onnx`。
+- [ ] `pip install onnxruntime numpy`，用 320×320 的輸入跑 100 次，量平均與 p95 延遲、CPU 占用。
+
+**E. 回報給下一步**
+
+- [ ] 每項通過／失敗，和量到的數字：720p30 硬體編碼的 CPU 與溫度、軟體編碼對照、偵測器延遲。
+- [ ] libcamera 的輸出格式清單。
+- [ ] 對焦：自動對焦與固定對焦的畫質比較；機器人上要用哪一種。
+- [ ] 有沒有散熱片、10 分鐘後的溫度與頻率是否下降。
+
+
 ---
 
 ## 7. 評估過但不建議的選項
@@ -586,4 +671,4 @@ watch -n 2 'vcgencmd measure_temp; vcgencmd measure_clock arm; top -bn1 | head -
 - ROCK 4D：1 Mbps UART 長時間 sync read 是否穩定、`mpph264enc` 在 RK3576 上是否可用、rkaiq 的 IMX219 IQ 檔、
   機身內溫度；露天那兩筆的實際價格與有無 Wi-Fi／BT。
 - Pi：Pi 5 libx264 在 720p30 的實際 CPU 占用與溫度（§6.6 的實測方法）；Pi 4 `v4l2h264enc` 的實際規格與在
-  `mediad` 上的可行性。
+  `mediad` 上的可行性；Pi 4＋IMX708 第 1 步清單的結果（§6.7）。
