@@ -33,6 +33,10 @@
 // cannot be measured becomes a dropped frame (a stale read) instead of a made-up angle.
 #define ARDUINOJSON_ENABLE_NAN 0
 #define ARDUINOJSON_ENABLE_INFINITY 0
+// The library's defaults are double literals (1e7, 1e-5): every float written would be widened
+// and compared in software double, which the M4F has no unit for (~5% of a `state` frame).
+#define ARDUINOJSON_POSITIVE_EXPONENTIATION_THRESHOLD 1e7f
+#define ARDUINOJSON_NEGATIVE_EXPONENTIATION_THRESHOLD 1e-5f
 
 namespace coproc {
 

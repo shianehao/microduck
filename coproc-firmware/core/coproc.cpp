@@ -81,6 +81,7 @@ void Coproc::begin() {
 }
 
 void Coproc::receive(const uint8_t* data, size_t len) {
+  counters_.rxBytes += static_cast<uint32_t>(len);
   for (size_t i = 0; i < len; ++i) {
     switch (framer_.push(data[i])) {
       case LineFramer<MAX_LINE>::Event::Line:
@@ -94,6 +95,10 @@ void Coproc::receive(const uint8_t* data, size_t len) {
         break;
     }
   }
+}
+
+void Coproc::restartInput() {
+  if (framer_.reset()) ++counters_.partial;
 }
 
 void Coproc::tick() {
@@ -121,6 +126,8 @@ void Coproc::handleLine(char* line, size_t len) {
     }
   }
   if (blank) return;
+  ++counters_.lines;
+  lineLen_ = len;
 
   JsonDocument doc(&arena_);
   DeserializationError err = ArduinoJson::deserializeJson(doc, line, len);
@@ -130,7 +137,13 @@ void Coproc::handleLine(char* line, size_t len) {
     // answer saying so would not fit.
     doc.clear();
     // NoMemory is a line too complex for the arena; to the host it is as unreadable as bad JSON.
-    sendError(0, PARSE_ERROR, err == DeserializationError::NoMemory ? "line too complex" : "parse error");
+    // The length goes into the message for a person reading the host's log: a line that arrived
+    // with bytes missing is shorter than its neighbours by what the link lost.
+    char msg[64];
+    snprintf(msg, sizeof msg, "%s (%u-byte line)",
+             err == DeserializationError::NoMemory ? "line too complex" : "parse error",
+             static_cast<unsigned>(len));
+    sendError(0, PARSE_ERROR, msg);
     return;
   }
   if (!doc.is<JsonObjectConst>()) {
@@ -227,8 +240,10 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
     JsonArrayConst ta = tv.as<JsonArrayConst>();
     if (ta.size() != NUM_JOINTS) {
       char msg[64];
-      snprintf(msg, sizeof msg, "targets has %u entries, not %u", static_cast<unsigned>(ta.size()),
-               static_cast<unsigned>(NUM_JOINTS));
+      // The line's length too: a wrong count is how a line damaged in transit can still parse.
+      snprintf(msg, sizeof msg, "targets has %u entries, not %u (%u-byte line)",
+               static_cast<unsigned>(ta.size()), static_cast<unsigned>(NUM_JOINTS),
+               static_cast<unsigned>(lineLen_));
       sendError(id, INVALID_PARAMS, msg);
       return;
     }
@@ -528,6 +543,29 @@ void Coproc::sendHelloResult(uint64_t id) {
   JsonObject result = doc["result"].to<JsonObject>();
   result["protocol"] = PROTOCOL;
   result["firmware"] = cfg_.firmware;
+  // §3.2.1 lets a result carry more than `protocol`, and the host ignores the rest: the link's
+  // counters, so a person can read what the link has been through off a board with no other port.
+  JsonObject link = result["link"].to<JsonObject>();
+  link["rx_bytes"] = counters_.rxBytes;
+  link["lines"] = counters_.lines;
+  link["garbled"] = counters_.garbled;
+  link["overlong"] = counters_.overlong;
+  link["partial"] = counters_.partial;
+  link["errors"] = counters_.errorsSent;
+  link["frames"] = counters_.framesSent;
+  link["out_overflow"] = counters_.outOverflow;
+  link["rx_peak"] = linkStats_.rxPeak;
+  link["rx_ring_peak"] = linkStats_.rxRingPeak;
+  link["rx_ring_full"] = linkStats_.rxRingFull;
+  link["tx_dropped"] = linkStats_.txDropped;
+  link["loop_max_us"] = linkStats_.loopMaxUs;
+  link["drain_max_us"] = linkStats_.drainMaxUs;
+  link["tick_max_us"] = linkStats_.tickMaxUs;
+  link["pump_max_us"] = linkStats_.pumpMaxUs;
+  link["gap_max_us"] = linkStats_.gapMaxUs;
+  link["rx_isr_max_us"] = linkStats_.rxIsrMaxUs;
+  link["rx_size_fixed"] = linkStats_.rxSizeFixed;
+  link["connects"] = linkStats_.connects;
   sendDoc(doc);
 }
 
@@ -553,14 +591,20 @@ void Coproc::sendError(uint64_t id, int code, const char* message) {
 }
 
 void Coproc::sendDoc(JsonDocument& doc) {
-  // Measured first, so a line is written whole or not at all: half a line would cost the host the
-  // next one too, which it would read glued to this one.
-  size_t n = ArduinoJson::measureJson(doc);
-  if (doc.overflowed() || n + 1 >= sizeof out_) {
+  // Written whole or not at all: half a line would cost the host the next one too, which it would
+  // read glued to this one. Serialized once, into out_, and dropped if it filled out_ — measuring
+  // first would format every number twice, and number formatting is most of a frame's cost on the
+  // board (README, "Finding the lost bytes").
+  if (doc.overflowed()) {
     ++counters_.outOverflow;
     return;
   }
-  ArduinoJson::serializeJson(doc, out_, sizeof out_);
+  // At most sizeof out_ - 1 characters and a NUL; a line that filled that much may have been cut.
+  size_t n = ArduinoJson::serializeJson(doc, out_, sizeof out_);
+  if (n + 1 >= sizeof out_) {
+    ++counters_.outOverflow;
+    return;
+  }
   out_[n] = '\n';
   link_.write(out_, n + 1);
 }

@@ -44,6 +44,17 @@ class LineFramer {
     return Event::None;
   }
 
+  // Forget any line in progress: the bytes that follow start a new stream (a new host opened the
+  // port). True when there was a partial line to forget — the tail of a host that left mid-write,
+  // which glued to the new host's first line would cost that line too.
+  bool reset() {
+    bool partial = !complete_ && (len_ > 0 || discarding_);
+    len_ = 0;
+    discarding_ = false;
+    complete_ = false;
+    return partial;
+  }
+
   // NUL-terminated and writable: ArduinoJson may parse it in place.
   char* line() { return buf_; }
   size_t length() const { return len_; }

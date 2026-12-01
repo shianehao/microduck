@@ -173,10 +173,12 @@ It ends `PASSED: 0 check(s) failed`.
 
 > **Flashed and checked** on a bare board (USB only), 2026-12-01: Ubuntu 26.04.1 LTS (Linux
 > 7.0), `arduino-cli` 1.6.0, core `arduino:mbed_nano` 4.6.0 (its `arm-none-eabi-gcc` 7-2017q4,
-> i.e. 7.2.1), Python 3.14, Rust 1.98. Steps 2–6 ran as written; the checker passed. `robotd`
-> against the board shows occasional refused `cmd` lines that it does not show against
-> `coproc_pty` — see [First flash](#first-flash-2026-12-01) below. (Steps 2 and 4 were first run
-> in a Linux container with `arduino-cli` 1.3.1; the results matched.)
+> i.e. 7.2.1), Python 3.14, Rust 1.98. Steps 2–6 ran as written; the checker passed. The first
+> flash lost USB packets from the host; a build with the fix lost none (see [Finding the lost
+> bytes](#finding-the-lost-bytes-pr-9)). The sketch as it is now — the same fix, applied without
+> a linker flag (`microduck-coproc/0.2 usbfix`) — was flashed and confirmed the same day: no lost
+> `cmd` under `bench` or `robotd`. (Steps 2 and 4 were first run in a Linux
+> container with `arduino-cli` 1.3.1; the results matched.)
 
 The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
 drivers are still to do), so for now the board needs **nothing connected but USB**, and every
@@ -261,17 +263,19 @@ arduino-cli compile --fqbn arduino:mbed_nano:nano33ble \
 ```
 
 It needs no extra flags: the board's core compiles with `-std=gnu++14`, and the firmware is
-written to that. A cold build takes a few seconds (about 7 s in the container), a rebuild about
+written to that. The fix for the board's USB driver (`docs/design/coproc.md` §6.2) is in the
+sketch's source, so this command, `cross_compile.sh` and the IDE all build the same firmware. A cold build takes a few seconds (about 7 s in the container), a rebuild about
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 101776 bytes (10%) of program storage space. Maximum is 983040 bytes.
-Global variables use 56488 bytes (21%) of dynamic memory, leaving 205656 bytes for local variables. Maximum is 262144 bytes.
+Sketch uses 103080 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Global variables use 64792 bytes (24%) of dynamic memory, leaving 197352 bytes for local variables. Maximum is 262144 bytes.
 ```
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
 figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
-the first-flash machine it was 101560 bytes, RAM unchanged at 56488.
+the first-flash machine it was 101560 bytes, RAM 56488 (the sketch as first flashed; the USB link
+since added about 1.5 KB of flash, its 4 KB output queue and its 4 KB receive ring).
 
 `coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
 `--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
@@ -333,7 +337,8 @@ shorter than SUN_LEN`.
 On a bare board (USB only), the checker against `/dev/ttyACM1` ended `PASSED: 0 check(s) failed`:
 state at 100.0 Hz, `applied` at most 5 `cmd`s behind, hold at 110 ms and limp at 2009 ms for the
 default 100 ms / 2 s, and 145 ms / 795 ms for `hello`'s 150 ms / 800 ms. (The checker accepts 5 ms
-early, though its message prints the range from the nominal value.)
+early; its message then printed the range from the nominal value, and now prints the range it
+accepts.)
 
 `robotd` against the board, compared with [What a pass looks like](#what-a-pass-looks-like):
 
@@ -351,7 +356,7 @@ what a `cmd` line looks like with bytes missing from its middle. They come in bu
 seconds after `robotd` starts (the 16th in the first 2.5 s of one run) and then rarely (4 to 7
 in a 30 s run of about 1500 `cmd`s; `robotd` logs the 1st, 2nd, 4th, 8th… refusal). Every `cmd` is the whole desired state, so the next tick heals it and
 the watchdog never left `ok`. Against `coproc_pty` there are none, so the board loses host bytes
-on the USB receive side. This is not diagnosed yet; the firmware is unchanged.
+on the USB receive side — found and fixed in [Finding the lost bytes](#finding-the-lost-bytes-pr-9).
 
 The refusals as `robotd` logged them (`RUST_LOG=info`). First run, from a fresh board; the
 `hello` answer and `following commands` are kept for timing:
@@ -414,6 +419,78 @@ PASS torque true brings it back: torque True
 PASSED: 0 check(s) failed
 ```
 
+### Finding the lost bytes (PR #9)
+
+Three rounds on the bench, each flashed and measured on the same bare board; `docs/design/coproc.md`
+§6.2 owns the cause and the fix, and this is the record of how they were found. The `stress`
+column is `coproc_tool.py stress` (or `bench`) for 30 s, 1616 `cmd`s:
+
+| round | the sketch | `stress` refused | `robotd` refused |
+|---|---|---|---|
+| first flash | byte reads in the loop, blocking writes | — (not yet written) | 4–7 in 30 s, after a burst at start (16 in the first 2.5 s) |
+| 1 | output queued and sent with `send_nb`, input drained every pass | 94 | 128+ in 30 s |
+| 2 | the receive interrupt empties the core's 256-byte ring into a 4 KB ring | 77 | 16–32 a run |
+| 3, without the fix | four ways of reading USB (`rx0`–`rx3`) | 80–99 in every one | — |
+| 3, with the fix | the same four, with the received length corrected | **0 in every one** | **0**, over 30 s and three restarts |
+
+`stress` sends `robotd`'s traffic (a full-precision `cmd` every 20 ms) plus a burst of 5 back to
+back each second, and prints each refusal with the damaged line's length (`parse error (316-byte
+line)`): about 64 short of its neighbours is a lost USB packet. `bench` runs `stats`, `stress`,
+`stats` and prints one row; `stats` prints the hello result's `link` counters (`coproc.md` §3.2.1).
+
+What each round taught. Round 1: output that never waits did not help; the refused lines were one
+64-byte packet short. Round 2: with `rx_peak` 64 and `rx_ring_full` 0 the packets were lost
+*below* the firmware's rings, in mbed's driver. Round 3: reading the core's source and disassembling its
+precompiled USB driver found the packet length taken from a register that may already describe the
+next packet (ArduinoCore-mbed issue #129); every build that corrected it lost nothing (`rx_size_fixed`
+76–94 a run: that many packets were mis-sized and saved), every build that did not lost 80–99.
+Along the way the `state` frame got cheaper (serialized once, not measured first; float thresholds
+for ArduinoJson): ~45 k instructions instead of ~71 k on a Cortex-M4F (qemu, `-Os`), about 1 ms at
+64 MHz.
+
+`robotd` on the fixed build (round 3's `rx3 txq szfix`), `--no-policy`, 30 s then three 10 s
+restarts: no `refused a request` line, one `answered hello` and `control loop running` each run,
+no stale-state warning. `stats` afterwards:
+
+```json
+{"rx_bytes": 1044035, "lines": 4636, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 11144, "out_overflow": 0, "rx_peak": 64, "rx_ring_peak": 1940, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 12707, "drain_max_us": 10634, "tick_max_us": 3831, "pump_max_us": 2082, "gap_max_us": 3820, "rx_isr_max_us": 39, "rx_size_fixed": 934, "connects": 6}
+```
+
+**The final state (flashed and confirmed, 2026-12-01).** One configuration, no build switches: round 3's
+`rx3` (the core's callback, then a `memcpy` into a 4 KB ring, in the receive interrupt), output
+queued and sent with `send_nb`, and the length fix. Round 3 applied the fix with a linker flag
+(`-Wl,--wrap=nrf_drv_usbd_epout_size_get`), which a plain compile or the IDE leaves out; the
+sketch now applies it in its own receive callback, from the same driver count at the same moment,
+so every way of building it has the fix. hello's `firmware` reads `microduck-coproc/0.2 usbfix`.
+To confirm on the board, from the repository root (port as `arduino-cli board list` shows it):
+
+```sh
+P=/dev/ttyACM1
+coproc-firmware/tools/cross_compile.sh
+arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir "${TMPDIR:-/tmp}/coproc-firmware-build"
+python3 coproc-firmware/tools/coproc_tool.py check --port $P
+python3 coproc-firmware/tools/coproc_tool.py bench --port $P --seconds 30   # want refused 0, rx_size_fixed > 0
+```
+
+then `robotd` (step 6) for 30 s and a few restarts — want no `refused a request` — and
+`coproc_tool.py stats`: `garbled` 0, `errors` 0, `tx_dropped` 0, `rx_size_fixed` > 0. Any refusal
+is a loss the fix does not cover — report the `bench` row and `stats`; `rx_size_fixed` 0 under
+`bench` means the fix never ran (or the driver no longer misreports).
+
+On the board (bare, USB only), built with plain `cross_compile.sh`: 102864 bytes flash (10%),
+64792 bytes RAM (24%). `check` passed with `firmware` `microduck-coproc/0.2 usbfix`, state at
+100.0 Hz, watchdog 110 / 2010 ms and 155 / 805 ms. `bench --seconds 30`:
+
+```text
+firmware microduck-coproc/0.2 usbfix | seconds 30.0 | sent 1616 | refused 0 | garbled 0 | rx_size_fixed 82 | rx_peak 64 | rx_ring_peak 3835 | rx_ring_full 0 | loop_max_us 14025 | drain_max_us 12386 | tick_max_us 7178 | pump_max_us 6002 | gap_max_us 1181 | rx_isr_max_us 84 | short_by []
+```
+
+`robotd` 30 s then three 10 s restarts: no `refused a request`. `stats` afterwards: `garbled` 1,
+`overlong` 1 and `errors` 8 — all the checker's own deliberate probes — `tx_dropped` 0,
+`rx_size_fixed` 724. Under `bench` (heavier than `robotd`: ~380-byte `cmd`s at 50 Hz plus bursts)
+the 4 KB ring peaked at 3835 bytes, with `drain_max_us` 12386: no loss, but little headroom left —
+see Still to do.
+
 ### The Arduino IDE instead
 
 1. **Boards Manager:** install "Arduino Mbed OS Nano Boards"; select *Arduino Nano 33 BLE* and the
@@ -421,8 +498,9 @@ PASSED: 0 check(s) failed
 2. **Libraries:** copy `coproc-firmware/core` to `~/Arduino/libraries/MicroduckCoproc`, and
    `coproc-firmware/third_party/ArduinoJson` to `~/Arduino/libraries/ArduinoJson` (or zip each and
    use *Sketch → Include Library → Add .ZIP Library*). These are copies: re-copy after pulling.
-3. Open `coproc-firmware/arduino/coproc/coproc.ino` and **Upload**. Close the IDE's serial
-   monitor before running the checker — two programs cannot share the port.
+3. Open `coproc-firmware/arduino/coproc/coproc.ino` and **Upload**. Nothing needs adding: the IDE
+   builds the same firmware as step 4, USB fix included (hello's `firmware` ends in `usbfix`).
+   Close the IDE's serial monitor before running the checker — two programs cannot share the port.
 
 ### Claude Code and the board (Remote Control)
 
@@ -482,7 +560,8 @@ Things to know:
 | `permission denied` on `/dev/ttyACM0` | Linux permissions, step 2; log in again after `usermod` |
 | `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
 | the checker sees no `state` | another program has the port open, or the wrong port |
-| the checker's rate check fails | report it — it is not yet seen on a board; see the `Serial.write` TODO in the sketch |
+| the checker's rate check fails | report it, with `coproc_tool.py stats` (`loop_max_us`, `tx_dropped`) |
+| `robotd` logs `the co-processor refused a request` | run `coproc_tool.py bench` and `stats` and report both; see [Finding the lost bytes](#finding-the-lost-bytes-pr-9) and `docs/design/coproc.md` §6.2 |
 
 ### What to report back
 
@@ -497,7 +576,11 @@ That is what turns steps 3, 5 and 6 into checked instructions.
   real joint limits (the core clamps to ±π until then), currents, voltage, temperatures and error
   bits.
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
-- **Flashing and bring-up**: compile and upload the sketch, then run the checker against the
-  board. Confirm on the board that a host which holds the port open but stops reading cannot block
-  the loop (and with it the watchdog); see the TODO in the sketch.
+- **Receive headroom.** Under `bench` the 4 KB input ring peaked at 3835 bytes and one loop pass
+  spent up to 12 ms draining it. No loss, and `robotd` sends far less, but find what makes a drain
+  pass that slow before the real drivers add their own time to the loop.
+- **A host that stops reading**: the sketch never waits on USB output (`send_nb`, a queue that
+  drops whole lines), so a host that holds the port open but stops reading should not block the
+  loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,
+  and `stats` shows `tx_dropped` rising.
 - The age measurement `coproc.md` §4 asks for, once a real body streams.

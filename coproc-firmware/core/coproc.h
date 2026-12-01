@@ -39,19 +39,51 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.1";
+  const char* firmware = "microduck-coproc/0.2";
 
   Config();
 };
 
 // Counters a person (or a test) reads to see what the link has been through.
 struct Counters {
+  uint32_t rxBytes = 0;        // bytes handed to receive()
+  uint32_t lines = 0;          // request lines framed, blank lines not counted
+  uint32_t partial = 0;        // partial lines forgotten by restartInput()
   uint32_t garbled = 0;        // lines that were not JSON
   uint32_t overlong = 0;       // lines longer than MAX_LINE, discarded
   uint32_t errorsSent = 0;     // error answers of any code
   uint32_t framesSent = 0;     // `state` notifications written
   uint32_t framesSkipped = 0;  // ticks where the bus or the IMU had no reading
   uint32_t outOverflow = 0;    // lines that would not fit MAX_OUT_LINE or the arena
+};
+
+// What only the board's link layer can see. The sketch keeps these up to date; the core reports
+// them, with its own Counters, in the hello result's `link` member (coproc.md §3.2.1), which is
+// the one way to read them off a board whose only port is the protocol. Zero where a link has no
+// such thing.
+//
+// The timings are maxima since boot, in µs, so one board run says which part of the loop was ever
+// slow: a loop pass is `drain` (requests handled) + `tick` (the watchdog and a `state` frame) +
+// `pump` (output handed to USB), and `gap` is the time between passes, spent outside the loop.
+struct LinkStats {
+  uint32_t rxPeak = 0;      // the most bytes seen waiting in the USB driver's receive buffer
+  uint32_t rxRingPeak = 0;  // the most bytes waiting in the firmware's own receive ring
+  uint32_t rxRingFull = 0;  // times input found that ring full and was left in the driver's
+  uint32_t txDropped = 0;   // whole lines the link could not queue (the host was not draining)
+  uint32_t loopMaxUs = 0;   // the longest main-loop iteration
+  uint32_t drainMaxUs = 0;  // the longest handling of received bytes in one pass
+  uint32_t tickMaxUs = 0;   // the longest core.tick()
+  uint32_t pumpMaxUs = 0;   // the longest hand-over of output to USB
+  uint32_t gapMaxUs = 0;    // the longest time between two loop passes
+  uint32_t rxIsrMaxUs = 0;  // the longest receive interrupt
+  // Received packets whose length the USB driver's size register misreported and the sketch's
+  // fix corrected (coproc.md §6.2); 0 on a link without that driver.
+  uint32_t rxSizeFixed = 0;
+  uint32_t connects = 0;    // times a host opened the port
+
+  static void noteMax(uint32_t& max, uint32_t value) {
+    if (value > max) max = value;
+  }
 };
 
 class Coproc {
@@ -64,6 +96,11 @@ class Coproc {
 
   // Bytes from the host, in any chunking.
   void receive(const uint8_t* data, size_t len);
+
+  // A new host has opened the link: forget a line the previous one left half-written, so it does
+  // not cost the new host's first request. Nothing else changes — the desired state, `applied`
+  // and the watchdog carry on, as they would for a host that never left.
+  void restartInput();
 
   // As often as the main loop can: runs the watchdog and streams `state` on its own schedule.
   void tick();
@@ -81,6 +118,7 @@ class Coproc {
   uint64_t seq() const { return seq_; }
   const float* holdPose() const { return holdPose_; }
   const Counters& counters() const { return counters_; }
+  LinkStats& linkStats() { return linkStats_; }
   const Arena& arena() const { return arena_; }
 
  private:
@@ -140,6 +178,9 @@ class Coproc {
   uint32_t nextStateMs_ = 0;
   uint32_t nextSlowMs_ = 0;
   Counters counters_;
+  LinkStats linkStats_;
+  // The length of the line being handled, for the error messages that say a line arrived damaged.
+  size_t lineLen_ = 0;
 };
 
 }  // namespace coproc

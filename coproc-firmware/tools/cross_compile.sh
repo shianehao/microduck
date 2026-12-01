@@ -112,7 +112,8 @@ mkdir -p "$build_path"
 log="$(mktemp "${TMPDIR:-/tmp}/coproc-compile.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 
-# The command of README step 4, plus a build path and the default warning level.
+# The command of README step 4, plus a build path and the default warning level — nothing that
+# changes what is built: the plain command, the IDE and this script build the same firmware.
 cd "$repo_root"
 started=$SECONDS
 if ! "$cli" compile --no-color --fqbn "$FQBN" \

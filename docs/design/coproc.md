@@ -147,7 +147,16 @@ them except to log.
 |---|---|---|
 | `protocol` | integer | the co-processor's wire version |
 
-Other members — a firmware version, a board name — may be added and are ignored. Protocol 2 added
+Other members — a firmware version, a board name — may be added and are ignored. The firmware in
+`coproc-firmware/` adds `firmware` (a string) and `link`, an object of counters for a person
+reading what the link has been through, since the board's only port is this one: `rx_bytes`,
+`lines`, `garbled`, `overlong`, `partial` (half lines dropped when a new host opened the port),
+`errors`, `frames`, `out_overflow`, `rx_peak` (most bytes ever waiting in the USB driver's
+receive buffer), `rx_ring_peak` and `rx_ring_full` (the firmware's own receive ring: most bytes
+waiting, times it was full), `tx_dropped` (lines dropped because the host was not draining),
+`loop_max_us` with its parts `drain_max_us`, `tick_max_us`, `pump_max_us`, plus `gap_max_us`
+(between loop passes) and `rx_isr_max_us` (the receive interrupt), `rx_size_fixed` (packets whose
+length the USB driver misreported and the firmware corrected, §6.2), and `connects`. The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
@@ -325,13 +334,47 @@ The first firmware had to choose in places the list above leaves open. These are
 - The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's
   own 50 Hz and shows up as repeated `seq`.
 
+### 6.2 The Nano 33 BLE's USB driver misreports received lengths
+
+**The defect.** On the first board (Arduino Nano 33 BLE Sense Rev2, core `arduino:mbed_nano`
+4.6.0), mbed's precompiled nRF52840 USB driver takes the length of each packet received from the
+host from the USBD's SIZE.EPOUT register when software completes the transfer
+(`USBPhyHw::endpoint_read_result` → `nrf_drv_usbd_epout_size_get`). The hardware may have accepted
+the next OUT packet by then, and the register describes that one, so a packet is cut short or a
+whole one goes missing: a `cmd` arrives 64 bytes short and is refused. The longer the receive
+interrupt is delayed, the more often. The driver itself recorded the count its DMA moved, which
+`nrf_drv_usbd_ep_status_get` returns. The same race is ArduinoCore-mbed issue #129.
+
+**The evidence** (PR #9, round 3; `coproc-firmware/README.md` has the history). Four ways of reading
+USB, each built with and without a correction, on one bare board, 1616 `cmd`s in 30 s each: every
+build without it lost 80–99 lines, every build with it lost 0 and corrected 76–94 packets. `robotd`
+on the corrected build: 0 refusals over 30 s and three restarts, and `garbled`, `errors` and
+`tx_dropped` all 0 while `rx_size_fixed` reached 934.
+
+**The fix.** The sketch's receive callback runs first in the USB receive interrupt, before anything
+reads the packet or re-arms the endpoint, and replaces the length USBCDC recorded with the
+driver's count. It reaches USBCDC's members by explicit instantiation (no core edit) and needs no
+build flag, so every way of building the sketch has it; a core whose members are renamed fails to
+compile rather than building without it. `link.rx_size_fixed` (§3.2.1) counts the packets it
+corrected: the live evidence that the defect is there and the fix is working. (Round 3 applied the
+same correction one call earlier, by wrapping `nrf_drv_usbd_epout_size_get` with a linker flag that
+a plain compile and the IDE leave out; the callback reads the same count before the same consumer,
+and is what ships. Until it has been benched on a board, the evidence above is the wrap's.)
+
+**The rule.** The fix is tied to that driver binary. After any change of the board core — the
+version `coproc-firmware/tools/cross_compile.sh` pins as `CORE_VERSION` — re-check on a board:
+`coproc_tool.py bench --seconds 30` must show `refused 0`, and `rx_size_fixed` above 0 under that
+stress (0 means the driver changed and the fix is idle, which is fine only with `refused 0`; a
+refusal means the fix no longer covers the loss). Then `robotd` for 30 s and a restart, with no
+`refused a request`.
+
 ## 7. Not covered yet
 
 - `servo_identity` and the impact guard are `None` from this backend; neither is needed to walk.
 - `robotd` has no `[bus]` key for this; `--coproc` on the command line (a systemd drop-in on a
   robot) is the switch until it earns one.
-- The firmware's hardware drivers: the Feetech HD-1910 bus and BMI270 fusion are stubs, and the
-  sketch has not been built for the board yet. `coproc-firmware/README.md` tracks them.
+- The firmware's hardware drivers: the Feetech HD-1910 bus and BMI270 fusion are stubs; the
+  sketch runs on a bare board with fakes for both. `coproc-firmware/README.md` tracks them.
 - The measurement §4 asks for.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
   the servos; the HD-1910 driver can read it back.
