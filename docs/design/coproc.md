@@ -378,7 +378,7 @@ there, so a colour that reads as safe to handle never shows while torque is on o
 | colour | when | means |
 |---|---|---|
 | green | torque on, watchdog `ok` | following a host's `cmd`s |
-| yellow | torque on, watchdog `hold` (or `limp` the bus has not accepted yet); or torque unknown since start | may be stiff, not following |
+| yellow (red and green together) | torque on, watchdog `hold` (or `limp` the bus has not accepted yet); or torque unknown since start | may be stiff, not following |
 | red | torque off, a host holds the port open | limp — including after §5's latch while `cmd`s with `torque` null flow |
 | blue | torque off, no host holds the port open (DTR low) | limp and alone: a bare board at rest |
 

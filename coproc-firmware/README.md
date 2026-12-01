@@ -344,7 +344,7 @@ whether a host is there:
 | LED | shows | when |
 |---|---|---|
 | RGB | green | torque on and `cmd`s arriving (watchdog `ok`) |
-| RGB | yellow | the servos may be stiff but are not following: watchdog `hold` with torque on, or torque unknown since power-up |
+| RGB | yellow (red and green lit together; on this board they read as two dots, not as yellow) | the servos may be stiff but are not following: watchdog `hold` with torque on, or torque unknown since power-up |
 | RGB | red | torque off, and a host holds the port open — including after `limp` while `cmd`s with `torque` null flow |
 | RGB | blue | torque off, and no host has the port open |
 | orange | a 30 ms flash, at most every 200 ms | a `cmd` was applied: 5 blinks a second while a host streams, dark when none arrive |
@@ -360,6 +360,11 @@ The green power LED is the board's own. What to expect on a bare board:
 | after `robot init` | green | blinking |
 | `robotd` stopped with torque on | yellow at 100 ms, blue at 2 s | dark |
 | a host that holds the port but stops sending (Ctrl-Z) | yellow at 100 ms, red at 2 s | dark |
+
+Checked by eye on the bare board, 2026-12-01 (PR #10), every row. The checker's watchdog phases
+pass too quickly to watch; a host that sends `hello` with a long `watchdog_limp_ms` (10 s) holds
+`hold` long enough to see. Unplugging the board's own USB is the power cycle: the reset button and
+replugging a hub did not reboot it.
 
 ### First flash (2026-12-01)
 
