@@ -147,7 +147,13 @@ them except to log.
 |---|---|---|
 | `protocol` | integer | the co-processor's wire version |
 
-Other members — a firmware version, a board name — may be added and are ignored. Protocol 2 added
+Other members — a firmware version, a board name — may be added and are ignored. The firmware in
+`coproc-firmware/` adds `firmware` (a string) and `link`, an object of counters for a person
+reading what the link has been through, since the board's only port is this one: `rx_bytes`,
+`lines`, `garbled`, `overlong`, `partial` (half lines dropped when a new host opened the port),
+`errors`, `frames`, `out_overflow`, `rx_peak` (most bytes ever waiting in the board's receive
+buffer), `tx_dropped` (lines dropped because the host was not draining), `loop_max_us` and
+`connects`. The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.

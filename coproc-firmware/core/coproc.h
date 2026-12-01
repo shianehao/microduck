@@ -46,12 +46,26 @@ struct Config {
 
 // Counters a person (or a test) reads to see what the link has been through.
 struct Counters {
+  uint32_t rxBytes = 0;        // bytes handed to receive()
+  uint32_t lines = 0;          // request lines framed, blank lines not counted
+  uint32_t partial = 0;        // partial lines forgotten by restartInput()
   uint32_t garbled = 0;        // lines that were not JSON
   uint32_t overlong = 0;       // lines longer than MAX_LINE, discarded
   uint32_t errorsSent = 0;     // error answers of any code
   uint32_t framesSent = 0;     // `state` notifications written
   uint32_t framesSkipped = 0;  // ticks where the bus or the IMU had no reading
   uint32_t outOverflow = 0;    // lines that would not fit MAX_OUT_LINE or the arena
+};
+
+// What only the board's link layer can see. The sketch keeps these up to date; the core reports
+// them, with its own Counters, in the hello result's `link` member (coproc.md §3.2.1), which is
+// the one way to read them off a board whose only port is the protocol. Zero where a link has no
+// such thing.
+struct LinkStats {
+  uint32_t rxPeak = 0;     // the most bytes seen waiting in the link's receive buffer
+  uint32_t txDropped = 0;  // whole lines the link could not queue (the host was not draining)
+  uint32_t loopMaxUs = 0;  // the longest main-loop iteration
+  uint32_t connects = 0;   // times a host opened the port
 };
 
 class Coproc {
@@ -64,6 +78,11 @@ class Coproc {
 
   // Bytes from the host, in any chunking.
   void receive(const uint8_t* data, size_t len);
+
+  // A new host has opened the link: forget a line the previous one left half-written, so it does
+  // not cost the new host's first request. Nothing else changes — the desired state, `applied`
+  // and the watchdog carry on, as they would for a host that never left.
+  void restartInput();
 
   // As often as the main loop can: runs the watchdog and streams `state` on its own schedule.
   void tick();
@@ -81,6 +100,7 @@ class Coproc {
   uint64_t seq() const { return seq_; }
   const float* holdPose() const { return holdPose_; }
   const Counters& counters() const { return counters_; }
+  LinkStats& linkStats() { return linkStats_; }
   const Arena& arena() const { return arena_; }
 
  private:
@@ -140,6 +160,9 @@ class Coproc {
   uint32_t nextStateMs_ = 0;
   uint32_t nextSlowMs_ = 0;
   Counters counters_;
+  LinkStats linkStats_;
+  // The length of the line being handled, for the error messages that say a line arrived damaged.
+  size_t lineLen_ = 0;
 };
 
 }  // namespace coproc

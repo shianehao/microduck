@@ -6,6 +6,8 @@
     coproc_tool.py fake [--link PATH]     a co-processor on a pty, for running the host against
     coproc_tool.py check --port PATH      the host's side, checking a co-processor against §3/§5
     coproc_tool.py check                  starts `fake` itself and checks that
+    coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
+    coproc_tool.py stats --port PATH      the link counters a co-processor reports in hello
 
 Standard library only. A real serial port is opened with termios; pyserial is used instead when it
 is installed and termios cannot set the requested speed.
@@ -38,6 +40,8 @@ GOAL_PWM_MAX = 885
 DEFAULT_HOLD_MS = 100
 DEFAULT_LIMP_MS = 2000
 MAX_LINE = 1024
+# How early a watchdog step may be reported and still pass: the board's clock and this host's tick apart.
+EARLY_MS = 5
 
 
 def log(*args):
@@ -662,11 +666,15 @@ def run_check(args) -> int:
         dt_hold = timed(h, t_last, "hold", hold_ms, period_ms, hold_ms / 1000 + 1.0)
         dt_limp = timed(h, t_last, "limp", limp_ms, period_ms, limp_ms / 1000 + 1.0)
         slack = period_ms + args.slack_ms
-        ok(dt_hold is not None and hold_ms - 5 <= dt_hold <= hold_ms + slack,
-           f"hold {label} after the last cmd", f"{dt_hold:.0f} ms (want {hold_ms}..{hold_ms + slack:.0f})"
+        # EARLY_MS early is accepted: the board's millis() and this host's clock tick apart, and
+        # the message prints the range actually accepted.
+        ok(dt_hold is not None and hold_ms - EARLY_MS <= dt_hold <= hold_ms + slack,
+           f"hold {label} after the last cmd",
+           f"{dt_hold:.0f} ms (want {hold_ms - EARLY_MS}..{hold_ms + slack:.0f})"
            if dt_hold is not None else "never reported hold")
-        ok(dt_limp is not None and limp_ms - 5 <= dt_limp <= limp_ms + slack,
-           f"limp {label} after the last cmd", f"{dt_limp:.0f} ms (want {limp_ms}..{limp_ms + slack:.0f})"
+        ok(dt_limp is not None and limp_ms - EARLY_MS <= dt_limp <= limp_ms + slack,
+           f"limp {label} after the last cmd",
+           f"{dt_limp:.0f} ms (want {limp_ms - EARLY_MS}..{limp_ms + slack:.0f})"
            if dt_limp is not None else "never reported limp")
 
     time_steps(DEFAULT_HOLD_MS, DEFAULT_LIMP_MS, "at the default 100 ms / 2 s")
@@ -720,6 +728,77 @@ def run_check(args) -> int:
     return finish(ok, h)
 
 
+def link_stats(h: Host) -> dict | None:
+    """The `link` counters from a hello answer (§3.2.1: members beyond `protocol` are allowed).
+    A hello without durations changes no setting."""
+    rid, _ = h.request("hello", {"protocol": PROTOCOL})
+    a = h.answer(rid, timeout=1.0)
+    result = (a or {}).get("result")
+    return result.get("link") if isinstance(result, dict) else None
+
+
+def run_stats(args) -> int:
+    h = Host(Link(args.port, args.baud))
+    time.sleep(0.1)
+    stats = link_stats(h)
+    if stats is None:
+        print("no `link` in the hello answer: a co-processor without the counters, or no answer")
+        return 1
+    print(json.dumps(stats))
+    return 0
+
+
+def run_stress(args) -> int:
+    """robotd's traffic on the link: a `cmd` with fifteen full-precision targets every 20 ms while
+    the co-processor streams, and every second a burst of back-to-back `cmd`s, as a host that
+    stalled and caught up sends. Torque is left alone (null). Every refusal is a damaged line."""
+    import random
+    h = Host(Link(args.port, args.baud))
+    time.sleep(0.1)
+    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
+                                 "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
+    if h.answer(rid, timeout=1.0) is None:
+        print("FAIL no answer to hello")
+        return 1
+    before = link_stats(h) or {}
+    with h.cv:
+        answers_before = len(h.answers)
+    sent = 0
+    sizes: list[int] = []
+    rng = random.Random(1)
+    end = time.monotonic() + args.seconds
+    nxt = time.monotonic()
+    next_burst = nxt + 1.0
+    while time.monotonic() < end:
+        targets = [rng.uniform(-1.0, 1.0) for _ in range(NUM_JOINTS)]  # ~19 digits, as serde writes
+        n = 1
+        if args.burst and time.monotonic() >= next_burst:
+            n, next_burst = args.burst, next_burst + 1.0
+        params = {"kp": None, "torque": None, "pwm": None, "targets": targets}
+        for _ in range(n):
+            rid, _ = h.request("cmd", params)
+            # Without the newline, as the firmware's "(N-byte line)" counts.
+            sizes.append(len(dumps({"id": rid, "method": "cmd", "params": params})) - 1)
+            sent += 1
+        nxt += 0.02
+        time.sleep(max(0.0, nxt - time.monotonic()))
+    time.sleep(0.2)
+    after = link_stats(h) or {}
+    with h.cv:
+        errors = [a for _, a in h.answers[answers_before:] if "error" in a]
+    for a in errors[:10]:
+        print(f"refused: {json.dumps(a)}")
+    print(f"sent {sent} cmds of {min(sizes, default=0)}..{max(sizes, default=0)} bytes "
+          f"(without the newline), {len(errors)} refused")
+    if before and after:
+        delta = {k: after[k] - before.get(k, 0) for k in after if k not in ("rx_peak", "loop_max_us")}
+        print(f"link counters over the run: {json.dumps(delta)}")
+        print(f"link peaks since boot: rx_peak {after.get('rx_peak')} bytes "
+              f"(256 = the receive ring filled), loop_max_us {after.get('loop_max_us')}")
+    print(f"{'FAILED' if errors else 'PASSED'}: {len(errors)} refused cmd(s)")
+    return 1 if errors else 0
+
+
 def finish(ok: Report, h: Host) -> int:
     if h.hellos:
         print(f"NOTE heard {len(h.hellos)} unprompted hello(s) during the run: the co-processor started or restarted")
@@ -746,7 +825,21 @@ def main() -> int:
                    help="also check the latch by moving joint 0 (put a real robot on a stand)")
     c.add_argument("--nudge", type=float, default=0.05, help="rad joint 0 is moved by --move")
     c.add_argument("--skip-watchdog", action="store_true", help="skip the checks that enable torque")
+    st = sub.add_parser("stats", help="print the link counters a co-processor reports in its hello result")
+    st.add_argument("--port", required=True)
+    st.add_argument("--baud", type=int, default=1_000_000)
+    sr = sub.add_parser("stress", help="robotd's cmd traffic, with bursts; every refusal is a damaged line")
+    sr.add_argument("--port", required=True)
+    sr.add_argument("--baud", type=int, default=1_000_000)
+    sr.add_argument("--seconds", type=float, default=30.0)
+    sr.add_argument("--burst", type=int, default=5,
+                    help="cmds sent back to back once a second (0: none)")
     args = ap.parse_args()
+
+    if args.mode == "stats":
+        return run_stats(args)
+    if args.mode == "stress":
+        return run_stress(args)
 
     if args.mode == "fake":
         run_fake(args)

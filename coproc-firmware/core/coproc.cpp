@@ -81,6 +81,7 @@ void Coproc::begin() {
 }
 
 void Coproc::receive(const uint8_t* data, size_t len) {
+  counters_.rxBytes += static_cast<uint32_t>(len);
   for (size_t i = 0; i < len; ++i) {
     switch (framer_.push(data[i])) {
       case LineFramer<MAX_LINE>::Event::Line:
@@ -94,6 +95,10 @@ void Coproc::receive(const uint8_t* data, size_t len) {
         break;
     }
   }
+}
+
+void Coproc::restartInput() {
+  if (framer_.reset()) ++counters_.partial;
 }
 
 void Coproc::tick() {
@@ -121,6 +126,8 @@ void Coproc::handleLine(char* line, size_t len) {
     }
   }
   if (blank) return;
+  ++counters_.lines;
+  lineLen_ = len;
 
   JsonDocument doc(&arena_);
   DeserializationError err = ArduinoJson::deserializeJson(doc, line, len);
@@ -130,7 +137,13 @@ void Coproc::handleLine(char* line, size_t len) {
     // answer saying so would not fit.
     doc.clear();
     // NoMemory is a line too complex for the arena; to the host it is as unreadable as bad JSON.
-    sendError(0, PARSE_ERROR, err == DeserializationError::NoMemory ? "line too complex" : "parse error");
+    // The length goes into the message for a person reading the host's log: a line that arrived
+    // with bytes missing is shorter than its neighbours by what the link lost.
+    char msg[64];
+    snprintf(msg, sizeof msg, "%s (%u-byte line)",
+             err == DeserializationError::NoMemory ? "line too complex" : "parse error",
+             static_cast<unsigned>(len));
+    sendError(0, PARSE_ERROR, msg);
     return;
   }
   if (!doc.is<JsonObjectConst>()) {
@@ -227,8 +240,10 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
     JsonArrayConst ta = tv.as<JsonArrayConst>();
     if (ta.size() != NUM_JOINTS) {
       char msg[64];
-      snprintf(msg, sizeof msg, "targets has %u entries, not %u", static_cast<unsigned>(ta.size()),
-               static_cast<unsigned>(NUM_JOINTS));
+      // The line's length too: a wrong count is how a line damaged in transit can still parse.
+      snprintf(msg, sizeof msg, "targets has %u entries, not %u (%u-byte line)",
+               static_cast<unsigned>(ta.size()), static_cast<unsigned>(NUM_JOINTS),
+               static_cast<unsigned>(lineLen_));
       sendError(id, INVALID_PARAMS, msg);
       return;
     }
@@ -528,6 +543,21 @@ void Coproc::sendHelloResult(uint64_t id) {
   JsonObject result = doc["result"].to<JsonObject>();
   result["protocol"] = PROTOCOL;
   result["firmware"] = cfg_.firmware;
+  // §3.2.1 lets a result carry more than `protocol`, and the host ignores the rest: the link's
+  // counters, so a person can read what the link has been through off a board with no other port.
+  JsonObject link = result["link"].to<JsonObject>();
+  link["rx_bytes"] = counters_.rxBytes;
+  link["lines"] = counters_.lines;
+  link["garbled"] = counters_.garbled;
+  link["overlong"] = counters_.overlong;
+  link["partial"] = counters_.partial;
+  link["errors"] = counters_.errorsSent;
+  link["frames"] = counters_.framesSent;
+  link["out_overflow"] = counters_.outOverflow;
+  link["rx_peak"] = linkStats_.rxPeak;
+  link["tx_dropped"] = linkStats_.txDropped;
+  link["loop_max_us"] = linkStats_.loopMaxUs;
+  link["connects"] = linkStats_.connects;
   sendDoc(doc);
 }
 

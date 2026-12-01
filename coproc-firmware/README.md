@@ -265,13 +265,14 @@ written to that. A cold build takes a few seconds (about 7 s in the container), 
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 101776 bytes (10%) of program storage space. Maximum is 983040 bytes.
-Global variables use 56488 bytes (21%) of dynamic memory, leaving 205656 bytes for local variables. Maximum is 262144 bytes.
+Sketch uses 102824 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Global variables use 60640 bytes (23%) of dynamic memory, leaving 201504 bytes for local variables. Maximum is 262144 bytes.
 ```
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
 figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
-the first-flash machine it was 101560 bytes, RAM unchanged at 56488.
+the first-flash machine it was 101560 bytes, RAM unchanged at 56488 (the sketch as first flashed;
+the non-blocking USB link since added 1 KB of flash and its 4 KB output queue).
 
 `coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
 `--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
@@ -333,7 +334,8 @@ shorter than SUN_LEN`.
 On a bare board (USB only), the checker against `/dev/ttyACM1` ended `PASSED: 0 check(s) failed`:
 state at 100.0 Hz, `applied` at most 5 `cmd`s behind, hold at 110 ms and limp at 2009 ms for the
 default 100 ms / 2 s, and 145 ms / 795 ms for `hello`'s 150 ms / 800 ms. (The checker accepts 5 ms
-early, though its message prints the range from the nominal value.)
+early; its message then printed the range from the nominal value, and now prints the range it
+accepts.)
 
 `robotd` against the board, compared with [What a pass looks like](#what-a-pass-looks-like):
 
@@ -351,7 +353,27 @@ what a `cmd` line looks like with bytes missing from its middle. They come in bu
 seconds after `robotd` starts (the 16th in the first 2.5 s of one run) and then rarely (4 to 7
 in a 30 s run of about 1500 `cmd`s; `robotd` logs the 1st, 2nd, 4th, 8th… refusal). Every `cmd` is the whole desired state, so the next tick heals it and
 the watchdog never left `ok`. Against `coproc_pty` there are none, so the board loses host bytes
-on the USB receive side. This is not diagnosed yet; the firmware is unchanged.
+on the USB receive side.
+
+**Since (not yet flashed):** the sketch no longer blocks on USB. On mbed core 4.x `Serial.write`
+waits for each 64-byte packet to be taken and `if (Serial)` sleeps 1 ms, so for part of every
+`state` frame the only room for incoming bytes was a 256-byte ring and one 64-byte packet — less
+than one ~380-byte `cmd`; the rest waited on USB flow control, where the bytes are most likely lost
+(mbed's nRF52840 USB driver is precompiled; that part is a well-founded guess, not read). Output is
+now queued and handed to USB a packet at a time without waiting, input is drained every pass, and
+a half line left by a host that closed the port is dropped when the next opens it. To confirm on
+the board, after flashing:
+
+```sh
+python3 coproc-firmware/tools/coproc_tool.py stress --port /dev/ttyACM1 --seconds 30   # want 0 refused
+python3 coproc-firmware/tools/coproc_tool.py stats --port /dev/ttyACM1                 # after robotd
+```
+
+`stress` sends `robotd`'s traffic (a full-precision `cmd` every 20 ms) plus a burst of 5 back to
+back each second, and prints any refusal; `stats` prints the hello result's `link` counters
+(`docs/design/coproc.md` §3.2.1). A refusal now carries the damaged line's length
+(`parse error (316-byte line)`): about 64 short of its neighbours is a lost USB packet. `rx_peak`
+of 256 means the receive ring filled again.
 
 The refusals as `robotd` logged them (`RUST_LOG=info`). First run, from a fresh board; the
 `hello` answer and `following commands` are kept for timing:
@@ -482,7 +504,8 @@ Things to know:
 | `permission denied` on `/dev/ttyACM0` | Linux permissions, step 2; log in again after `usermod` |
 | `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
 | the checker sees no `state` | another program has the port open, or the wrong port |
-| the checker's rate check fails | report it — it is not yet seen on a board; see the `Serial.write` TODO in the sketch |
+| the checker's rate check fails | report it, with `coproc_tool.py stats` (`loop_max_us`, `tx_dropped`) |
+| `robotd` logs `the co-processor refused a request` | run `coproc_tool.py stress` and `stats` and report both; see [First flash](#first-flash-2026-12-01) |
 
 ### What to report back
 
@@ -498,6 +521,8 @@ That is what turns steps 3, 5 and 6 into checked instructions.
   bits.
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
 - **Flashing and bring-up**: compile and upload the sketch, then run the checker against the
-  board. Confirm on the board that a host which holds the port open but stops reading cannot block
-  the loop (and with it the watchdog); see the TODO in the sketch.
+  board. The sketch no longer waits on USB output (`send_nb`, a queue that drops whole lines), so a
+  host that holds the port open but stops reading should not block the loop and the watchdog:
+  confirm on the board (stop a reader with Ctrl-Z, check limp still lands, and `stats` shows
+  `tx_dropped` rising).
 - The age measurement `coproc.md` §4 asks for, once a real body streams.
