@@ -169,12 +169,14 @@ It ends `PASSED: 0 check(s) failed`.
   against `robotd`'s 50 Hz loop. `coproc_pty` streams at 100 Hz for that reason.
 - **`robot relax` refuses:** it asks for `--yes`, because on a robot it drops it.
 
-## On the board: building and flashing (compiled, not yet flashed)
+## On the board: building and flashing (flashed and checked)
 
-> **Compiled, not yet flashed.** Steps 2 and 4 have been run (2026-12-01, in a Linux container:
-> `arduino-cli` 1.3.1, core `arduino:mbed_nano` 4.6.0, its `arm-none-eabi-gcc` 7.2.1). Steps 3, 5
-> and 6 need a board and have not been run yet. Follow them, and correct them where reality
-> differs.
+> **Flashed and checked** on a bare board (USB only), 2026-12-01: Ubuntu 26.04.1 LTS (Linux
+> 7.0), `arduino-cli` 1.6.0, core `arduino:mbed_nano` 4.6.0 (its `arm-none-eabi-gcc` 7-2017q4,
+> i.e. 7.2.1), Python 3.14, Rust 1.98. Steps 2–6 ran as written; the checker passed. `robotd`
+> against the board shows occasional refused `cmd` lines that it does not show against
+> `coproc_pty` — see [First flash](#first-flash-2026-12-01) below. (Steps 2 and 4 were first run
+> in a Linux container with `arduino-cli` 1.3.1; the results matched.)
 
 The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
 drivers are still to do), so for now the board needs **nothing connected but USB**, and every
@@ -242,7 +244,10 @@ arduino-cli board list
 ```
 
 It should show a port — `/dev/ttyACM0` on Linux, `/dev/cu.usbmodem…` on macOS — with
-`arduino:mbed_nano:nano33ble`. Use that port in every command below.
+`arduino:mbed_nano:nano33ble`. Use that port in every command below. Other USB serial devices
+show up as `Unknown`; pick the line that names the board — on the first flash it was
+`/dev/ttyACM1` (USB ID `2341:805a`), next to an unrelated `/dev/ttyACM0`. The Rev2 is reported as
+"Arduino Nano 33 BLE".
 
 ### 4. Compile
 
@@ -265,7 +270,8 @@ Global variables use 56488 bytes (21%) of dynamic memory, leaving 205656 bytes f
 ```
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
-figure moves by some tens of bytes with where the core is installed (it embeds source paths).
+figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
+the first-flash machine it was 101560 bytes, RAM unchanged at 56488.
 
 `coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
 `--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
@@ -278,6 +284,20 @@ prints the two lines above. It fails on a compile error, or when flash or RAM us
 
 ```sh
 arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p /dev/ttyACM0 coproc-firmware/arduino/coproc
+```
+
+To upload what `cross_compile.sh` built without compiling again, add
+`--input-dir <its build path>`. The upload resets the board into its bootloader by itself (no
+button needed) and ends like this; the port came back under the same name:
+
+```text
+Device       : nRF52840-QIAA
+Version      : Arduino Bootloader (SAM-BA extended) 2.0 [Arduino:IKXYZ]
+...
+Write 101568 bytes to flash (25 pages)
+[==============================] 100% (25/25 pages)
+Done in 3.895 seconds
+New upload port: /dev/ttyACM1 (serial)
 ```
 
 If the upload cannot find or open the board, **double-tap the reset button**: the orange LED
@@ -304,6 +324,34 @@ in place of the pty:
 RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
   --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
 ```
+
+Keep `--socket` short: a Unix socket path over about 100 characters fails with `path must be
+shorter than SUN_LEN`.
+
+### First flash (2026-12-01)
+
+On a bare board (USB only), the checker against `/dev/ttyACM1` ended `PASSED: 0 check(s) failed`:
+state at 100.0 Hz, `applied` at most 5 `cmd`s behind, hold at 110 ms and limp at 2009 ms for the
+default 100 ms / 2 s, and 145 ms / 795 ms for `hello`'s 150 ms / 800 ms. (The checker accepts 5 ms
+early, though its message prints the range from the nominal value.)
+
+`robotd` against the board, compared with [What a pass looks like](#what-a-pass-looks-like):
+
+| step | as the table says | differs |
+|---|---|---|
+| start | `link open … protocol=2`, `answered hello protocol=2`, `control loop running joints=15 hz=50.0` within about 10 ms; no `no state … yet` | — |
+| a fresh co-processor | `watchdog tripped step="limp"` → `following commands` 20 ms later | — |
+| `health` | `robot healthy`, `loop 50.0 of 50.0 Hz · 0 missed`, `bus ok`, `battery 7.60 V` | `imu ready, 1 stale reads — 1 in 150` |
+| `robot init` / `robot relax --yes` | `torque on=true`, `ramping to the home pose`, `at the home pose`; `torque on=false` | — |
+| restart about 1 s after a stop | `watchdog tripped step="hold"` → `answered hello` → `following commands` 20 ms later | — |
+| throughout | no `newest state is … ms old`, no `not keeping up with commands` | **the co-processor refuses some `cmd` lines** |
+
+The refusals are `code=-32700 parse error` and `code=-32602 targets has 11 entries, not 15` —
+what a `cmd` line looks like with bytes missing from its middle. They come in bursts in the first
+seconds after `robotd` starts (the 16th in the first 2.5 s of one run) and then rarely (4 to 7
+in a 30 s run of about 1500 `cmd`s; `robotd` logs the 1st, 2nd, 4th, 8th… refusal). Every `cmd` is the whole desired state, so the next tick heals it and
+the watchdog never left `ok`. Against `coproc_pty` there are none, so the board loses host bytes
+on the USB receive side. This is not diagnosed yet; the firmware is unchanged.
 
 ### The Arduino IDE instead
 
