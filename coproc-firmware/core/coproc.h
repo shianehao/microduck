@@ -61,11 +61,26 @@ struct Counters {
 // them, with its own Counters, in the hello result's `link` member (coproc.md §3.2.1), which is
 // the one way to read them off a board whose only port is the protocol. Zero where a link has no
 // such thing.
+//
+// The timings are maxima since boot, in µs, so one board run says which part of the loop was ever
+// slow: a loop pass is `drain` (requests handled) + `tick` (the watchdog and a `state` frame) +
+// `pump` (output handed to USB), and `gap` is the time between passes, spent outside the loop.
 struct LinkStats {
-  uint32_t rxPeak = 0;     // the most bytes seen waiting in the link's receive buffer
-  uint32_t txDropped = 0;  // whole lines the link could not queue (the host was not draining)
-  uint32_t loopMaxUs = 0;  // the longest main-loop iteration
-  uint32_t connects = 0;   // times a host opened the port
+  uint32_t rxPeak = 0;      // the most bytes seen waiting in the USB driver's receive buffer
+  uint32_t rxRingPeak = 0;  // the most bytes waiting in the firmware's own receive ring
+  uint32_t rxRingFull = 0;  // times input found that ring full and was left in the driver's
+  uint32_t txDropped = 0;   // whole lines the link could not queue (the host was not draining)
+  uint32_t loopMaxUs = 0;   // the longest main-loop iteration
+  uint32_t drainMaxUs = 0;  // the longest handling of received bytes in one pass
+  uint32_t tickMaxUs = 0;   // the longest core.tick()
+  uint32_t pumpMaxUs = 0;   // the longest hand-over of output to USB
+  uint32_t gapMaxUs = 0;    // the longest time between two loop passes
+  uint32_t rxIsrMaxUs = 0;  // the longest receive interrupt
+  uint32_t connects = 0;    // times a host opened the port
+
+  static void noteMax(uint32_t& max, uint32_t value) {
+    if (value > max) max = value;
+  }
 };
 
 class Coproc {

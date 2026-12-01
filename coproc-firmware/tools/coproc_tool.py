@@ -791,10 +791,14 @@ def run_stress(args) -> int:
     print(f"sent {sent} cmds of {min(sizes, default=0)}..{max(sizes, default=0)} bytes "
           f"(without the newline), {len(errors)} refused")
     if before and after:
-        delta = {k: after[k] - before.get(k, 0) for k in after if k not in ("rx_peak", "loop_max_us")}
+        # Peaks and maxima are since boot; everything else is a count, reported over the run.
+        def is_peak(k):
+            return k.endswith("_peak") or k.endswith("_max_us")
+        delta = {k: after[k] - before.get(k, 0) for k in after if not is_peak(k)}
+        peaks = {k: after[k] for k in after if is_peak(k)}
         print(f"link counters over the run: {json.dumps(delta)}")
-        print(f"link peaks since boot: rx_peak {after.get('rx_peak')} bytes "
-              f"(256 = the receive ring filled), loop_max_us {after.get('loop_max_us')}")
+        print(f"link peaks since boot: {json.dumps(peaks)} (rx_peak 256 = the USB driver's ring "
+              f"filled; rx_ring_full > 0 = the firmware's ring did)")
     print(f"{'FAILED' if errors else 'PASSED'}: {len(errors)} refused cmd(s)")
     return 1 if errors else 0
 

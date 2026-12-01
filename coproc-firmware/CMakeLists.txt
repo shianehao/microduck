@@ -20,12 +20,15 @@ set(COPROC_TEST_SOURCES
   test/test_protocol.cpp
   test/test_watchdog.cpp
   test/test_framing.cpp
+  test/test_byte_ring.cpp
   test/test_state_json.cpp
   test/test_memory.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.
+# They use a thread too: the receive ring is checked with a writer and a reader running at once.
+find_package(Threads REQUIRED)
 add_executable(coproc_tests ${COPROC_TEST_SOURCES})
-target_link_libraries(coproc_tests PRIVATE coproc_core)
+target_link_libraries(coproc_tests PRIVATE coproc_core Threads::Threads)
 target_compile_options(coproc_tests PRIVATE -Wall -Wextra -Werror)
 
 # The same core with an arena small enough to exhaust on purpose.
@@ -34,7 +37,7 @@ target_include_directories(coproc_core_small PUBLIC core third_party/ArduinoJson
 target_compile_definitions(coproc_core_small PUBLIC COPROC_JSON_ARENA_BYTES=4096)
 target_compile_options(coproc_core_small PRIVATE ${COPROC_FLAGS})
 add_executable(coproc_tests_small ${COPROC_TEST_SOURCES})
-target_link_libraries(coproc_tests_small PRIVATE coproc_core_small)
+target_link_libraries(coproc_tests_small PRIVATE coproc_core_small Threads::Threads)
 target_compile_options(coproc_tests_small PRIVATE -Wall -Wextra -Werror)
 
 # The core on a fake body, speaking on a pseudo-terminal: what robotd and coproc_tool.py check

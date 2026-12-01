@@ -375,6 +375,22 @@ back each second, and prints any refusal; `stats` prints the hello result's `lin
 (`parse error (316-byte line)`): about 64 short of its neighbours is a lost USB packet. `rx_peak`
 of 256 means the receive ring filled again.
 
+**After #9, on the board: worse.** `stress` refused 94 of 1616 `cmd`s, `robotd` 128+ in 30 s; the
+refused lines were one 64-byte packet short, and `stats` read `rx_peak 256` and `loop_max_us
+79914`. The core's USB serial (`PluggableUSBSerial.h`) fills its 256-byte ring from the USB
+interrupt and, once it is full, leaves the next packet in the driver; past that, in the
+precompiled nRF52840 driver, packets are lost. Draining from the loop cannot keep up with a pass
+of up to 80 ms (robotd fills 256 bytes in ~33 ms).
+
+**Round 2 (not yet flashed):** the sketch registers its own receive callback, which empties that
+ring in the same interrupt into a 4 KB ring of its own, so the 256-byte ring should never fill
+whatever the loop does; and `link` now times each part of the loop, to find the 80 ms. After
+flashing, run `check`, `stress` and `robotd` as above, then `stats`. Fixed looks like: `stress`
+and `robotd` with 0 refused; `garbled` 0; `rx_peak` at most 64 (one packet) and `rx_ring_full`
+0; `rx_ring_peak` well under 4096. Whatever the drops do, report `drain_max_us`, `tick_max_us`,
+`pump_max_us`, `gap_max_us` and `rx_isr_max_us`: the largest of them is where `loop_max_us`
+went.
+
 The refusals as `robotd` logged them (`RUST_LOG=info`). First run, from a fresh board; the
 `hello` answer and `following commands` are kept for timing:
 

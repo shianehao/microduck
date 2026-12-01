@@ -555,8 +555,15 @@ void Coproc::sendHelloResult(uint64_t id) {
   link["frames"] = counters_.framesSent;
   link["out_overflow"] = counters_.outOverflow;
   link["rx_peak"] = linkStats_.rxPeak;
+  link["rx_ring_peak"] = linkStats_.rxRingPeak;
+  link["rx_ring_full"] = linkStats_.rxRingFull;
   link["tx_dropped"] = linkStats_.txDropped;
   link["loop_max_us"] = linkStats_.loopMaxUs;
+  link["drain_max_us"] = linkStats_.drainMaxUs;
+  link["tick_max_us"] = linkStats_.tickMaxUs;
+  link["pump_max_us"] = linkStats_.pumpMaxUs;
+  link["gap_max_us"] = linkStats_.gapMaxUs;
+  link["rx_isr_max_us"] = linkStats_.rxIsrMaxUs;
   link["connects"] = linkStats_.connects;
   sendDoc(doc);
 }

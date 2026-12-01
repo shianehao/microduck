@@ -219,6 +219,14 @@ TEST(hello_reports_the_links_counters) {
   r->core.linkStats().rxPeak = 256;
   r->core.linkStats().txDropped = 3;
   r->core.linkStats().connects = 2;
+  r->core.linkStats().rxRingPeak = 400;
+  r->core.linkStats().rxRingFull = 4;
+  r->core.linkStats().loopMaxUs = 9000;
+  r->core.linkStats().drainMaxUs = 5;
+  r->core.linkStats().tickMaxUs = 6;
+  r->core.linkStats().pumpMaxUs = 7;
+  r->core.linkStats().gapMaxUs = 8;
+  r->core.linkStats().rxIsrMaxUs = 9;
   r->raw("{oops\n");
   r->clear();
   std::string hello = "{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}";
@@ -232,5 +240,13 @@ TEST(hello_reports_the_links_counters) {
   CHECK_EQ(link["rx_peak"].as<uint32_t>(), uint32_t(256));
   CHECK_EQ(link["tx_dropped"].as<uint32_t>(), uint32_t(3));
   CHECK_EQ(link["connects"].as<uint32_t>(), uint32_t(2));
+  CHECK_EQ(link["rx_ring_peak"].as<uint32_t>(), uint32_t(400));
+  CHECK_EQ(link["rx_ring_full"].as<uint32_t>(), uint32_t(4));
+  CHECK_EQ(link["loop_max_us"].as<uint32_t>(), uint32_t(9000));
+  CHECK_EQ(link["drain_max_us"].as<uint32_t>(), uint32_t(5));
+  CHECK_EQ(link["tick_max_us"].as<uint32_t>(), uint32_t(6));
+  CHECK_EQ(link["pump_max_us"].as<uint32_t>(), uint32_t(7));
+  CHECK_EQ(link["gap_max_us"].as<uint32_t>(), uint32_t(8));
+  CHECK_EQ(link["rx_isr_max_us"].as<uint32_t>(), uint32_t(9));
   CHECK_EQ(a[0]["result"]["protocol"].as<uint32_t>(), coproc::PROTOCOL);
 }
