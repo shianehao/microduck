@@ -152,11 +152,12 @@ Other members — a firmware version, a board name — may be added and are igno
 reading what the link has been through, since the board's only port is this one: `rx_bytes`,
 `lines`, `garbled`, `overlong`, `partial` (half lines dropped when a new host opened the port),
 `errors`, `frames`, `out_overflow`, `rx_peak` (most bytes ever waiting in the USB driver's
-receive buffer), `rx_ring_peak` and `rx_ring_full` (the firmware's own receive ring: most bytes
-waiting, times it was full), `tx_dropped` (lines dropped because the host was not draining),
-`loop_max_us` with its parts `drain_max_us`, `tick_max_us`, `pump_max_us`, plus `gap_max_us`
-(between loop passes) and `rx_isr_max_us` (the receive interrupt), `rx_size_fixed` (packets whose
-length the USB driver misreported and the firmware corrected, §6.2), `connects`, and `fast_cmds`
+receive buffer), `rx_ring_peak` and `rx_ring_full` (the firmware's own receive ring, 8 KB since
+firmware 0.5 and 4 KB before: most bytes waiting, times it was full), `tx_dropped` (lines dropped
+because the host was not draining), `loop_max_us` with its parts `drain_max_us`, `tick_max_us`,
+`pump_max_us`, plus `gap_max_us` (between loop passes) and `rx_isr_max_us` (the receive
+interrupt), `rx_size_fixed` (packets whose length the USB driver misreported and the firmware
+corrected, §6.2), `connects`, and `fast_cmds`
 (`cmd`s read by the firmware's in-place scanner rather than its general JSON parser — every
 `cmd` the host sends should be one; the scanner hands any other line to the parser, so a line's
 answer does not depend on which read it). The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
@@ -434,9 +435,12 @@ Instructions per line on a Cortex-M4F (qemu, the board's flags, 2026-12-01), the
   added code, not a replacement. Its `double` `id` also cannot carry a u64 exactly.
 
 On the board, 0.4 against 0.3 under `coproc_tool.py bench` (30 s, 1616 `cmd`s, PR #11): 0 refused,
-`fast_cmds` 1616, the longest drain pass 10.9 → 7.3 ms, the receive ring's peak 3899 → 3264 bytes.
-Not the full 2.4 times the instruction counts promise, because a drain pass also pays for the USB
-interrupts that land during it.
+`fast_cmds` 1616, the longest drain pass 10.9 → 7.3 ms, the receive ring's peak 3899 → 3264 bytes
+(of the 4 KB ring both had). Not the full 2.4 times the instruction counts promise, because a drain
+pass also pays for the USB interrupts that land during it. That time, not parsing, is what fills
+the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's per-pass budget stays
+2 KB, since it bounds how long a pass delays the watchdog's tick (`coproc-firmware/README.md`,
+"Receive headroom").
 
 ## 7. Not covered yet
 

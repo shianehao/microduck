@@ -34,14 +34,14 @@
 //      same moment and the same source as a `--wrap` of the driver function would use, without a
 //      linker flag. `link.rx_size_fixed` counts the packets it corrected.
 //   2. The core's callback copies the packet into its 256-byte ring; the sketch's moves the ring
-//      into its own 4 KB ring with memcpy. The loop reads that ring and takes no lock, except to
-//      pull a packet held back while the 4 KB ring was full.
+//      into its own 8 KB ring with memcpy. The loop reads that ring and takes no lock, except to
+//      pull a packet held back while the 8 KB ring was full.
 //
 // Output is queued and handed to USB a packet at a time with `send_nb`, never waited for: a loop
 // blocked on a host that stopped reading would be a watchdog that stopped running.
 //
 // The hello result's `link` names where time and bytes went: `rx_peak` (bytes waiting in the
-// core's ring), `rx_ring_peak` / `rx_ring_full` (the sketch's 4 KB ring), `rx_size_fixed`, and the
+// core's ring), `rx_ring_peak` / `rx_ring_full` (the sketch's 8 KB ring), `rx_size_fixed`, and the
 // per-phase maxima.
 //
 // ---------------------------------------------------------------------------------------------
@@ -65,7 +65,7 @@ extern "C" {
 }
 
 // "usbfix": the received-length fix of coproc.md §6.2 is in this build (every build has it).
-#define COPROC_FIRMWARE "microduck-coproc/0.4 usbfix"
+#define COPROC_FIRMWARE "microduck-coproc/0.5 usbfix"
 
 namespace {
 
@@ -219,9 +219,9 @@ size_t takeCoreRing(size_t max, Sink sink) {
   return n;
 }
 
-// What the host sent, between the USB interrupt (the writer) and the loop (the reader). 4 KB:
-// some 25 robotd `cmd`s, or 10 of `coproc_tool.py stress`'s.
-coproc::ByteRing<4096> rxRing;
+// What the host sent, between the USB interrupt (the writer) and the loop (the reader). 8 KB
+// (coproc::RX_RING_BYTES): some 50 robotd `cmd`s, or 20 of `coproc_tool.py stress`'s.
+coproc::ByteRing<coproc::RX_RING_BYTES> rxRing;
 // The interrupt left bytes in the core's ring (or a packet in USBCDC) because rxRing had no room;
 // the loop pulls them once it has read. Only then does the loop take USB's lock.
 volatile bool heldBack = false;
@@ -307,6 +307,9 @@ constexpr pin_size_t StatusLeds::kPins[4];
 StatusLeds leds;
 
 // Input to the core. Bounded per pass so a host flooding the port cannot starve the watchdog.
+// The budget is a bound on one pass's time, not a share of the ring, so it stayed 2 KB when the
+// ring grew: a pass that took 4 KB would delay the next `state` frame and the watchdog's tick by
+// twice as long, while a backlog the ring holds is read over the next passes anyway.
 void drainInput() {
   if (heldBack) {
     cdc.lock();

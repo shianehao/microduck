@@ -271,16 +271,18 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 
 ```text
 Sketch uses 105088 bytes (10%) of program storage space. Maximum is 983040 bytes.
-Global variables use 64824 bytes (24%) of dynamic memory, leaving 197320 bytes for local variables. Maximum is 262144 bytes.
+Global variables use 68920 bytes (26%) of dynamic memory, leaving 193224 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.4 usbfix`, with the in-place `cmd` reader; 0.3, with the status LEDs,
-was 103408 and 64816; 0.2 was 103080 and 64792.)
+(That is `microduck-coproc/0.5 usbfix`, with the 8 KB receive ring; 0.4, with the in-place `cmd`
+reader and a 4 KB ring, was 105088 and 64824; 0.3, with the status LEDs, was 103408 and 64816;
+0.2 was 103080 and 64792.)
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
 figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
 the first-flash machine it was 101560 bytes, RAM 56488 (the sketch as first flashed; the USB link
-since added about 1.5 KB of flash, its 4 KB output queue and its 4 KB receive ring).
+since added about 1.5 KB of flash, its 4 KB output queue and its receive ring, 4 KB until 0.4
+and 8 KB since 0.5).
 
 `coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
 `--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
@@ -525,9 +527,9 @@ firmware microduck-coproc/0.2 usbfix | seconds 30.0 | sent 1616 | refused 0 | ga
 `overlong` 1 and `errors` 8 — all the checker's own deliberate probes — `tx_dropped` 0,
 `rx_size_fixed` 724. Under `bench` (heavier than `robotd`: ~380-byte `cmd`s at 50 Hz plus bursts)
 the 4 KB ring peaked at 3835 bytes, with `drain_max_us` 12386: no loss, but little headroom left —
-see Still to do.
+see [Receive headroom](#receive-headroom-04-and-05).
 
-### Receive headroom (0.4, not yet flashed)
+### Receive headroom (0.4 and 0.5)
 
 On the board, `bench` showed no loss but little room: the 4 KB receive ring peaked at 3835 bytes
 (0.2) and 3899 (0.3), and one drain pass took up to 12386 µs (0.2) and 10915 µs (0.3) — three to
@@ -572,19 +574,34 @@ hundred instructions, reached 1903–6002 µs — and a burst's thirty-odd USB p
 loop drains, each a receive interrupt of up to 84 µs. That part is not the drain's own work and
 0.4 does not change it.
 
-Not changed, deliberately: the drain budget (2 KB a pass, then a `state` frame), the 4 KB ring
-(growing it is margin, not a fix; RAM is 24% used if it is wanted), and every `cmd` in a burst is
+Not changed in 0.4, deliberately: the drain budget (2 KB a pass, then a `state` frame), the 4 KB
+ring (growing it is margin, not a fix — 0.5 below), and every `cmd` in a burst is
 still applied — skipping a superseded one would be allowed (a lost `cmd` needs no retransmission)
 but would also skip its error answer, and a damaged line in a burst would no longer show as a
 refusal, which is the evidence `coproc.md` §6.2's rule relies on.
 
-**To confirm on the board**, as in the final state above: `check`, then `bench --seconds 30` — want
-`refused 0`, `fast_cmds` equal to `sent`, `rx_size_fixed` above 0, `drain_max_us` about half of
-0.3's 10915 or less, and `rx_ring_peak` well under 0.3's 3899 (a burst is 1900 bytes, so not much
-under that) — then `robotd` for 30 s and three restarts: no `refused a request`, and `stats` with
-`garbled` 0, `errors` 0 and `fast_cmds` equal to `lines` less the `hello`s (one per connection, `stats`'s own included). If
-`drain_max_us` halves but `rx_ring_peak` does not fall, what fills the ring is time outside the
-drain (`pump_max_us`, `gap_max_us`), and that is the next thing to find.
+**On the board (0.4, 4 KB ring)**, `bench --seconds 30` (1616 `cmd`s, PR #11): `refused` 0,
+`fast_cmds` 1616, `drain_max_us` 10915 → about 7300, `rx_ring_peak` 3899 → 3264 — no loss, and the
+drain pass shorter, but not by the 2.4 times the instruction counts promise: a pass also pays for
+the USB receive interrupts that land during it (`coproc.md` §6.4). That time is what fills the
+ring now, and parsing no longer is.
+
+**0.5: the receive ring is 8 KB** (`coproc::RX_RING_BYTES` in `core/coproc_config.h`; RAM 64824 →
+68920 bytes, 26%). This is margin, not a fix: the peak should stay near 0.4's 3264 bytes, and
+what changed is how far a stall or a burst can go before `rx_ring_full` counts. The drain budget
+stays 2 KB a pass: it bounds how long one pass delays the next `state` frame and the watchdog's
+tick, which does not depend on the ring's size, and a backlog the ring holds is read over the
+following passes anyway. 0.5 is cross-compiled and host-tested (`test_byte_ring` runs a ring of
+the sketch's size: across its wrap, full, and one writer against one reader), **not yet flashed**.
+
+**To confirm on the board**, as in the final state above: `check` (hello's `firmware` reads
+`microduck-coproc/0.5 usbfix`), then `bench --seconds 30` — want `refused 0`, `rx_ring_full` 0,
+`fast_cmds` equal to `sent`, `rx_size_fixed` above 0, and `rx_ring_peak` near 0.4's 3264 (a larger
+peak is not a regression unless it comes with `rx_ring_full`) — then `robotd` for 30 s and three
+restarts: no `refused a request`, and `stats` with `garbled` 0, `errors` 0 and `fast_cmds` equal
+to `lines` less the `hello`s (one per connection, `stats`'s own included). If the ring fills
+further, what fills it is time outside the drain (`pump_max_us`, `gap_max_us`, the receive
+interrupts during a pass), and that is the next thing to find.
 
 ### The Arduino IDE instead
 
@@ -671,12 +688,13 @@ That is what turns steps 3, 5 and 6 into checked instructions.
   real joint limits (the core clamps to ±π until then), currents, voltage, temperatures and error
   bits.
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
-- **Receive headroom: flash 0.4 and bench it.** Under `bench` the 4 KB input ring peaked at 3899
-  bytes and one drain pass took up to 11 ms (0.3). 0.4 reads a `cmd` in about 40% of the
-  instructions (see [Receive headroom](#receive-headroom-04-not-yet-flashed)); it is cross-compiled
-  and host-tested, **not yet flashed**. Confirm the targets there, and if the ring still fills,
-  look at the time outside the drain (`pump_max_us` reached 6 ms on one `send_nb`) before the real
-  drivers add their own time to the loop.
+- **Receive headroom: flash 0.5 and bench it.** 0.4 was benched (4 KB ring peaked at 3264 bytes,
+  down from 3899; drain pass 7.3 ms, down from 10.9; no loss). 0.5 doubles the ring to 8 KB as
+  margin (see [Receive headroom](#receive-headroom-04-and-05)); it is cross-compiled and
+  host-tested, **not yet flashed**. Confirm the targets there. What remains in a drain pass is
+  mostly USB interrupt time, so if the ring fills, look at the time outside the drain
+  (`pump_max_us` reached 6 ms on one `send_nb`) before the real drivers add their own time to the
+  loop.
 - **A host that stops reading**: the sketch never waits on USB output (`send_nb`, a queue that
   drops whole lines), so a host that holds the port open but stops reading should not block the
   loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,

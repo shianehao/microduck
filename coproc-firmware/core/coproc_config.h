@@ -70,6 +70,12 @@ constexpr size_t MAX_LINE = 1024;
 // its longest. `test_state_json` checks the worst case fits.
 constexpr size_t MAX_OUT_LINE = 2048;
 
+// The board sketch's receive ring (byte_ring.h), between the USB receive interrupt and the loop:
+// how much the host may send while the loop is busy elsewhere. A power of two. 4 KB through 0.4,
+// which `coproc_tool.py bench` peaked at 3264 bytes without loss; 8 KB since 0.5, as margin: what
+// fills it is the loop's time, which its size does not change. `test_byte_ring` runs this size.
+constexpr size_t RX_RING_BYTES = 8 * 1024;
+
 // The fixed arena ArduinoJson allocates from, so nothing touches the heap per line. One request
 // document and one answer document are alive at once at most; `test_memory` measures the high
 // water mark of the worst case on the build it runs on. Overridable only so a test build can
