@@ -39,7 +39,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.2";
+  const char* firmware = "microduck-coproc/0.3";
 
   Config();
 };
@@ -112,6 +112,8 @@ class Coproc {
   bool torqueLatchedOff() const { return latchedOff_; }
   bool hasApplied() const { return haveApplied_; }
   uint64_t applied() const { return applied_; }
+  // `cmd`s applied since start (wraps): the sketch's activity LED flashes when it moves.
+  uint32_t cmdsApplied() const { return cmdsApplied_; }
   uint32_t holdMs() const { return holdMs_; }
   uint32_t limpMs() const { return limpMs_; }
   uint32_t hostProtocol() const { return hostProtocol_; }
@@ -161,6 +163,7 @@ class Coproc {
 
   bool haveApplied_ = false;
   uint64_t applied_ = 0;
+  uint32_t cmdsApplied_ = 0;
 
   Mode mode_ = Mode::Untouched;
   float targets_[NUM_JOINTS] = {};

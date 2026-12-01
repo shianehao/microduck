@@ -359,7 +359,8 @@ compile rather than building without it. `link.rx_size_fixed` (§3.2.1) counts t
 corrected: the live evidence that the defect is there and the fix is working. (Round 3 applied the
 same correction one call earlier, by wrapping `nrf_drv_usbd_epout_size_get` with a linker flag that
 a plain compile and the IDE leave out; the callback reads the same count before the same consumer,
-and is what ships. Until it has been benched on a board, the evidence above is the wrap's.)
+and is what ships. It was benched on the board on 2026-12-01: `bench` for 30 s sent 1616 `cmd`s,
+refused 0, `rx_size_fixed` 82; `robotd` for 30 s and three restarts, 0 refused.)
 
 **The rule.** The fix is tied to that driver binary. After any change of the board core — the
 version `coproc-firmware/tools/cross_compile.sh` pins as `CORE_VERSION` — re-check on a board:
@@ -367,6 +368,33 @@ version `coproc-firmware/tools/cross_compile.sh` pins as `CORE_VERSION` — re-c
 stress (0 means the driver changed and the fix is idle, which is fine only with `refused 0`; a
 refusal means the fix no longer covers the loss). Then `robotd` for 30 s and a restart, with no
 `refused a request`.
+
+### 6.3 Status LEDs
+
+The first board shows the link on its LEDs, for a person at the bench; nothing on the wire changes.
+The **RGB LED** answers first whether the servos may be stiff, and only then whether a host is
+there, so a colour that reads as safe to handle never shows while torque is on or unknown:
+
+| colour | when | means |
+|---|---|---|
+| green | torque on, watchdog `ok` | following a host's `cmd`s |
+| yellow | torque on, watchdog `hold` (or `limp` the bus has not accepted yet); or torque unknown since start | may be stiff, not following |
+| red | torque off, a host holds the port open | limp — including after §5's latch while `cmd`s with `torque` null flow |
+| blue | torque off, no host holds the port open (DTR low) | limp and alone: a bare board at rest |
+
+`torque` is the firmware's record (`state`'s `torque`). So a board powered up without a host shows
+yellow (torque unknown, §6.1) until the watchdog goes limp at `watchdog_limp_ms`, then blue; a host
+that stops with torque on shows yellow at `watchdog_hold_ms`, then blue (port closed) or red (port
+still held) at `watchdog_limp_ms`.
+
+The **orange LED** shows `cmd`s being applied: a 30 ms flash, at most one every 200 ms, so a
+50 Hz stream blinks at 5 Hz rather than looking steadily lit, a single `cmd` flashes once, and a
+refused `cmd` does not flash. Together: red with the orange LED blinking is a host commanding with
+torque off (`robotd` before `robot init`).
+
+The decision is `coproc-firmware/core/status_led.h`, tested on the host; the sketch maps it to pins
+and writes a pin only when it changes. The orange LED is D13, also SPI's SCK: an SPI device on the
+board would take it over.
 
 ## 7. Not covered yet
 
