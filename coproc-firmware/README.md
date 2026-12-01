@@ -315,34 +315,52 @@ RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
 3. Open `coproc-firmware/arduino/coproc/coproc.ino` and **Upload**. Close the IDE's serial
    monitor before running the checker — two programs cannot share the port.
 
-### Letting a Claude Code cloud session drive the board (Remote Control)
+### Claude Code and the board (Remote Control)
 
-A Claude Code session that runs in the cloud cannot reach a USB port. To let one compile, flash and
-check the board for you, share a folder on the machine the board is plugged into:
+A Claude Code session that runs in the cloud cannot reach a USB port. Whatever touches the board
+runs on the machine it is plugged into. First, on that machine, once:
 
-1. **Prepare the machine once.** Clone this repository into a folder that is not your home folder
-   itself and not under a hidden folder (`~/.something`) or `~/Library`, e.g. `~/work/microduck`.
-   Install the toolchain from step 2 above (and, on Linux, the port permissions). For the host
-   tests and `coproc_pty`: `python3`, `cmake`, `g++`; to run `robotd` too, Rust 1.89+ and the C
-   libraries `CONTRIBUTING.md` lists. Plug in the board — **nothing else on it yet**.
-2. **Share the folder.** In the Claude desktop app, signed in to the same account as the session:
-   *Settings → Claude Code → Remote Control*, add the repository folder. Keep the app running and
-   the machine awake.
-3. **Let the session attach.** Tell the session the folder is shared. It asks to use it; the
-   machine shows a prompt, and nothing is attached until you approve it. From then on its commands
-   run on that machine, in that folder.
+- Clone this repository into a folder that is not your home folder itself and not under a hidden
+  folder (`~/.something`) or `~/Library`, e.g. `~/work/microduck`.
+- Install the toolchain from step 2 above (and, on Linux, the port permissions). For the host tests
+  and `coproc_pty`: `python3`, `cmake`, `g++`; to run `robotd` too, Rust 1.89+ and the C libraries
+  `CONTRIBUTING.md` lists.
+- Plug in the board — **nothing else on it yet**.
+
+Then pick one of two ways.
+
+**A local session (recommended).** Start Claude Code on that machine, in the repository folder:
+the Claude desktop app, or `claude remote-control` in a terminal there. It compiles, flashes and
+runs the checker itself. Turn on Remote Control for it (the switch in the session's environment
+panel, or *Settings → Code → Remote Control → Connect new sessions to Remote Control* for every new
+session), and you can follow it from your phone or claude.ai — and a cloud session on the same
+account can see it and send it tasks. Work moves between them through branches and pull requests.
+
+**A cloud session running commands on the machine.** In the desktop app, signed in to the same
+account: *Settings → Code → Remote Control*:
+
+1. Turn on **Let your phone and claude.ai start sessions here**. The machine's name and each listed
+   folder's name, path, Git branch and repository URL are then sent to Anthropic.
+2. Turn on **Let cloud sessions run commands here in auto mode**. Without it, cloud sessions are not
+   shown the folders.
+3. Under **Folders**, *Add folder* the repository folder. Keep the app running and the machine awake.
+4. Tell the cloud session the folder is shared. It asks to use it; the machine shows a prompt, and
+   nothing is attached until you approve it.
+
+These are settings for the whole machine, not for one session. **Step 2 is a wide grant:** a cloud
+session can then read and edit files and run commands anywhere on the machine, not only in the
+listed folders, and in auto mode it does not ask each time. With servos on the bus, prefer the local
+session.
 
 Things to know:
 
-- A session attaches to one folder at a time, and stays tied to the first machine it attached to;
-  another machine means a new session. Only you can disconnect it — from the conversation's menu,
-  or in the desktop app's Remote Control settings.
-- **Using a folder from a cloud session is not available to every account yet.** If the setting is
-  not there, or the session cannot see the folder, run Claude Code on that machine instead (the
-  desktop app, or `claude remote-control` in a terminal in the repository folder): it works on the
-  board directly.
-- Safety is yours on the bench. Before servos are on the bus, a session should stop and ask; a
-  command that can move a servo should be explained and approved first. The checker's
+- A cloud session attaches to one folder at a time, and stays tied to the first machine it attached
+  to; another machine means a new session. Only you can disconnect it — from the conversation's
+  menu, or in the desktop app's Remote Control settings.
+- Using a folder from a cloud session is not available to every account yet. If the settings above
+  are not there, use the local session.
+- Safety is yours on the bench, either way. Before servos are on the bus, a session should stop and
+  ask; a command that can move a servo should be explained and approved first. The checker's
   `--skip-watchdog` and a stand apply as above.
 
 ### When it does not work
@@ -351,7 +369,7 @@ Things to know:
 |---|---|
 | `Platform 'arduino:mbed_nano' not found` | step 2's `core install` was not run, or `update-index` first |
 | `coproc.h: No such file or directory` | the `--library` paths are not relative to where you ran the command; run from the repo root |
-| errors about C++ features (`if constexpr`, structured bindings, …) | the `-std` flag in step 4 |
+| errors about C++ features (`if constexpr`, structured bindings, …) | code that needs more than the board's gnu++14 (step 4); `tools/cross_compile.sh` catches it before the board does |
 | `permission denied` on `/dev/ttyACM0` | Linux permissions, step 2; log in again after `usermod` |
 | `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
 | the checker sees no `state` | another program has the port open, or the wrong port |
