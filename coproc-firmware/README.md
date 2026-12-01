@@ -176,7 +176,8 @@ It ends `PASSED: 0 check(s) failed`.
 > i.e. 7.2.1), Python 3.14, Rust 1.98. Steps 2–6 ran as written; the checker passed. The first
 > flash lost USB packets from the host; a build with the fix lost none (see [Finding the lost
 > bytes](#finding-the-lost-bytes-pr-9)). The sketch as it is now — the same fix, applied without
-> a linker flag — is **compiled, not yet flashed**. (Steps 2 and 4 were first run in a Linux
+> a linker flag (`microduck-coproc/0.2 usbfix`) — was flashed and confirmed the same day: no lost
+> `cmd` under `bench` or `robotd`. (Steps 2 and 4 were first run in a Linux
 > container with `arduino-cli` 1.3.1; the results matched.)
 
 The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
@@ -455,7 +456,7 @@ no stale-state warning. `stats` afterwards:
 {"rx_bytes": 1044035, "lines": 4636, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 11144, "out_overflow": 0, "rx_peak": 64, "rx_ring_peak": 1940, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 12707, "drain_max_us": 10634, "tick_max_us": 3831, "pump_max_us": 2082, "gap_max_us": 3820, "rx_isr_max_us": 39, "rx_size_fixed": 934, "connects": 6}
 ```
 
-**The final state (compiled, not yet flashed).** One configuration, no build switches: round 3's
+**The final state (flashed and confirmed, 2026-12-01).** One configuration, no build switches: round 3's
 `rx3` (the core's callback, then a `memcpy` into a 4 KB ring, in the receive interrupt), output
 queued and sent with `send_nb`, and the length fix. Round 3 applied the fix with a linker flag
 (`-Wl,--wrap=nrf_drv_usbd_epout_size_get`), which a plain compile or the IDE leaves out; the
@@ -475,6 +476,20 @@ then `robotd` (step 6) for 30 s and a few restarts — want no `refused a reques
 `coproc_tool.py stats`: `garbled` 0, `errors` 0, `tx_dropped` 0, `rx_size_fixed` > 0. Any refusal
 is a loss the fix does not cover — report the `bench` row and `stats`; `rx_size_fixed` 0 under
 `bench` means the fix never ran (or the driver no longer misreports).
+
+On the board (bare, USB only), built with plain `cross_compile.sh`: 102864 bytes flash (10%),
+64792 bytes RAM (24%). `check` passed with `firmware` `microduck-coproc/0.2 usbfix`, state at
+100.0 Hz, watchdog 110 / 2010 ms and 155 / 805 ms. `bench --seconds 30`:
+
+```text
+firmware microduck-coproc/0.2 usbfix | seconds 30.0 | sent 1616 | refused 0 | garbled 0 | rx_size_fixed 82 | rx_peak 64 | rx_ring_peak 3835 | rx_ring_full 0 | loop_max_us 14025 | drain_max_us 12386 | tick_max_us 7178 | pump_max_us 6002 | gap_max_us 1181 | rx_isr_max_us 84 | short_by []
+```
+
+`robotd` 30 s then three 10 s restarts: no `refused a request`. `stats` afterwards: `garbled` 1,
+`overlong` 1 and `errors` 8 — all the checker's own deliberate probes — `tx_dropped` 0,
+`rx_size_fixed` 724. Under `bench` (heavier than `robotd`: ~380-byte `cmd`s at 50 Hz plus bursts)
+the 4 KB ring peaked at 3835 bytes, with `drain_max_us` 12386: no loss, but little headroom left —
+see Still to do.
 
 ### The Arduino IDE instead
 
@@ -561,8 +576,9 @@ That is what turns steps 3, 5 and 6 into checked instructions.
   real joint limits (the core clamps to ±π until then), currents, voltage, temperatures and error
   bits.
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
-- **Flash the final build** and confirm it as [Finding the lost bytes](#finding-the-lost-bytes-pr-9)
-  says.
+- **Receive headroom.** Under `bench` the 4 KB input ring peaked at 3835 bytes and one loop pass
+  spent up to 12 ms draining it. No loss, and `robotd` sends far less, but find what makes a drain
+  pass that slow before the real drivers add their own time to the loop.
 - **A host that stops reading**: the sketch never waits on USB output (`send_nb`, a queue that
   drops whole lines), so a host that holds the port open but stops reading should not block the
   loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,
