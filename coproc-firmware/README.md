@@ -13,7 +13,7 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 ## Layout
 
 ```text
-core/                 the portable core: C++17, no Arduino headers, no heap per line
+core/                 the portable core: C++14 (the board's gnu++14), no Arduino headers, no heap per line
   coproc.h/.cpp         requests, answers, desired state, the watchdog, the `state` stream
   coproc_hal.h          what the core needs from the board: Bus, Imu, Clock, Link
   coproc_config.h       the numbers shared with the host, and how ArduinoJson is built
@@ -168,11 +168,12 @@ It ends `PASSED: 0 check(s) failed`.
   against `robotd`'s 50 Hz loop. `coproc_pty` streams at 100 Hz for that reason.
 - **`robot relax` refuses:** it asks for `--yes`, because on a robot it drops it.
 
-## On the board: building and flashing (draft — not yet run)
+## On the board: building and flashing (compiled, not yet flashed)
 
-> **Draft.** Nothing in this section has been run yet: this repository's CI does not build the
-> sketch, and the environment it was written in had no Arduino toolchain and no board. Follow it,
-> and correct it where reality differs — that is how it stops being a draft.
+> **Compiled, not yet flashed.** Steps 2 and 4 have been run (2026-12-01, in a Linux container:
+> `arduino-cli` 1.3.1, core `arduino:mbed_nano` 4.6.0, its `arm-none-eabi-gcc` 7.2.1). Steps 3, 5
+> and 6 need a board and have not been run yet. Follow them, and correct them where reality
+> differs.
 
 The sketch runs the core on **fake** servos and a **fake** IMU (the Feetech HD-1910 and BMI270
 drivers are still to do), so for now the board needs **nothing connected but USB**, and every
@@ -202,7 +203,8 @@ arduino-cli core install arduino:mbed_nano
 arduino-cli core list
 ```
 
-The last should list `arduino:mbed_nano`. The Nano 33 BLE Sense Rev2 uses the same board as the
+The last should list `arduino:mbed_nano` (4.6.0 when this was checked). Expect about 120 MB of
+downloads and about 590 MB in `~/.arduino15`. The Nano 33 BLE Sense Rev2 uses the same board as the
 Nano 33 BLE: FQBN `arduino:mbed_nano:nano33ble`.
 
 **Linux only — the port's permissions.** Either add yourself to the group that owns the port and
@@ -213,7 +215,22 @@ sudo usermod -aG dialout "$USER"
 ```
 
 or install the udev rules the core ships with: its `post_install.sh`, under
-`~/.arduino15/packages/arduino/hardware/mbed_nano/<version>/`, run with `sudo`.
+`~/.arduino15/packages/arduino/hardware/mbed_nano/<version>/` (for example `.../4.6.0/`), run
+with `sudo`.
+
+**Behind an HTTPS proxy.** `arduino-cli` does not read `HTTPS_PROXY`. Give it the proxy itself,
+and, if the proxy re-signs TLS, the CA bundle:
+
+```sh
+export ARDUINO_NETWORK_PROXY="$HTTPS_PROXY"
+export SSL_CERT_FILE=/path/to/proxy-ca-bundle.crt
+```
+
+(`arduino-cli config set network.proxy …` does the same persistently.) The package index lists
+the core's archive at an `http://` URL; a proxy that only tunnels HTTPS refuses it. If `core
+install` fails that way, fetch the same file over `https://` from `downloads.arduino.cc` into
+`~/.arduino15/staging/packages/` and run `core install` again — it checks the archive's checksum
+and uses it.
 
 ### 3. Find the board
 
@@ -237,12 +254,16 @@ arduino-cli compile --fqbn arduino:mbed_nano:nano33ble \
   coproc-firmware/arduino/coproc
 ```
 
-If it fails on a C++ language feature, the core may be compiling with an older `-std` than the
-C++17 the core is written for; try adding:
+It needs no extra flags: the board's core compiles with `-std=gnu++14`, and the firmware is
+written to that. A cold build takes a few seconds (about 7 s in the container), a rebuild about
+1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
-```sh
---build-property "compiler.cpp.extra_flags=-std=gnu++17"
+```text
+Sketch uses 101776 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Global variables use 56488 bytes (21%) of dynamic memory, leaving 205656 bytes for local variables. Maximum is 262144 bytes.
 ```
+
+One `#warning` from the core about the low-frequency clock source is expected and harmless.
 
 ### 5. Upload
 
@@ -325,13 +346,13 @@ Things to know:
 | `permission denied` on `/dev/ttyACM0` | Linux permissions, step 2; log in again after `usermod` |
 | `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
 | the checker sees no `state` | another program has the port open, or the wrong port |
-| the checker's rate check fails | report it — it is one of the things this draft has not seen; see the `Serial.write` TODO in the sketch |
+| the checker's rate check fails | report it — it is not yet seen on a board; see the `Serial.write` TODO in the sketch |
 
 ### What to report back
 
 The `arduino-cli` and core versions (`arduino-cli version`, `arduino-cli core list`), the
 compile's last lines (flash and RAM use), any step that needed changing, and the checker's output.
-That is what turns this section from a draft into instructions.
+That is what turns steps 3, 5 and 6 into checked instructions.
 
 ## Still to do
 
