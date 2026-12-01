@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cmd_scan.h"
 #include "coproc_config.h"
 #include "coproc_hal.h"
 #include "coproc_json.h"
@@ -39,7 +40,10 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.3";
+  const char* firmware = "microduck-coproc/0.5";
+  // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
+  // ArduinoJson. Off only in the tests that check both paths answer alike.
+  bool fastCmd = true;
 
   Config();
 };
@@ -55,6 +59,7 @@ struct Counters {
   uint32_t framesSent = 0;     // `state` notifications written
   uint32_t framesSkipped = 0;  // ticks where the bus or the IMU had no reading
   uint32_t outOverflow = 0;    // lines that would not fit MAX_OUT_LINE or the arena
+  uint32_t fastCmds = 0;       // `cmd`s read by the in-place scanner rather than ArduinoJson
 };
 
 // What only the board's link layer can see. The sketch keeps these up to date; the core reports
@@ -133,6 +138,8 @@ class Coproc {
   void handleHello(uint64_t id, ArduinoJson::JsonObjectConst params);
   void handleCmd(uint64_t id, ArduinoJson::JsonObjectConst params);
   void handleReboot(uint64_t id, ArduinoJson::JsonObjectConst params);
+  // Everything after a `cmd` has been read and its types checked, by either reader.
+  void applyCmd(uint64_t id, const CmdParams& params);
 
   void runWatchdog(uint32_t now);
   void streamState(uint32_t now);

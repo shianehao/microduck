@@ -20,6 +20,7 @@ set(COPROC_TEST_SOURCES
   test/test_protocol.cpp
   test/test_watchdog.cpp
   test/test_framing.cpp
+  test/test_cmd_scan.cpp
   test/test_byte_ring.cpp
   test/test_state_json.cpp
   test/test_memory.cpp

@@ -229,15 +229,18 @@ TEST(hello_reports_the_links_counters) {
   r->core.linkStats().rxIsrMaxUs = 9;
   r->core.linkStats().rxSizeFixed = 10;
   r->raw("{oops\n");
+  r->send(cmd(4, pose(0.0f)));
   r->clear();
   std::string hello = "{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}";
   r->send(hello);
   auto a = r->answers();
   CHECK_EQ(a.size(), size_t(1));
   ArduinoJson::JsonVariantConst link = a[0]["result"]["link"];
-  CHECK_EQ(link["lines"].as<uint32_t>(), uint32_t(2));
+  CHECK_EQ(link["lines"].as<uint32_t>(), uint32_t(3));
   CHECK_EQ(link["garbled"].as<uint32_t>(), uint32_t(1));
-  CHECK_EQ(link["rx_bytes"].as<uint32_t>(), uint32_t(6 + hello.size() + 1));
+  CHECK_EQ(link["fast_cmds"].as<uint32_t>(), uint32_t(1));
+  CHECK_EQ(link["rx_bytes"].as<uint32_t>(),
+           uint32_t(6 + cmd(4, pose(0.0f)).size() + 1 + hello.size() + 1));
   CHECK_EQ(link["rx_peak"].as<uint32_t>(), uint32_t(256));
   CHECK_EQ(link["tx_dropped"].as<uint32_t>(), uint32_t(3));
   CHECK_EQ(link["connects"].as<uint32_t>(), uint32_t(2));

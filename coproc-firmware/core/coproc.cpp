@@ -82,8 +82,12 @@ void Coproc::begin() {
 
 void Coproc::receive(const uint8_t* data, size_t len) {
   counters_.rxBytes += static_cast<uint32_t>(len);
-  for (size_t i = 0; i < len; ++i) {
-    switch (framer_.push(data[i])) {
+  while (len > 0) {
+    LineFramer<MAX_LINE>::Event event;
+    size_t taken = framer_.feed(data, len, event);
+    data += taken;
+    len -= taken;
+    switch (event) {
       case LineFramer<MAX_LINE>::Event::Line:
         handleLine(framer_.line(), framer_.length());
         break;
@@ -128,6 +132,18 @@ void Coproc::handleLine(char* line, size_t len) {
   if (blank) return;
   ++counters_.lines;
   lineLen_ = len;
+
+  // The host's every-tick `cmd`, read in place; anything else, or anything wrong with it, goes to
+  // ArduinoJson below, which gives the answers.
+  if (cfg_.fastCmd) {
+    uint64_t id;
+    CmdParams params;
+    if (scanCmd(line, len, id, params)) {
+      ++counters_.fastCmds;
+      applyCmd(id, params);
+      return;
+    }
+  }
 
   JsonDocument doc(&arena_);
   DeserializationError err = ArduinoJson::deserializeJson(doc, line, len);
@@ -226,10 +242,7 @@ void Coproc::handleHello(uint64_t id, JsonObjectConst params) {
 void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
   // Validate everything before applying anything: a rejected `cmd` changes nothing, not even the
   // watchdog — a host sending garbage is not a host keeping the robot safe.
-  float targets[NUM_JOINTS];
-  bool hasTargets = false;
-  bool clamped = false;
-  size_t clampedJoint = 0;
+  CmdParams p;
   JsonVariantConst tv = params["targets"];
   // Absent and null are the same: no pose computed yet (§3.1.2).
   if (!tv.isNull()) {
@@ -256,15 +269,9 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
         sendError(id, INVALID_PARAMS, msg);
         return;
       }
-      float x = v.as<float>();
-      if (x < cfg_.jointMin[i] || x > cfg_.jointMax[i]) {
-        x = x < cfg_.jointMin[i] ? cfg_.jointMin[i] : cfg_.jointMax[i];
-        if (!clamped) clampedJoint = i;
-        clamped = true;
-      }
-      targets[i++] = x;
+      p.targets[i++] = v.as<float>();
     }
-    hasTargets = true;
+    p.hasTargets = true;
   }
 
   JsonVariantConst kpv = params["kp"];
@@ -272,23 +279,50 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
     sendError(id, INVALID_PARAMS, "kp must be an integer 0..65535 or null");
     return;
   }
+  if (!kpv.isNull()) {
+    p.hasKp = true;
+    p.kp = kpv.as<uint16_t>();
+  }
   JsonVariantConst torquev = params["torque"];
   if (!torquev.isNull() && !torquev.is<bool>()) {
     sendError(id, INVALID_PARAMS, "torque must be a bool or null");
     return;
   }
+  if (!torquev.isNull()) {
+    p.hasTorque = true;
+    p.torque = torquev.as<bool>();
+  }
   JsonVariantConst pwmv = params["pwm"];
-  bool pwmClamped = false;
-  uint16_t pwm = 0;
   if (!pwmv.isNull()) {
     if (!pwmv.is<uint32_t>()) {
       sendError(id, INVALID_PARAMS, "pwm must be a non-negative integer or null");
       return;
     }
-    uint32_t p = pwmv.as<uint32_t>();
-    pwmClamped = p > GOAL_PWM_MAX;
-    pwm = static_cast<uint16_t>(pwmClamped ? GOAL_PWM_MAX : p);
+    p.hasPwm = true;
+    p.pwm = pwmv.as<uint32_t>();
   }
+  applyCmd(id, p);
+}
+
+void Coproc::applyCmd(uint64_t id, const CmdParams& p) {
+  // Clamping is part of applying (§6.1): the cmd lands, clamped, and the answer says so.
+  float targets[NUM_JOINTS];
+  bool clamped = false;
+  size_t clampedJoint = 0;
+  if (p.hasTargets) {
+    for (size_t i = 0; i < NUM_JOINTS; ++i) {
+      float x = p.targets[i];
+      if (x < cfg_.jointMin[i] || x > cfg_.jointMax[i]) {
+        x = x < cfg_.jointMin[i] ? cfg_.jointMin[i] : cfg_.jointMax[i];
+        if (!clamped) clampedJoint = i;
+        clamped = true;
+      }
+      targets[i] = x;
+    }
+  }
+  bool pwmClamped = p.hasPwm && p.pwm > GOAL_PWM_MAX;
+  uint16_t pwm = static_cast<uint16_t>(pwmClamped ? GOAL_PWM_MAX : p.pwm);
+  bool hasTargets = p.hasTargets;
 
   // --- Apply. From here the cmd counts: it feeds the watchdog and becomes `applied`. ---
   lastCmdMs_ = clock_.nowMs();
@@ -299,8 +333,8 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
   bool busFailed = false;
 
   // null is "not set yet: leave it as it is"; an unchanged value is not re-sent.
-  if (!kpv.isNull()) {
-    uint16_t kp = kpv.as<uint16_t>();
+  if (p.hasKp) {
+    uint16_t kp = p.kp;
     if (!haveKp_ || kp_ != kp) {
       if (bus_.setGain(kp) == BusStatus::Ok) {
         haveKp_ = true;
@@ -310,7 +344,7 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
       }
     }
   }
-  if (!pwmv.isNull() && (!havePwm_ || pwm_ != pwm)) {
+  if (p.hasPwm && (!havePwm_ || pwm_ != pwm)) {
     if (bus_.setPwmLimit(pwm) == BusStatus::Ok) {
       havePwm_ = true;
       pwm_ = pwm;
@@ -322,8 +356,8 @@ void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
   // §5: after limp, only an explicit `"torque":true` brings torque back. A new robotd sends null
   // until someone enables the robot, so a restarted host never re-stiffens a limp robot.
   Torque want = torque_;
-  if (!torquev.isNull()) {
-    bool on = torquev.as<bool>();
+  if (p.hasTorque) {
+    bool on = p.torque;
     if (on) latchedOff_ = false;
     want = on ? Torque::On : Torque::Off;
   }
@@ -567,6 +601,7 @@ void Coproc::sendHelloResult(uint64_t id) {
   link["rx_isr_max_us"] = linkStats_.rxIsrMaxUs;
   link["rx_size_fixed"] = linkStats_.rxSizeFixed;
   link["connects"] = linkStats_.connects;
+  link["fast_cmds"] = counters_.fastCmds;
   sendDoc(doc);
 }
 

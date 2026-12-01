@@ -19,6 +19,7 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   coproc_config.h       the numbers shared with the host, and how ArduinoJson is built
   coproc_json.h         the fixed arena ArduinoJson allocates from
   line_framer.h         bytes to bounded lines
+  cmd_scan.h            the host's every-tick `cmd`, read in place; any other line goes to ArduinoJson
   status_led.h          what the board's status LEDs show, decided where the tests can see it
   fake_hal.h            a body made of nothing: for tests, the pty simulator and the sketch
   library.properties    so the board build can take core/ as an Arduino library
@@ -269,16 +270,19 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 103408 bytes (10%) of program storage space. Maximum is 983040 bytes.
-Global variables use 64816 bytes (24%) of dynamic memory, leaving 197328 bytes for local variables. Maximum is 262144 bytes.
+Sketch uses 105088 bytes (10%) of program storage space. Maximum is 983040 bytes.
+Global variables use 68920 bytes (26%) of dynamic memory, leaving 193224 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.3 usbfix`, with the status LEDs; 0.2 was 103080 and 64792.)
+(That is `microduck-coproc/0.5 usbfix`, with the 8 KB receive ring; 0.4, with the in-place `cmd`
+reader and a 4 KB ring, was 105088 and 64824; 0.3, with the status LEDs, was 103408 and 64816;
+0.2 was 103080 and 64792.)
 
 One `#warning` from the core about the low-frequency clock source is expected and harmless. The flash
 figure moves by some tens of bytes with where the core is installed (it embeds source paths): on
 the first-flash machine it was 101560 bytes, RAM 56488 (the sketch as first flashed; the USB link
-since added about 1.5 KB of flash, its 4 KB output queue and its 4 KB receive ring).
+since added about 1.5 KB of flash, its 4 KB output queue and its receive ring, 4 KB until 0.4
+and 8 KB since 0.5).
 
 `coproc-firmware/tools/cross_compile.sh` runs this command from any directory, with a kept
 `--build-path` (default `${TMPDIR:-/tmp}/coproc-firmware-build`) so a rebuild is incremental, and
@@ -523,7 +527,96 @@ firmware microduck-coproc/0.2 usbfix | seconds 30.0 | sent 1616 | refused 0 | ga
 `overlong` 1 and `errors` 8 — all the checker's own deliberate probes — `tx_dropped` 0,
 `rx_size_fixed` 724. Under `bench` (heavier than `robotd`: ~380-byte `cmd`s at 50 Hz plus bursts)
 the 4 KB ring peaked at 3835 bytes, with `drain_max_us` 12386: no loss, but little headroom left —
-see Still to do.
+see [Receive headroom](#receive-headroom-04-and-05).
+
+### Receive headroom (0.4 and 0.5)
+
+On the board, `bench` showed no loss but little room: the 4 KB receive ring peaked at 3835 bytes
+(0.2) and 3899 (0.3), and one drain pass took up to 12386 µs (0.2) and 10915 µs (0.3) — three to
+four times what the instruction counts predicted. Counted again under qemu (Cortex-M4F, `-Os`, the
+board's flags; instructions, not cycles), a drain pass as the sketch runs it — the 4 KB ring read
+in 256-byte pieces into `Coproc::receive`:
+
+| | 0.3 | 0.4 |
+|---|---|---|
+| `stress`'s 383-byte `cmd` (15 targets of 17–19 digits) | 41.6 k | 17.4 k |
+| a 192-byte `cmd` with 4-digit targets, in `robotd`'s member order | 28.8 k | 11.4 k |
+| a burst of five `stress` `cmd`s (1900 bytes) | 208 k | 87 k |
+| a `state` frame (unchanged) | 44.7 k | 44.7 k |
+
+Where 0.3's 41.6 k went: ArduinoJson building a document from the line, 26.4 k (half of it the
+line's skeleton — every key and value copied into the document — and 0.4 k for each long number);
+framing a byte at a time, 8.4 k (22 instructions a byte); the receive ring's byte loop, about 2 k;
+validating and applying, about 4 k. Nothing used software `double`: `ARDUINOJSON_USE_DOUBLE` is 0,
+and numbers are parsed into 64-bit integers and floats.
+
+So the drain was slow because reading a `cmd` was expensive, not because of one defect, and 0.4
+makes the reading cheaper without changing what any line does:
+
+- **`cmd_scan.h` reads the host's `cmd` in place.** It recognises one shape — `id`, `method`
+  `"cmd"`, and `params` with `targets`, `kp`, `torque`, `pwm` of the types `coproc.md` §3.1.2
+  allows, in any order and spacing — and hands every other line, and anything wrong with one, to
+  ArduinoJson exactly as before, so every answer is the full parser's. Its numbers come from
+  ArduinoJson's own `parseNumber`, so targets are bit for bit the same. A host test sends a corpus
+  of good, odd and damaged lines (among them a `cmd` with 64 bytes cut out at many offsets) to two cores, one with
+  the scanner and one without, and requires the same output, `applied`, watchdog and bus traffic.
+  `link.fast_cmds` counts the `cmd`s it read: `bench` prints it, and it should equal `sent`.
+- **The framer finds the newline with `memchr` and copies with `memcpy`**, and the receive ring
+  copies with `memcpy` (0.8 k instructions for a 383-byte line instead of 8.4 k).
+- **The sketch turns the flash's instruction cache on** in `setup()`. mbed's start-up never does;
+  the board's bootloader does before it starts the sketch (its disassembly writes `ICACHECNF`), so
+  this likely changes nothing on a board started normally — it stops the speed depending on that.
+
+Why the board was three to four times slower than the counts: an instruction is not a cycle (the
+M4's loads and taken branches cost two to four, more on a flash cache miss), and each phase's
+maximum includes whatever interrupted it. `pump_max_us` is the evidence — one `send_nb` call, a few
+hundred instructions, reached 1903–6002 µs — and a burst's thirty-odd USB packets arrive while the
+loop drains, each a receive interrupt of up to 84 µs. That part is not the drain's own work and
+0.4 does not change it.
+
+Not changed in 0.4, deliberately: the drain budget (2 KB a pass, then a `state` frame), the 4 KB
+ring (growing it is margin, not a fix — 0.5 below), and every `cmd` in a burst is
+still applied — skipping a superseded one would be allowed (a lost `cmd` needs no retransmission)
+but would also skip its error answer, and a damaged line in a burst would no longer show as a
+refusal, which is the evidence `coproc.md` §6.2's rule relies on.
+
+**On the board (0.4, 4 KB ring)**, `bench --seconds 30` (1616 `cmd`s, PR #11): `refused` 0,
+`fast_cmds` 1616, `drain_max_us` 10915 → about 7300, `rx_ring_peak` 3899 → 3264 — no loss, and the
+drain pass shorter, but not by the 2.4 times the instruction counts promise: a pass also pays for
+the USB receive interrupts that land during it (`coproc.md` §6.4). That time is what fills the
+ring now, and parsing no longer is.
+
+**0.5: the receive ring is 8 KB** (`coproc::RX_RING_BYTES` in `core/coproc_config.h`; RAM 64824 →
+68920 bytes, 26%). This is margin, not a fix: the peak should stay near 0.4's 3264 bytes, and
+what changed is how far a stall or a burst can go before `rx_ring_full` counts. The drain budget
+stays 2 KB a pass: it bounds how long one pass delays the next `state` frame and the watchdog's
+tick, which does not depend on the ring's size, and a backlog the ring holds is read over the
+following passes anyway. 0.5 is cross-compiled and host-tested (`test_byte_ring` runs a ring of
+the sketch's size: across its wrap, full, and one writer against one reader).
+
+**0.5 on the board** (2026-12-01, PR #11): `check` passed; `robotd` for 30 s and three restarts,
+no refusal. `bench --seconds 30`, three runs, each on a freshly booted board:
+
+| run | `rx_ring_peak` | `drain_max_us` | `tick_max_us` | `pump_max_us` | `gap_max_us` | `loop_max_us` | refused |
+|---|---|---|---|---|---|---|---|
+| 1 | 1920 | 7802 | 3034 | 1138 | 1515 | 9262 | 0 |
+| 2 | 1940 | 3219 | 6993 | 4368 | 84 | 7099 | 0 |
+| 3 | 1848 | 7235 | 2918 | 1144 | 1145 | 9272 | 0 |
+
+The ring's peak is one `stress` burst (~1900 bytes), about a quarter of 8 KB. **The peaks and
+maxima in `link` count from boot**, so a `bench` run right after `check` includes the checker's
+traffic: that is where 0.5's single-run 2107, and probably 0.4's 3264 and 0.3's 3899, came from.
+To compare builds, reboot (re-upload, or unplug the board's own USB) before each `bench`. The
+per-phase maxima vary two- to three-fold between runs, so one run says little about them.
+
+**To check a later build**, as in the final state above: `check` (hello's `firmware` reads
+`microduck-coproc/0.5 usbfix`), then `bench --seconds 30` — want `refused 0`, `rx_ring_full` 0,
+`fast_cmds` equal to `sent`, `rx_size_fixed` above 0, and `rx_ring_peak` near one burst, ~1900 bytes, on a fresh boot (a larger
+peak is not a regression unless it comes with `rx_ring_full`) — then `robotd` for 30 s and three
+restarts: no `refused a request`, and `stats` with `garbled` 0, `errors` 0 and `fast_cmds` equal
+to `lines` less the `hello`s (one per connection, `stats`'s own included). If the ring fills
+further, what fills it is time outside the drain (`pump_max_us`, `gap_max_us`, the receive
+interrupts during a pass), and that is the next thing to find.
 
 ### The Arduino IDE instead
 
@@ -610,9 +703,11 @@ That is what turns steps 3, 5 and 6 into checked instructions.
   real joint limits (the core clamps to ±π until then), currents, voltage, temperatures and error
   bits.
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
-- **Receive headroom.** Under `bench` the 4 KB input ring peaked at 3835 bytes and one loop pass
-  spent up to 12 ms draining it. No loss, and `robotd` sends far less, but find what makes a drain
-  pass that slow before the real drivers add their own time to the loop.
+- **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),
+  no loss (see [Receive headroom](#receive-headroom-04-and-05)). The drain, `tick` and `pump`
+  maxima still reach 3–8 ms in a pass and vary run to run, mostly USB interrupt time; look at it
+  again once the real drivers add their own time to the loop, with `robotd`'s traffic rather than
+  `bench`'s.
 - **A host that stops reading**: the sketch never waits on USB output (`send_nb`, a queue that
   drops whole lines), so a host that holds the port open but stops reading should not block the
   loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,

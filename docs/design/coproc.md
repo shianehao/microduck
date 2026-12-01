@@ -152,11 +152,15 @@ Other members — a firmware version, a board name — may be added and are igno
 reading what the link has been through, since the board's only port is this one: `rx_bytes`,
 `lines`, `garbled`, `overlong`, `partial` (half lines dropped when a new host opened the port),
 `errors`, `frames`, `out_overflow`, `rx_peak` (most bytes ever waiting in the USB driver's
-receive buffer), `rx_ring_peak` and `rx_ring_full` (the firmware's own receive ring: most bytes
-waiting, times it was full), `tx_dropped` (lines dropped because the host was not draining),
-`loop_max_us` with its parts `drain_max_us`, `tick_max_us`, `pump_max_us`, plus `gap_max_us`
-(between loop passes) and `rx_isr_max_us` (the receive interrupt), `rx_size_fixed` (packets whose
-length the USB driver misreported and the firmware corrected, §6.2), and `connects`. The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
+receive buffer), `rx_ring_peak` and `rx_ring_full` (the firmware's own receive ring, 8 KB since
+firmware 0.5 and 4 KB before: most bytes waiting, times it was full), `tx_dropped` (lines dropped
+because the host was not draining), `loop_max_us` with its parts `drain_max_us`, `tick_max_us`,
+`pump_max_us`, plus `gap_max_us` (between loop passes) and `rx_isr_max_us` (the receive
+interrupt), `rx_size_fixed` (packets whose length the USB driver misreported and the firmware
+corrected, §6.2), `connects`, and `fast_cmds`
+(`cmd`s read by the firmware's in-place scanner rather than its general JSON parser — every
+`cmd` the host sends should be one; the scanner hands any other line to the parser, so a line's
+answer does not depend on which read it). The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
@@ -395,6 +399,50 @@ torque off (`robotd` before `robot init`).
 The decision is `coproc-firmware/core/status_led.h`, tested on the host; the sketch maps it to pins
 and writes a pin only when it changes. The orange LED is D13, also SPI's SCK: an SPI device on the
 board would take it over.
+
+### 6.4 Reading `cmd` lines: the scanner, and what was measured against it
+
+A `cmd` is the line the firmware reads 50 times a second, so its cost decides how much input the
+loop can absorb in a burst. The firmware reads the host's `cmd` shape in place
+(`coproc-firmware/core/cmd_scan.h`), with ArduinoJson's own number parser, and hands any other line
+— or any `cmd` it does not recognise or that is damaged — to ArduinoJson. So a line's answer does
+not depend on which path read it; the host tests feed the same normal, odd and damaged lines to
+both and require identical answers, `applied`, watchdog and bus traffic. `link.fast_cmds`
+(§3.2.1) counts the lines the scanner took.
+
+Instructions per line on a Cortex-M4F (qemu, the board's flags, 2026-12-01), the decode step only:
+
+| parser | 383-byte `cmd` | 195-byte `cmd` |
+|---|---|---|
+| the scanner (firmware 0.4) | 15.9k | 10.3k |
+| ArduinoJson 7.4.2, as 0.3 used it | 30.1k | 22.5k |
+| mjson (cesanta, `696969c`), `mjson_find` + `mjson_next` | 2,370k | 641k |
+| mjson, one `mjson()` pass with a callback, its fastest use | 547k | 141k |
+| the same, with mjson's `double` changed to `float` | 23k | 18k |
+
+**mjson is not used**, for three reasons:
+
+- **Speed.** It parses every number in `double`, which is software on the M4F (about 12k
+  instructions for one 19-digit target), re-reads the line for each lookup, and `mjson_next`
+  re-tokenises an array from its start on every call. Even a `float` build in its fastest use
+  loses to the scanner.
+- **Damaged lines.** `mjson_find` returns the same result for "member absent" and "line does not
+  parse", and it stops at the member it finds. A `cmd` cut after `targets` would be applied, and
+  one cut inside `targets` would be taken as having none and would still feed the watchdog. Today
+  both are refused with -32700, which is what §6.2's check counts on. Closing that gap needs a full
+  validation pass, which alone costs 3–11 times the scanner's whole decode.
+- **No saving.** ArduinoJson still writes `state` and reads `hello` and `reboot`, so mjson would be
+  added code, not a replacement. Its `double` `id` also cannot carry a u64 exactly.
+
+On the board, 0.4 against 0.3 under `coproc_tool.py bench` (30 s, 1616 `cmd`s, PR #11): 0 refused,
+`fast_cmds` 1616, the longest drain pass 10.9 → 7.3 ms, the receive ring's peak 3899 → 3264 bytes
+(of the 4 KB ring both had; both runs followed `check` without a reboot, and `link`'s peaks count
+from boot, so they include the checker's traffic — on a fresh boot, 0.5's peak is one burst,
+~1900 bytes). Not the full 2.4 times the instruction counts promise, because a drain
+pass also pays for the USB interrupts that land during it. That time, not parsing, is what fills
+the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's per-pass budget stays
+2 KB, since it bounds how long a pass delays the watchdog's tick (`coproc-firmware/README.md`,
+"Receive headroom").
 
 ## 7. Not covered yet
 
