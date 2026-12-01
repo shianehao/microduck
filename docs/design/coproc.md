@@ -156,7 +156,10 @@ receive buffer), `rx_ring_peak` and `rx_ring_full` (the firmware's own receive r
 waiting, times it was full), `tx_dropped` (lines dropped because the host was not draining),
 `loop_max_us` with its parts `drain_max_us`, `tick_max_us`, `pump_max_us`, plus `gap_max_us`
 (between loop passes) and `rx_isr_max_us` (the receive interrupt), `rx_size_fixed` (packets whose
-length the USB driver misreported and the firmware corrected, §6.2), and `connects`. The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
+length the USB driver misreported and the firmware corrected, §6.2), `connects`, and `fast_cmds`
+(`cmd`s read by the firmware's in-place scanner rather than its general JSON parser — every
+`cmd` the host sends should be one; the scanner hands any other line to the parser, so a line's
+answer does not depend on which read it). The host ignores both; `coproc_tool.py stats` prints `link`. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.

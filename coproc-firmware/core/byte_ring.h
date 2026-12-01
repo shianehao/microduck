@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <atomic>
 
@@ -29,7 +30,10 @@ class ByteRing {
     uint32_t tail = tail_.load(std::memory_order_acquire);
     size_t room = N - static_cast<size_t>(head - tail);
     if (len > room) len = room;
-    for (size_t i = 0; i < len; ++i) buf_[(head + i) & (N - 1)] = data[i];
+    size_t at = head & (N - 1);
+    size_t first = len < N - at ? len : N - at;
+    memcpy(buf_ + at, data, first);
+    memcpy(buf_, data + first, len - first);
     // Release: the bytes are in place before the reader can see the new head.
     head_.store(head + static_cast<uint32_t>(len), std::memory_order_release);
     return len;
@@ -41,7 +45,10 @@ class ByteRing {
     uint32_t head = head_.load(std::memory_order_acquire);
     size_t n = static_cast<size_t>(head - tail);
     if (n > max) n = max;
-    for (size_t i = 0; i < n; ++i) out[i] = buf_[(tail + i) & (N - 1)];
+    size_t at = tail & (N - 1);
+    size_t first = n < N - at ? n : N - at;
+    memcpy(out, buf_ + at, first);
+    memcpy(out + first, buf_, n - first);
     // Release: the bytes are copied out before the writer can reuse their room.
     tail_.store(tail + static_cast<uint32_t>(n), std::memory_order_release);
     return n;

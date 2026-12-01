@@ -65,7 +65,7 @@ extern "C" {
 }
 
 // "usbfix": the received-length fix of coproc.md §6.2 is in this build (every build has it).
-#define COPROC_FIRMWARE "microduck-coproc/0.3 usbfix"
+#define COPROC_FIRMWARE "microduck-coproc/0.4 usbfix"
 
 namespace {
 
@@ -327,6 +327,11 @@ void drainInput() {
 }  // namespace
 
 void setup() {
+  // The flash's instruction cache. The bootloader the core ships (bootloaders/nano33ble) turns it
+  // on before it starts the sketch, but mbed's own start-up (SystemInit) never does, so a sketch
+  // started by anything else would run every instruction from uncached flash. Setting it here
+  // makes the speed the sketch is measured at (`link.*_max_us`) not depend on how it was started.
+  NRF_NVMC->ICACHECNF = NVMC_ICACHECNF_CACHEEN_Msk;
   leds.begin();
   attachFirst();
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on

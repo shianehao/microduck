@@ -18,19 +18,25 @@ TEST(the_arena_is_empty_between_lines) {
 }
 
 // The worst real traffic — a full-precision cmd answered with an error, a full state — leaves
-// margin in the arena on this build. The board's 32-bit slots are half the size, so a margin here
-// is a larger one there.
+// margin in the arena on this build, read by ArduinoJson as any cmd the in-place scanner hands on
+// would be. The board's 32-bit slots are half the size, so a margin here is a larger one there.
 TEST(the_worst_traffic_leaves_room_in_the_arena) {
-  auto r = make();
-  std::string s = "{\"id\":18446744073709551615,\"method\":\"cmd\",\"params\":{\"targets\":[";
-  for (size_t i = 0; i < coproc::NUM_JOINTS; ++i) s += (i ? "," : "") + std::string("-4.1234567890123457");
-  s += "],\"kp\":65535,\"torque\":true,\"pwm\":5000}}";
-  r->send(s);  // clamped, so it is answered too
-  r->advance(2000);
-  size_t hw = r->core.arena().highWater();
-  std::printf("    arena high water: %zu of %zu bytes\n", hw, r->core.arena().capacity());
-  CHECK(hw * 4 < r->core.arena().capacity() * 3);
-  CHECK_EQ(r->core.arena().failures(), uint32_t(0));
+  for (bool scanner : {true, false}) {
+    coproc::Config config;
+    config.fastCmd = scanner;
+    auto r = make(config);
+    std::string s = "{\"id\":18446744073709551615,\"method\":\"cmd\",\"params\":{\"targets\":[";
+    for (size_t i = 0; i < coproc::NUM_JOINTS; ++i) s += (i ? "," : "") + std::string("-4.1234567890123457");
+    s += "],\"kp\":65535,\"torque\":true,\"pwm\":5000}}";
+    r->send(s);  // clamped, so it is answered too
+    r->advance(2000);
+    size_t hw = r->core.arena().highWater();
+    std::printf("    arena high water (%s): %zu of %zu bytes\n", scanner ? "scanner" : "ArduinoJson", hw,
+                r->core.arena().capacity());
+    CHECK(hw * 4 < r->core.arena().capacity() * 3);
+    CHECK_EQ(r->core.arena().failures(), uint32_t(0));
+    CHECK_EQ(r->core.counters().fastCmds, uint32_t(scanner ? 1 : 0));
+  }
 }
 
 // A line built to exhaust the arena (hundreds of tiny values within MAX_LINE) is refused as a

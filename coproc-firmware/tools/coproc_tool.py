@@ -849,6 +849,8 @@ def run_bench(args) -> int:
         "refused": len(errors),
         "garbled": d("garbled"),
         "rx_size_fixed": d("rx_size_fixed"),
+        # The cmds the firmware read with its in-place scanner; every stress cmd should be one.
+        "fast_cmds": d("fast_cmds"),
         "rx_peak": after.get("rx_peak"),
         "rx_ring_peak": after.get("rx_ring_peak"),
         "rx_ring_full": d("rx_ring_full"),

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace coproc {
 
@@ -16,32 +17,53 @@ class LineFramer {
  public:
   enum class Event : uint8_t { None, Line, Overlong };
 
-  // Feed one byte. On `Line`, `line()` and `length()` describe the line until the next push.
-  // `Overlong` is reported once, at the newline that ends the discarded line.
-  Event push(uint8_t byte) {
+  // Feed bytes up to and including the first newline among them; returns how many were taken
+  // (all of them when there is no newline). `event` is what the last byte taken completed: on
+  // `Line`, `line()` and `length()` describe the line until the next feed. `Overlong` is reported
+  // once, at the newline that ends the discarded line.
+  //
+  // The newline is found with memchr and the line copied with memcpy: on the board a byte-at-a-time
+  // loop cost some twenty instructions a byte, a fifth of a `cmd`'s handling (README, "Receive
+  // headroom").
+  size_t feed(const uint8_t* data, size_t len, Event& event) {
+    event = Event::None;
+    if (len == 0) return 0;
     if (complete_) {
       len_ = 0;
       complete_ = false;
     }
-    if (byte == '\n') {
-      if (discarding_) {
+    const void* nl = memchr(data, '\n', len);
+    size_t body = nl ? static_cast<size_t>(static_cast<const uint8_t*>(nl) - data) : len;
+    size_t taken = nl ? body + 1 : len;
+    if (!discarding_ && body > N - len_) {
+      // The line outgrows the buffer: from here it is discarded whole.
+      discarding_ = true;
+    }
+    if (discarding_) {
+      if (nl) {
         discarding_ = false;
         len_ = 0;
         ++overlong_;
-        return Event::Overlong;
+        event = Event::Overlong;
       }
+      return taken;
+    }
+    memcpy(buf_ + len_, data, body);
+    len_ += body;
+    if (nl) {
       if (len_ > 0 && buf_[len_ - 1] == '\r') --len_;
       buf_[len_] = '\0';
       complete_ = true;
-      return Event::Line;
+      event = Event::Line;
     }
-    if (discarding_) return Event::None;
-    if (len_ >= N) {
-      discarding_ = true;
-      return Event::None;
-    }
-    buf_[len_++] = static_cast<char>(byte);
-    return Event::None;
+    return taken;
+  }
+
+  // Feed one byte.
+  Event push(uint8_t byte) {
+    Event event;
+    feed(&byte, 1, event);
+    return event;
   }
 
   // Forget any line in progress: the bytes that follow start a new stream (a new host opened the
