@@ -592,11 +592,26 @@ what changed is how far a stall or a burst can go before `rx_ring_full` counts. 
 stays 2 KB a pass: it bounds how long one pass delays the next `state` frame and the watchdog's
 tick, which does not depend on the ring's size, and a backlog the ring holds is read over the
 following passes anyway. 0.5 is cross-compiled and host-tested (`test_byte_ring` runs a ring of
-the sketch's size: across its wrap, full, and one writer against one reader), **not yet flashed**.
+the sketch's size: across its wrap, full, and one writer against one reader).
 
-**To confirm on the board**, as in the final state above: `check` (hello's `firmware` reads
+**0.5 on the board** (2026-12-01, PR #11): `check` passed; `robotd` for 30 s and three restarts,
+no refusal. `bench --seconds 30`, three runs, each on a freshly booted board:
+
+| run | `rx_ring_peak` | `drain_max_us` | `tick_max_us` | `pump_max_us` | `gap_max_us` | `loop_max_us` | refused |
+|---|---|---|---|---|---|---|---|
+| 1 | 1920 | 7802 | 3034 | 1138 | 1515 | 9262 | 0 |
+| 2 | 1940 | 3219 | 6993 | 4368 | 84 | 7099 | 0 |
+| 3 | 1848 | 7235 | 2918 | 1144 | 1145 | 9272 | 0 |
+
+The ring's peak is one `stress` burst (~1900 bytes), about a quarter of 8 KB. **The peaks and
+maxima in `link` count from boot**, so a `bench` run right after `check` includes the checker's
+traffic: that is where 0.5's single-run 2107, and probably 0.4's 3264 and 0.3's 3899, came from.
+To compare builds, reboot (re-upload, or unplug the board's own USB) before each `bench`. The
+per-phase maxima vary two- to three-fold between runs, so one run says little about them.
+
+**To check a later build**, as in the final state above: `check` (hello's `firmware` reads
 `microduck-coproc/0.5 usbfix`), then `bench --seconds 30` — want `refused 0`, `rx_ring_full` 0,
-`fast_cmds` equal to `sent`, `rx_size_fixed` above 0, and `rx_ring_peak` near 0.4's 3264 (a larger
+`fast_cmds` equal to `sent`, `rx_size_fixed` above 0, and `rx_ring_peak` near one burst, ~1900 bytes, on a fresh boot (a larger
 peak is not a regression unless it comes with `rx_ring_full`) — then `robotd` for 30 s and three
 restarts: no `refused a request`, and `stats` with `garbled` 0, `errors` 0 and `fast_cmds` equal
 to `lines` less the `hello`s (one per connection, `stats`'s own included). If the ring fills
@@ -688,13 +703,11 @@ That is what turns steps 3, 5 and 6 into checked instructions.
   real joint limits (the core clamps to ±π until then), currents, voltage, temperatures and error
   bits.
 - **The BMI270 and the fusion**, a `coproc::Imu` in the trunk frame, with an honest `ready`.
-- **Receive headroom: flash 0.5 and bench it.** 0.4 was benched (4 KB ring peaked at 3264 bytes,
-  down from 3899; drain pass 7.3 ms, down from 10.9; no loss). 0.5 doubles the ring to 8 KB as
-  margin (see [Receive headroom](#receive-headroom-04-and-05)); it is cross-compiled and
-  host-tested, **not yet flashed**. Confirm the targets there. What remains in a drain pass is
-  mostly USB interrupt time, so if the ring fills, look at the time outside the drain
-  (`pump_max_us` reached 6 ms on one `send_nb`) before the real drivers add their own time to the
-  loop.
+- **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),
+  no loss (see [Receive headroom](#receive-headroom-04-and-05)). The drain, `tick` and `pump`
+  maxima still reach 3–8 ms in a pass and vary run to run, mostly USB interrupt time; look at it
+  again once the real drivers add their own time to the loop, with `robotd`'s traffic rather than
+  `bench`'s.
 - **A host that stops reading**: the sketch never waits on USB output (`send_nb`, a queue that
   drops whole lines), so a host that holds the port open but stops reading should not block the
   loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,

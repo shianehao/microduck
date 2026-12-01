@@ -436,7 +436,9 @@ Instructions per line on a Cortex-M4F (qemu, the board's flags, 2026-12-01), the
 
 On the board, 0.4 against 0.3 under `coproc_tool.py bench` (30 s, 1616 `cmd`s, PR #11): 0 refused,
 `fast_cmds` 1616, the longest drain pass 10.9 → 7.3 ms, the receive ring's peak 3899 → 3264 bytes
-(of the 4 KB ring both had). Not the full 2.4 times the instruction counts promise, because a drain
+(of the 4 KB ring both had; both runs followed `check` without a reboot, and `link`'s peaks count
+from boot, so they include the checker's traffic — on a fresh boot, 0.5's peak is one burst,
+~1900 bytes). Not the full 2.4 times the instruction counts promise, because a drain
 pass also pays for the USB interrupts that land during it. That time, not parsing, is what fills
 the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's per-pass budget stays
 2 KB, since it bounds how long a pass delays the watchdog's tick (`coproc-firmware/README.md`,
