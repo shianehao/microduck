@@ -3,7 +3,7 @@
 Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
 `bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1;
 firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: the bus driver's
-diagnosis of lost answers, §6.5)
+diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -521,7 +521,7 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
 `feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
 per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
-core (`test/test_feetech_bus.cpp`) and **has not yet run on a servo**. The sketch selects it with
+core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, none has had torque**. The sketch selects it with
 `COPROC_BUS_FEETECH=1`, off by default.
 
 **Sources.** The register map was checked against the replica repository
@@ -630,29 +630,69 @@ the README's bench step 3 has the recipe.
   answer; `deadline_us` is what the read allowed. The board stamps received bytes in hardware (next
   item), so these are the servo's times whatever the loop was doing; without stamps (the host's
   simulator can do either) they are the poll's.
-- *What the board's receive path dropped.* mbed's serial driver (core 4.6.0's precompiled
-  `serial_api.o`, disassembled) receives a byte at a time by EasyDMA: its UARTE interrupt, at
-  priority 0, moves each byte into a 32-byte FIFO and pends SWI0, at priority 7, which runs the
-  sketch's callback. A byte is lost without a trace when the UARTE interrupt is held off past the
-  next byte (10 µs; USBDevice's lock disables interrupts), or SWI0 past a full FIFO (320 µs). mbed
-  neither enables the ERROR interrupt nor reads or clears ERRORSRC, so the sketch reads and clears it
-  itself — `uart_overrun`, `uart_framing`, `uart_break`, each counted once per look that finds the
-  flag — but neither loss sets a flag. So the sketch also counts what the UART received, in
-  hardware: PPI routes every RXDRDY to TIMER4 counting (`uart_rx_bytes`) and to a capture of TIMER3,
-  a free-running 1 MHz clock that is also the port's `micros()`; a one-shot PPI channel stamps the
-  first byte after each flush. `rx_bytes` is what the callback took and `rx_overflow` what the
-  sketch's 1 KB ring refused. `uart_rx_bytes − rx_bytes` beyond the 32 a FIFO can hold is loss
-  inside mbed's driver. `COPROC_FEETECH_UART_PROBE=0` leaves TIMER3, TIMER4 and the PPI alone and
-  drops the `uart_*` members.
+- *What the board's receive path dropped.* `rx_bytes` is what the port took from the UART and
+  `rx_overflow` what its ring could not hold. When the port counts in hardware, `uart_rx_bytes` is
+  every byte the UART received — PPI routes each RXDRDY to TIMER4 counting and to a capture of
+  TIMER3, a free-running 1 MHz clock that is also the port's `micros()`; a one-shot PPI channel
+  stamps the first byte after each flush — and `uart_overrun`, `uart_framing`, `uart_break` are the
+  UART's own error flags (ERRORSRC, read and cleared by the sketch, each counted once per look that
+  finds it). `uart_rx_bytes − rx_bytes` is loss on the board: 0 on 0.12's receive path (below);
+  through mbed's driver (a `mbedrx` build), beyond the 32 bytes its FIFO can hold.
+  `COPROC_FEETECH_UART_PROBE=0` drops the stamps and the `uart_*` members.
 - *Knobs* for the experiment, defaults unchanged: `COPROC_FEETECH_DEADLINE_MARGIN_US` (1000),
   `COPROC_FEETECH_REPLY_SLACK_US` (100), `COPROC_FEETECH_CYCLE_US` (10000).
 
-The fixes are not built yet. Loss on the board's side means a receive path that does not depend on
-interrupt latency: the UARTE driven directly with EasyDMA into a large buffer (RXD.MAXCNT of a
-few hundred bytes, double-buffered on RXSTARTED, the byte count from RXD.AMOUNT or the TIMER4 count
-above), replacing `UnbufferedSerial` for receive — about 150 lines of the sketch. Late answers mean
-a longer deadline, measured: the margin or the per-answer slack set from `first_us_max`, a line of
-`FeetechOptions`.
+**What the bench found** (firmware 0.11, one HD-1910, ID 12, 2022 reads in 20 s, PR #17): (a), loss
+on the board. The UART received every byte — `uart_rx_bytes` exactly 21 a read, no error flag —
+and 1.7–2.4 % of them never reached the port (`uart_rx_bytes − rx_bytes` 714–999 a run, the ring
+never full), so about half the reads lost a byte: `replies` 43–51 %, `bad_short` the bulk of
+`bad_frames`, about 10k `junk_bytes` a run as the parser hunted for the next header. Not late:
+`late_bytes` 0, the first answer byte 17–66 µs after the request and the last in by 220–268 µs,
+against a deadline of 1.25 ms; a 5 ms margin changed nothing. Idle and `--stream` lost alike.
+
+**The board's receive path: mbed's serial driver drops bytes at 1 Mbps.** In core 4.6.0's
+precompiled `serial_api.o` (libmbed.a, disassembled; offsets are within each function's section):
+
+- `nordic_nrf5_uart_configure_rx` sets the ENDRX→STARTRX short (+0x3e, SHORTS |= 0x20), RXD.PTR to
+  the first of two one-byte buffers (+0x4e) and RXD.MAXCNT to 1 (+0x54): one EasyDMA transfer per
+  byte, restarted by the hardware at once, on whatever RXD.PTR then holds.
+- `nordic_nrf5_uart_event_handler`, the UARTE interrupt at priority 0, on ENDRX copies the one byte
+  from the buffer it expects into a 32-byte FIFO and pends SWI0 (+0xae..+0x116); on RXSTARTED it
+  points RXD.PTR at the other buffer (+0x78) — but only when ENDRX is not set again (+0x52: `ldr
+  r3, [r5, #0x110]; cbnz`).
+- So the handler must run within one byte of every byte: 10 µs at 1 Mbps. When it is later, the
+  transfer after the next starts on the buffer the next byte is in; each byte is written over the
+  last, and the handler reads one per ENDRX it finds, however many there were. A byte lost per
+  byte of delay, and no flag: the DMA always had a buffer, so the UART saw no overrun.
+- Priority 0 does not help against a critical section, and mbed takes them freely:
+  `USBDevice::lock` is `core_util_critical_section_enter` → `sd_nvic_critical_region_enter`,
+  `cpsid i`, held across every USB callback (the sketch's receive callback alone measured 68–77 µs,
+  `rx_isr_max_us`). USB is busy whether a host sends or not — the board streams `state` at 100 Hz —
+  which is why idle lost as much as `--stream`. (The SWI0 FIFO, the other place a byte could go,
+  never filled: the ring and the callback kept up.)
+
+**The fix** (firmware 0.12, `COPROC_FEETECH_RX_DMA`, on by default; the sketch's `Serial1Port`).
+The sketch drives the UARTE (UARTE1, Serial1's pins) itself and mbed's serial driver is never
+constructed, so its interrupt is never installed or enabled. Reception is EasyDMA into a 1 KB ring
+that needs no software in time: RXD.PTR is the ring's start and RXD.MAXCNT its size, with the
+ENDRX→STARTRX short, and RXD.PTR is never changed — a full ring starts over at its start by itself,
+the bytes that arrive in that moment waiting in the UART's FIFO. No interrupt at all. The write
+position is the hardware count above (TIMER4, from RXDRDY by PPI; necessary now, not only a
+probe): `read()` copies from where it last read up to the count, holding back the newest byte for
+2 µs because RXDRDY may come before the byte's write to RAM. A lag past 1024 bytes is skipped and
+counted as `rx_overflow` (the line carries at most 315 bytes of answers a read and the loop reads
+every pass, so it is not expected); an error flag makes the next flush — the start of a read, the
+line quiet — restart reception and the count together. Transmit is EasyDMA from a RAM copy, one
+STARTTX a packet, blocking until ENDTX: the same 10 µs a byte the driver already budgets, without
+mbed's two interrupts per byte. Resources: UARTE1, TIMER3, TIMER4, one PPI channel, and a second
+channel and a group for the first-byte stamp with `COPROC_FEETECH_UART_PROBE` (the default).
+`COPROC_FEETECH_RX_DMA=0` builds mbed's path back, marked ` mbedrx` in hello's `firmware`, for an
+A/B on the bench only. **Pending the bench**: on 0.12, `replies` = `cycles`, `uart_rx_bytes` =
+`rx_bytes`, and `bad_frames`, `junk_bytes`, `cut` 0, idle and streaming (the README's step 3).
+
+**The rule.** A receive path for the bus must not depend on interrupt latency: on this board a
+critical section of tens of microseconds is normal, and at 1 Mbps a byte is 10 µs. `uart_rx_bytes −
+rx_bytes` is the check, and it must stay 0.
 
 **Reboot.** `reboot` queues a torque-off for that servo then REBOOT 0x08 (no answer; ~800 ms; the
 manual asks for torque off first) and returns `Ok`; another reboot is `Busy` (code 2) until the
@@ -669,8 +709,8 @@ but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, 
 
 **Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
 between the board's UART and the bus and whether it echoes; the speed and current units; the
-direction table; whether a missing servo in a sync read delays the ones after it; the receive
-interrupt's cost per byte at 1 Mbps, and whether the board loses answer bytes (above); whether mode 4 honours the torque limit; the gain scale.
+direction table; whether a missing servo in a sync read delays the ones after it; whether the board's
+own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit; the gain scale.
 
 ### 6.6 The BMI270 and the fusion
 

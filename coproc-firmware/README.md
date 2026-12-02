@@ -92,7 +92,7 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.11 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.12 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 
 The checker plays the host against any co-processor — either fake now, the board later — and
@@ -344,9 +344,12 @@ Sketch uses 132840 bytes (13%) of program storage space. Maximum is 983040 bytes
 Global variables use 71744 bytes (27%) of dynamic memory, leaving 190400 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.11 usbfix`, fake servos and the BMI270, in the container on
+(That is `microduck-coproc/0.12 usbfix`, fake servos and the BMI270, in the container on
 2026-12-02. With `--define COPROC_IMU_BMI270=0` it is 107640 and 69944; with
-`--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 137936 and 74248. 0.11's
+`--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 138144 and 74224, and with
+`--define COPROC_FEETECH_RX_DMA=0` added, mbed's receive path as in 0.11, 137944 and 74248. 0.12's
+own receive path changed only the Feetech build: 208 bytes more flash than 0.11's 137936, 24 bytes
+less RAM. 0.11's
 bus diagnosis (coproc.md §6.5) cost 872 bytes of flash in the plain build and 2448 in the Feetech
 one; RAM grew by 1 KB in every build for the longer output line (`MAX_OUT_LINE` 3072), by 1.2 KB in
 all in the Feetech one. 0.10 was 131968 and 70720; with `--define COPROC_IMU_BMI270=0` (`… usbfix fakeimu`) 106832 and 68920; with
@@ -820,7 +823,8 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
 | `COPROC_FEETECH_DEADLINE_MARGIN_US` | 1000 | added once to a read's deadline (bench experiment, below) |
 | `COPROC_FEETECH_REPLY_SLACK_US` | 100 | per answer, beyond its 21 bytes, in a read's deadline |
 | `COPROC_FEETECH_CYCLE_US` | 10000 | a read starts at most this often |
-| `COPROC_FEETECH_UART_PROBE` | 1 | count and time received bytes in hardware (TIMER3, TIMER4, PPI; coproc.md §6.5) |
+| `COPROC_FEETECH_UART_PROBE` | 1 | report what the UART received (`uart_*`) and stamp answers in hardware (coproc.md §6.5) |
+| `COPROC_FEETECH_RX_DMA` | 1 | the board's own receive path, EasyDMA into a ring (0.12, coproc.md §6.5); 0: mbed's serial driver, which loses bytes — for an A/B only, marked `mbedrx` |
 
 hello's `firmware` ends in ` feetech-ro` (read-only) or ` feetech`; `coproc_tool.py stats` prints
 the driver's counters as `bus` (coproc.md §3.2.1). In the IDE, edit the `#define`s at the top of
@@ -889,7 +893,7 @@ torque, has not been done, and needs the owner's go-ahead**, given at the bench 
    | `late_bytes`, `late_packets` | 0 | grow; `late_packets` near the timeouts |
    | `late_us_max`, `first_us_max` | as on a good line | beyond `deadline_us` (about 1310 for one servo) |
    | `bad_short`/`bad_long` | the bulk of `bad_frames` (a lost ID or LEN byte) | 0 |
-   | idle vs `--stream` | worse when streaming (USB holds interrupts off) | the same |
+   | idle vs `--stream` | about the same (USB is busy either way: the board streams `state`) | the same |
 
    `first_us_min..max` and `done_us_*` are the servo's return delay as the UART saw it, stamped in
    hardware — the PC's tools never showed it. If it points to (b), confirm by rebuilding with room
@@ -900,10 +904,43 @@ torque, has not been done, and needs the owner's go-ahead**, given at the bench 
      --define COPROC_FEETECH_DEADLINE_MARGIN_US=5000
    ```
    (`0x1000` is joint 12, ID 12, the first bench's servo.) If it points to (a), the same rebuild
-   changes nothing, and the `--stream` run is the worse one.
+   changes nothing.
+
+   **What 0.11 found, and 0.12's fix** (coproc.md §6.5 owns both). It was (a): the UART received
+   every byte (`uart_rx_bytes` = 21 × `cycles`, no error flag) and 1.7–2.4 % of them were lost
+   inside mbed's serial driver, idle and streaming alike, so about half the reads lost a byte;
+   `late_bytes` 0, every answer in by 268 µs, and the 5 ms margin changed nothing. mbed's driver
+   needs its interrupt within 10 µs of every byte and the board's critical sections are longer.
+   Firmware 0.12 receives by EasyDMA into a ring the hardware refills by itself
+   (`COPROC_FEETECH_RX_DMA`, on by default). **To confirm on the bench** (not yet done), build and
+   upload 0.12, then the same two runs:
+   ```sh
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20 --stream
+   ```
+   Want `firmware` `microduck-coproc/0.12 usbfix feetech-ro`, and over each run: `replies` =
+   `cycles` (about 2020), `timeouts`, `cut`, `bad_frames`, `junk_bytes`, `bad_checksum` 0,
+   `uart_rx_bytes` = `rx_bytes` = 21 × `cycles` (± the one read in flight), `rx_overflow` 0, the
+   `uart_*` errors 0, `stale` 0, and `points to: every read answered`. `first_us_*` and `done_us_*`
+   as before (about 17–66 and 220–268). For the A/B, the old path in the same session:
+   ```sh
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-mbedrx \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000 \
+     --define COPROC_FEETECH_RX_DMA=0
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-mbedrx
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20
+   ```
+   Want `firmware` `… feetech-ro mbedrx` and 0.11's numbers back (`replies` about half of `cycles`,
+   `uart_rx_bytes − rx_bytes` in the hundreds); then upload the 0.12 build again. If 0.12 still
+   loses answers with `uart_rx_bytes` = `rx_bytes`, the bytes are lost before the UART (the line,
+   the adapter): a scope.
    `uart_framing` or `uart_break` above 0 point at the signal instead (levels, the adapter's
-   direction switching): a scope. With `--define COPROC_FEETECH_UART_PROBE=0` (if the hardware
-   counting is ever in doubt) the `uart_*` members are absent and timing falls back to the loop's.
+   direction switching): a scope. With `--define COPROC_FEETECH_UART_PROBE=0` the `uart_*` members
+   are absent and timing falls back to the loop's (0.12's receive path still counts in hardware: it
+   needs the count to know where the DMA has written).
 4. **Read it by hand, still read-only** (done). `python3 coproc-firmware/tools/coproc_tool.py watch
    --port $P --joint 3` listens and sends nothing. Turn the horn by hand:
    - the angle should change smoothly, 0 at the commissioned zero, about ±1.57 at a quarter turn —
@@ -1050,8 +1087,9 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-fakeimu --
 
 It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the Feetech driver with
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
-`usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `fakeimu` with the fake IMU — so
-`microduck-coproc/0.11 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+`usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `mbedrx` with its old receive
+path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU — so
+`microduck-coproc/0.12 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
 and `robotctl health` shows them as they were when `robotd` opened the port. The board's rotation
@@ -1070,7 +1108,7 @@ stays the fake, and nothing is wired but USB. Each step says what to look for; r
    arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P
    ```
-   Want `firmware` `microduck-coproc/0.11 usbfix` (0.10: `…/0.10 usbfix`; 0.9: `…/0.9 usbfix`; 0.8: `…/0.8 usbfix`; 0.7: `… usbfix bmi270`), `bus` with `driver` `fake` (0.9 on), and in `imu`: `state` `running`,
+   Want `firmware` `microduck-coproc/0.12 usbfix` (0.11: `…/0.11 usbfix`; 0.10: `…/0.10 usbfix`; 0.9: `…/0.9 usbfix`; 0.8: `…/0.8 usbfix`; 0.7: `… usbfix bmi270`), `bus` with `driver` `fake` (0.9 on), and in `imu`: `state` `running`,
    `init_failures` 0, `chip_id` 36 (0x24), `internal_status` 1, `i2c_errors` 0, `init_ms` about
    500, and — if the board lay still since it started — `ready` true with `ready_ms` about 1500.
    What else means:

@@ -554,7 +554,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.11 usbfix feetech-ro";  // the longest the sketch builds
+  config.firmware = "microduck-coproc/0.12 usbfix feetech-ro mbedrx";  // the longest the sketch builds
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();

@@ -853,12 +853,13 @@ def bus_diagnosis(b: dict) -> list[str]:
     lost = None
     if "uart_rx_bytes" in b and "rx_bytes" in b:
         lost = g("uart_rx_bytes") - g("rx_bytes")
-        lines.append(f"receive path: the UART received {g('uart_rx_bytes')} bytes, the port's interrupt "
-                     f"took {g('rx_bytes')} ({lost} lost in mbed's serial driver; up to 32 may "
-                     f"be in transit), ring overflow {g('rx_overflow')}; UART errors: overrun "
+        lines.append(f"receive path: the UART received {g('uart_rx_bytes')} bytes, the port took "
+                     f"{g('rx_bytes')} ({lost} lost on the board: 0 with the DMA ring, firmware "
+                     f"0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), "
+                     f"ring overflow {g('rx_overflow')}; UART errors: overrun "
                      f"{g('uart_overrun')}, framing {g('uart_framing')}, break {g('uart_break')}")
     elif "rx_bytes" in b:
-        lines.append(f"receive path: the port's interrupt took {g('rx_bytes')} bytes, ring overflow "
+        lines.append(f"receive path: the port took {g('rx_bytes')} bytes, ring overflow "
                      f"{g('rx_overflow')} (no hardware count: COPROC_FEETECH_UART_PROBE 0)")
     verdict = []
     if (lost is not None and lost > 32) or g("rx_overflow") > 0:
