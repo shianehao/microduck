@@ -9,11 +9,12 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 
 **Status: step 1, and both drivers written.** The protocol core is complete and tested on the
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
-host-tested on simulated servos but has **not yet run on a servo**; the BMI270 driver and fusion
+host-tested on simulated servos and has **read one servo** (2026-12-02, read-only: torque has
+never been enabled on a servo); the BMI270 driver and fusion
 (0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
 agrees with the accelerometer on every axis. Since 0.8 the default build runs **fake servos and
 the board's own BMI270**; `--define COPROC_IMU_BMI270=0` puts the fake IMU back. See [The Feetech
-HD-1910 bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo) and [The BMI270 and the
+HD-1910 bus](#the-feetech-hd-1910-bus-06-read-only-on-one-servo) and [The BMI270 and the
 fusion](#the-bmi270-and-the-fusion-on-by-default-since-08).
 
 ## Layout
@@ -784,7 +785,7 @@ The `arduino-cli` and core versions (`arduino-cli version`, `arduino-cli core li
 compile's last lines (flash and RAM use), any step that needed changing, and the checker's output.
 That is what turns steps 3, 5 and 6 into checked instructions.
 
-## The Feetech HD-1910 bus (0.6, not yet on a servo)
+## The Feetech HD-1910 bus (0.6, read-only on one servo)
 
 [`docs/design/coproc.md`](../docs/design/coproc.md) §6.5 owns the driver's decisions — where each
 register comes from, the gain mapping, the rule that only SRAM is written, the timing budget, the
@@ -799,7 +800,9 @@ budget, a silent servo (code 1), bad checksums, an echoing line, error bits, wri
 collide with answers and keep their order, read-only, a partial bus, reboot (Busy, then the gain and
 torque limit re-applied), and not one EPROM write. Since 0.11 also the diagnosis of lost answers
 (coproc.md §6.5): each bad-frame reason, answer timing from hardware stamps, late answers finished
-and counted, a byte lost mid-answer, and the timing knobs. **Nothing has run on a servo.**
+and counted, a byte lost mid-answer, and the timing knobs. **One servo has been read on the bench**
+(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)); **no servo has
+had torque.**
 
 **The build switch.** Off by default. In the sketch, or without editing it:
 
@@ -823,27 +826,34 @@ hello's `firmware` ends in ` feetech-ro` (read-only) or ` feetech`; `coproc_tool
 the driver's counters as `bus` (coproc.md §3.2.1). In the IDE, edit the `#define`s at the top of
 `coproc.ino`.
 
-**Wiring assumed — check before powering anything.** Serial1 is nRF52840 P1.03 (TX) and P1.10 (RX),
-the board's TX and RX pads, 3.3 V and **not 5 V tolerant**. The servo has one signal wire, so a
-stage that switches direction by itself sits between: the URT-2 if it offers its UART side to a
-microcontroller (the replica only ever used it as a USB adapter, CH343 → its `TTL-Bus` port; this
-is unverified), or a tri-state buffer as the official HAT has. Its logic side at 3.3 V (the URT-2's
-level switch). Grounds common. Servo power from a bench supply, not the board.
+**Wiring — check before powering anything.** Serial1 is nRF52840 P1.03 (TX) and P1.10 (RX), the
+board's TX and RX pads, 3.3 V and **not 5 V tolerant**. The servo has one signal wire, so a stage
+that switches direction by itself sits between: the URT-2 if it offers its UART side to a
+microcontroller, or a tri-state buffer as the official HAT has. Its logic side at 3.3 V (the
+URT-2's level switch). Grounds common. Servo power from a supply, not from the board.
 
-### Bringing up one servo (a plan for the bench)
+**The URT-2 does work that way (2026-12-02).** The replica only ever used the URT-2 as a USB
+adapter, CH343 → its `TTL-Bus` port; on the bench its UART header reaches the servo bus too, and a
+servo answered through it. The wiring as built is in [the bench record](#what-happened-on-the-bench-2026-12-02).
+
+### Bringing up one servo (steps 1–4 done on the bench)
 
 Each step says what it can move. **Steps 1–4 cannot move anything**: the build is read-only, so
-goals, torque on and gains never leave the board; at most torque *off* is sent. **Step 5 enables
-torque and needs the owner's go-ahead**, given at the bench for that step.
+goals, torque on and gains never leave the board; at most torque *off* is sent. **Steps 1–4 were
+done on 2026-12-02, on ID 12 and at 5 V; what was seen, and where it differs from what the steps
+expected, is in [the bench record](#what-happened-on-the-bench-2026-12-02) below. Step 5 enables
+torque, has not been done, and needs the owner's go-ahead**, given at the bench for that step.
 
-1. **The servo, before the board.** One HD-1910 already commissioned (its ID set, zeroed with
+1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
    `JOINT_IDS` (`coproc_config.h`; e.g. ID 23 is joint 3). With FD, read and note registers 33
    (mode, expect 4), 18 (phase), 21/22 (P/D, factory 32/40) and 0/1 (firmware). Bench supply at
    7.4 V, current limit 1 A. Horn free, nothing attached.
-2. **Wire, power off.** As above. Plug the board's USB first, then servo power (the replica found
-   the URT-2 holds the bus low if powered the other way, `调试记录.md`).
-3. **Build read-only for that one joint, upload, and look.**
+2. **Wire, power off** (done). As above. Plug the board's USB first, then servo power (the replica
+   found the URT-2 holds the bus low if powered the other way, `调试记录.md`). On the bench the
+   URT-2 is powered from the Nano's VIN, so it comes up with the USB, and the servo has its own
+   5 V supply on the URT-2's `TTL` terminal block: see the wiring in the bench record.
+3. **Build read-only for that one joint, upload, and look** (done).
    ```sh
    P=/dev/ttyACM0   # as `arduino-cli board list` shows it
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
@@ -894,15 +904,20 @@ torque and needs the owner's go-ahead**, given at the bench for that step.
    `uart_framing` or `uart_break` above 0 point at the signal instead (levels, the adapter's
    direction switching): a scope. With `--define COPROC_FEETECH_UART_PROBE=0` (if the hardware
    counting is ever in doubt) the `uart_*` members are absent and timing falls back to the loop's.
-4. **Read it by hand, still read-only.** `python3 coproc-firmware/tools/coproc_tool.py watch
+4. **Read it by hand, still read-only** (done). `python3 coproc-firmware/tools/coproc_tool.py watch
    --port $P --joint 3` listens and sends nothing. Turn the horn by hand:
    - the angle should change smoothly, 0 at the commissioned zero, about ±1.57 at a quarter turn —
      **its sign is the direction to record** in `feetech_config.h` (the replica found −1 for every
-     joint of its build);
-   - turn a quarter turn in about a second: the speed should read about 1.5 rad/s. About 75 rad/s
-     means the speed unit is 50 steps/s, not 1 (`SPEED_STEPS_PER_LSB`, `feetech_regs.h`);
-   - volts near the supply, temperature near room, `hw` 0. The current (`mA`) is unverified;
-     note what it reads at rest.
+     joint of its build). Seen: a turn clockwise, seen from the output-shaft end, makes the angle
+     smaller;
+   - turn a quarter turn in about a second: the speed should read about 1.5 rad/s. If it reads
+     about 0.03 — fifty times too small — the speed unit is 50 steps/s, not 1
+     (`SPEED_STEPS_PER_LSB`, `feetech_regs.h`). **That is what an HD-1910 did**, and the constant
+     has been 50 since this bring-up;
+   - `watch` does not show volts, temperature or `hw`: the `state` frame carries positions,
+     velocities and `currents_ma`, nothing else, so they cannot be read through the co-processor
+     yet (read them with servo-debug if needed). The current is unverified; at rest it read 0 to
+     32 mA, in steps of 6.5.
    Report `stats`, a few `watch` lines, and the sign and speed observations.
 5. **Torque — only with the owner's approval at the bench.** Rebuild with
    `--define COPROC_FEETECH_READ_ONLY=0` as well, upload, and start `watch` in one terminal. From
@@ -925,6 +940,77 @@ torque and needs the owner's go-ahead**, given at the bench for that step.
    and `refused` 0. The reboot: with torque on, send `{"id":1,"method":"reboot","params":{"servo":23}}`
    (answer `{}`), a second at once (code 2), and after about a second the servo should be back at
    P 2 (read register 50 with FD later, or feel it) and limp until a `cmd` asks for torque.
+
+### What happened on the bench (2026-12-02)
+
+One HD-1910, ID 12 — joint 12, `right_hip_pitch` in `JOINT_IDS`, so `COPROC_FEETECH_PRESENT=0x1000`
+— read through a Nano 33 BLE Sense Rev2 and a URT-2, on `/dev/ttyACM1`, firmware
+`microduck-coproc/0.10 usbfix feetech-ro` (135272 B flash, 73048 B RAM). Steps 1–4 only; torque was
+never enabled and nothing was written to the servo.
+
+**The wiring as built.**
+
+| from | to | what it is |
+|---|---|---|
+| Nano `TX1` (D1, Serial1 TX, P1.03) | URT-2 UART header `RX` | board → bus |
+| Nano `RX0` (D0, Serial1 RX, P1.10) | URT-2 UART header `TX` | bus → board |
+| Nano `GND` | URT-2 UART header `GND` | common ground |
+| Nano `VIN` | URT-2 UART header `+5V` | powers the URT-2 itself: without it the URT-2 is dead |
+| external 5 V supply | URT-2 `TTL` terminal block | the servo's power |
+| URT-2 logic-level switch | 3.3 V | the Nano's side |
+
+The servo hangs on the URT-2's `TTL` side. The first try fed the servo from the Nano's `VIN` too,
+through the URT-2's `+5V`: every cycle timed out (60226 of 60226) and nothing moved on the counters
+except a few bursts of `bad_checksum`, `bad_frames` and `echo_seen` while it was being plugged in.
+With the servo on its own 5 V supply it answered. (The supply and the test on servo-debug were
+changed together, so the cause is the owner's reading, not isolated.)
+
+**`stats`, 20 s apart, with the servo answering.** The first snapshot is `cycles` 46744; this is
+what changed by the second:
+
+```text
+cycles +2021 | replies +868 (43 %) | timeouts +1153 | bad_frames +562 (28 %) | bad_checksum +0 | echo_seen 0
+cycle_max_us 2803 | poll_max_us 228 | link: tick_max_us 2846, loop_max_us 8167
+```
+
+`stale` read 0 in one snapshot and 4096 (joint 12's bit) in the next, so more than half of the reads
+fail and the joint's reading comes and goes. `echo_seen` stays 0: the line does not echo.
+
+**`watch --joint 12`**, the horn untouched:
+
+```text
+seq 13005 | joint 12: -2.9974 rad +0.000 rad/s 32 mA | torque False watchdog limp
+seq 13102 | joint 12: -2.9974 rad +0.000 rad/s 26 mA | torque False watchdog limp
+seq 13199 | joint 12: -2.9974 rad +0.000 rad/s 26 mA | torque False watchdog limp
+```
+
+**The horn turned by hand** (30 s and 15 s recordings, 50 Hz, a person turning it):
+
+- **Sign.** A turn clockwise, seen from the output-shaft end, makes the angle **smaller**: −1.40 rad
+  (−80°) one way, +1.15 rad (+66°) back. Smooth, no jumps. The turns were not exact quarter turns,
+  so the scale (±1.57 for 90°) is not pinned against a protractor.
+- **Rest angle.** −2.84 to −3.0 rad over the session: this servo has not been zeroed with 0x0B,
+  which is not a fault.
+- **Speed unit.** Over 264 smoothed 0.2 s windows with real motion above 0.3 rad/s, the rate from
+  the reported positions divided by the reported velocity had a median of **50.3**; the fastest
+  turn was 1.44 rad/s and the reported velocity then −0.026. So the unit is 50 steps/s, not 1;
+  `SPEED_STEPS_PER_LSB` was 1.0 and is 50.0 in the change that adds this record, pinned by a host
+  test. The servo's phase register 18, which selects the unit, was not read: only its effect was
+  measured.
+- **Current at rest.** 0 to 32.5 mA, in steps of 6.5 (0 to 5 counts). The unit is still unverified.
+- **Not readable.** Volts, temperature and `hw` are not in the `state` frame, so `watch` cannot
+  show them (the frame has `positions`, `velocities`, `currents_ma`).
+
+**Where it differs from what the steps expected.** `replies` is 43 % of `cycles`, not equal to it,
+and `bad_frames` is 28 %, not 0, while `bad_checksum` stays at 0. The step's own reading of that is
+signal quality or level, which needs a scope on the line; none was done. What is behind it is
+open: the servo ran at 5 V where the plan said 7.4 V, the signal path is the URT-2's UART header at
+3.3 V, and the servo's registers (mode 33, phase 18, P/D 21/22, firmware 0/1) were not read here.
+
+**Still to do:** step 5 (torque) needs the owner's go-ahead at the bench; the reply rate wants a
+scope on the line and a run at 7.4 V; `feetech_config.h` takes this servo's direction (clockwise,
+seen from the output-shaft end, is the negative one) when a joint is fixed for it; volts and
+temperature need somewhere in `state` (coproc.md §3).
 
 ## The BMI270 and the fusion (on by default since 0.8)
 

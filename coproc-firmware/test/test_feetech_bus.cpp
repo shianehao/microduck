@@ -112,10 +112,23 @@ TEST(feetech_rad_to_steps_and_back) {
   }
 }
 
+// Pins the literal speed factor, measured on an HD-1910 on 2026-12-02 (50.3 between real and
+// reported speed with the factor at 1): a raw reading of 20 is 20 * 50 steps/s. Without this a
+// change of the constant back to 1 would pass the round-trip checks unnoticed and make the host
+// read velocities about 50x too small.
+TEST(feetech_speed_unit_is_fifty_steps_per_second_per_lsb) {
+  const float radPerStep = 2 * PI_F / 4096;
+  CHECK_NEAR(ft::SPEED_STEPS_PER_LSB, 50.0, 1e-6);
+  CHECK_NEAR(ft::speedToRadPerSec(20, 1), 20 * 50 * radPerStep, 1e-4);
+  CHECK_NEAR(ft::speedToRadPerSec(20, 1), 1.534, 1e-3);
+}
+
 TEST(feetech_speed_and_current_units) {
-  CHECK_NEAR(ft::speedToRadPerSec(4096, 1), 2 * PI_F, 1e-4);
-  CHECK_NEAR(ft::speedToRadPerSec(0x8000 | 2048, 1), -PI_F, 1e-4);
-  CHECK_NEAR(ft::speedToRadPerSec(2048, -1), -PI_F, 1e-4);
+  // Sign, direction and magnitude through the constant: a raw LSB is SPEED_STEPS_PER_LSB steps/s.
+  const float radPerLsb = ft::SPEED_STEPS_PER_LSB * 2 * PI_F / ft::STEPS_PER_REV;
+  CHECK_NEAR(ft::speedToRadPerSec(4096, 1), 4096 * radPerLsb, 1e-3);
+  CHECK_NEAR(ft::speedToRadPerSec(0x8000 | 2048, 1), -2048 * radPerLsb, 1e-3);
+  CHECK_NEAR(ft::speedToRadPerSec(2048, -1), -2048 * radPerLsb, 1e-3);
   // Load magnitude in mA, whichever way the motor pushes.
   CHECK_NEAR(ft::currentToMa(10), 65.0, 1e-4);
   CHECK_NEAR(ft::currentToMa(0x8000 | 10), 65.0, 1e-4);
@@ -164,7 +177,7 @@ TEST(feetech_a_read_cycle_reads_every_joint_within_budget) {
   r.run(6000);
   CHECK(r.bus->readJoints(js) == BusStatus::Ok);
   CHECK_NEAR(js.positions[2], PI_F / 2, 1e-5);
-  CHECK_NEAR(js.velocities[2], -PI_F / 4, 1e-5);
+  CHECK_NEAR(js.velocities[2], -512 * ft::SPEED_STEPS_PER_LSB * 2 * PI_F / ft::STEPS_PER_REV, 1e-3);
   CHECK_NEAR(js.positions[0], 0.0, 1e-6);
   coproc::BusStats s;
   r.bus->stats(s);
