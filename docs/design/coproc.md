@@ -2,7 +2,8 @@
 
 Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
 `bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1;
-firmware 0.10: a hello answer that does not fit degrades, §6.1)
+firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: the bus driver's
+diagnosis of lost answers, §6.5)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -175,7 +176,14 @@ corrected, §6.2), `connects`, and `fast_cmds`
 answer does not depend on which read it). Since firmware 0.6 a build with a real servo bus
 driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`, `timeouts`,
 `bad_checksum`, `bad_frames`, `echo_seen`, `queue_full`, `refused`, `reboots`, `cycle_max_us`,
-`poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.7 a build
+`poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.11 the Feetech
+driver adds its diagnosis of lost answers, whose meaning §6.5 owns: `bad_echo`, `bad_short`,
+`bad_long`, `bad_id`, `bad_len`, `bad_dup` (`bad_frames` by reason; they add up to it),
+`junk_bytes`, `cut`, `late_bytes`, `late_packets`, `late_us_max`, `deadline_us`, `first_us_min`,
+`first_us_max`, `first_us_hist` (six counts), `done_us_min`, `done_us_max`; and from the board's
+port `rx_bytes` and `rx_overflow`, then, when the port counts in hardware, `uart_rx_bytes`,
+`uart_overrun`, `uart_framing` and `uart_break` (a port that cannot count sends none of its members
+rather than zeros). Since firmware 0.7 a build
 with the BMI270 driver adds `imu` (§6.6): `driver`, `state` (`running`, `failed`, or the start-up
 step it is on), `last_error` (why the last start-up failed or running stopped), `ready`,
 `ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
@@ -394,7 +402,9 @@ The first firmware had to choose in places the list above leaves open. These are
   `out_overflow` that the larger ones cost. The request's own document gives the arena back before
   the answer is built. On the board's 8 KB arena the full answer fits with room (3.3 KB on the
   host's 64-bit build, the widest counters); the host build with a 4 KB arena runs the whole test
-  suite to keep it so.
+  suite to keep it so. `MAX_OUT_LINE` is 3072 since 0.11 (2048 before): the bus diagnosis (§6.5)
+  takes the full answer to about 2.05 KB with every counter at its widest, about 1.5 KB on a bench;
+  robotd reads lines up to 8 KB.
 - **A parse error is answered with `"id":null`**, the JSON-RPC convention, since there is no `id` to
   echo; the host logs and counts it like any error.
 - The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's
@@ -595,6 +605,55 @@ read as a packet from 0xFE, counted as `echo_seen` (the bench's sign to set it),
 behind it are still read. A missing answer is a `timeout`, a corrupted one `bad_checksum`; neither
 reading is used.
 
+**Diagnosing lost answers** (firmware 0.11). The first bench — one HD-1910 on the URT-2, read-only —
+got an answer to 43 % of reads, with `bad_frames` at 28 % of them and no bad checksum, while a PC
+on the same servo, adapter and wiring lost nothing: bytes lost on the board's side, or answers
+arriving after the read's deadline. The driver and the board's port count what tells the two apart;
+the README's bench step 3 has the recipe.
+
+- *What arrived wrong.* `bad_frames` by reason: `bad_echo` (a byte where the echo of our request
+  should have been, with `echo` on), `bad_short` and `bad_long` (a status packet whose LEN is below
+  2, or longer than any answer), `bad_id` (a whole packet from a servo this read did not ask),
+  `bad_len` (from a servo asked, with the wrong parameter count), `bad_dup` (a second answer from
+  one servo in one read). `junk_bytes` are bytes outside any packet, thrown away looking for FF FF.
+  With one servo a dropped byte shifts the packet: a lost ID or LEN byte reads as a short or long
+  LEN, a lost byte further in leaves the packet waiting for a byte that never comes.
+- *What ended early.* `cut`: reads that ended at their deadline in the middle of an answer — its
+  bytes were lost, or the rest was still coming.
+- *What came late.* When the next read starts, whatever is still in the input is counted as
+  `late_bytes` before it is thrown away, and fed on to the parser first, so an answer the deadline
+  cut is finished if all of it came: `late_packets`. `late_us_max` is how long after its read's
+  request the latest late byte arrived. A servo's answer to REBOOT also lands here.
+- *When answers arrive*, after the end of the request's transmission: `first_us_min`/`_max` and the
+  six-bucket `first_us_hist` (below 100, 200, 500, 1000, 2000 µs, and the rest) for the first answer
+  byte of a read, `done_us_min`/`_max` for the last answer complete, in reads that got every
+  answer; `deadline_us` is what the read allowed. The board stamps received bytes in hardware (next
+  item), so these are the servo's times whatever the loop was doing; without stamps (the host's
+  simulator can do either) they are the poll's.
+- *What the board's receive path dropped.* mbed's serial driver (core 4.6.0's precompiled
+  `serial_api.o`, disassembled) receives a byte at a time by EasyDMA: its UARTE interrupt, at
+  priority 0, moves each byte into a 32-byte FIFO and pends SWI0, at priority 7, which runs the
+  sketch's callback. A byte is lost without a trace when the UARTE interrupt is held off past the
+  next byte (10 µs; USBDevice's lock disables interrupts), or SWI0 past a full FIFO (320 µs). mbed
+  neither enables the ERROR interrupt nor reads or clears ERRORSRC, so the sketch reads and clears it
+  itself — `uart_overrun`, `uart_framing`, `uart_break`, each counted once per look that finds the
+  flag — but neither loss sets a flag. So the sketch also counts what the UART received, in
+  hardware: PPI routes every RXDRDY to TIMER4 counting (`uart_rx_bytes`) and to a capture of TIMER3,
+  a free-running 1 MHz clock that is also the port's `micros()`; a one-shot PPI channel stamps the
+  first byte after each flush. `rx_bytes` is what the callback took and `rx_overflow` what the
+  sketch's 1 KB ring refused. `uart_rx_bytes − rx_bytes` beyond the 32 a FIFO can hold is loss
+  inside mbed's driver. `COPROC_FEETECH_UART_PROBE=0` leaves TIMER3, TIMER4 and the PPI alone and
+  drops the `uart_*` members.
+- *Knobs* for the experiment, defaults unchanged: `COPROC_FEETECH_DEADLINE_MARGIN_US` (1000),
+  `COPROC_FEETECH_REPLY_SLACK_US` (100), `COPROC_FEETECH_CYCLE_US` (10000).
+
+The fixes are not built yet. Loss on the board's side means a receive path that does not depend on
+interrupt latency: the UARTE driven directly with EasyDMA into a large buffer (RXD.MAXCNT of a
+few hundred bytes, double-buffered on RXSTARTED, the byte count from RXD.AMOUNT or the TIMER4 count
+above), replacing `UnbufferedSerial` for receive — about 150 lines of the sketch. Late answers mean
+a longer deadline, measured: the margin or the per-answer slack set from `first_us_max`, a line of
+`FeetechOptions`.
+
 **Reboot.** `reboot` queues a torque-off for that servo then REBOOT 0x08 (no answer; ~800 ms; the
 manual asks for torque off first) and returns `Ok`; another reboot is `Busy` (code 2) until the
 servo answers a read again (or 2 s pass). While it restarts its last reading stands in for it and
@@ -611,7 +670,7 @@ but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, 
 **Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
 between the board's UART and the bus and whether it echoes; the speed and current units; the
 direction table; whether a missing servo in a sync read delays the ones after it; the receive
-interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; the gain scale.
+interrupt's cost per byte at 1 Mbps, and whether the board loses answer bytes (above); whether mode 4 honours the torque limit; the gain scale.
 
 ### 6.6 The BMI270 and the fusion
 

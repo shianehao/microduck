@@ -94,6 +94,7 @@ FeetechBus::FeetechBus(HalfDuplexPort& port, const FeetechOptions& options)
     : port_(port), opt_(options) {
   memset(joints_, 0, sizeof joints_);
   stats_.driver = opt_.name;
+  stats_.diag = true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -141,8 +142,10 @@ void FeetechBus::startRead(uint32_t now) {
   if (n == 0) return;
   received_ = 0;
   requestLen_ = buildSyncRead(request_, sizeof request_, FEEDBACK_ADDR, FEEDBACK_LEN, ids, n);
-  // Whatever is still in the input — a late echo, a stray answer — belongs to nothing now.
-  port_.flushInput();
+  // Whatever is still in the input — a late answer, a late echo, noise — belongs to nothing now.
+  // It is counted, and an answer the last read cut off is finished if it is all there, before it
+  // is forgotten: the diagnosis's "late" (coproc.md §6.5).
+  takeLate();
   parser_.reset();
   echoAt_ = opt_.echo ? 0 : requestLen_;
   readStartUs_ = now;
@@ -151,7 +154,57 @@ void FeetechBus::startRead(uint32_t now) {
   deadlineUs_ = now + static_cast<uint32_t>(requestLen_) * BYTE_US +
                 static_cast<uint32_t>(n) * answerUs + opt_.deadlineMarginUs;
   port_.write(request_, requestLen_);
+  // The request is off the wire when its bytes have had their time, or when write() returned if
+  // that was later (a port that blocks until the UART has taken the last byte).
+  txEndUs_ = now + static_cast<uint32_t>(requestLen_) * BYTE_US;
+  uint32_t written = port_.micros();
+  if (since(written, txEndUs_) > 0) txEndUs_ = written;
+  stats_.deadlineUs = afterRequest(deadlineUs_);
+  firstSeen_ = false;
   state_ = State::Reading;
+}
+
+void FeetechBus::takeLate() {
+  uint8_t buf[64];
+  size_t got;
+  uint32_t n = 0;
+  uint32_t skipped = parser_.skipped();
+  while ((got = port_.read(buf, sizeof buf)) > 0) {
+    n += static_cast<uint32_t>(got);
+    for (size_t i = 0; i < got; ++i) {
+      if (parser_.feed(buf[i]) == StatusParser::Event::Packet) ++stats_.latePackets;
+    }
+  }
+  lateSkipped_ += parser_.skipped() - skipped;
+  uint32_t first = 0, newest = 0;
+  bool stamped = n > 0 && port_.rxTimes(first, newest);
+  n += static_cast<uint32_t>(port_.flushInput());
+  if (n == 0) return;
+  stats_.lateBytes += n;
+  // How late, only from the port's stamps: the loop's time now says when the next read began.
+  if (stamped && stats_.cycles > 0) noteMax(stats_.lateUsMax, afterRequest(newest));
+}
+
+uint32_t FeetechBus::afterRequest(uint32_t at) const {
+  int32_t d = since(at, txEndUs_);
+  return d > 0 ? static_cast<uint32_t>(d) : 0;
+}
+
+void FeetechBus::noteFirst(uint32_t at) {
+  uint32_t d = afterRequest(at);
+  if (!timedAny_ || d < stats_.firstUsMin) stats_.firstUsMin = d;
+  noteMax(stats_.firstUsMax, d);
+  timedAny_ = true;
+  size_t b = 0;
+  while (b < BusStats::FIRST_HIST - 1 && d >= FIRST_HIST_US[b]) ++b;
+  ++stats_.firstHist[b];
+}
+
+void FeetechBus::noteDone(uint32_t at) {
+  uint32_t d = afterRequest(at);
+  if (!doneAny_ || d < stats_.doneUsMin) stats_.doneUsMin = d;
+  noteMax(stats_.doneUsMax, d);
+  doneAny_ = true;
 }
 
 void FeetechBus::receive(uint32_t now) {
@@ -167,7 +220,15 @@ void FeetechBus::receive(uint32_t now) {
         }
         // Not our request coming back: count it and read the byte as an answer.
         ++stats_.badFrames;
+        ++stats_.badEcho;
         echoAt_ = requestLen_;
+      }
+      if (!firstSeen_) {
+        // The first answer byte. The port's stamp is the first byte since the flush, which with
+        // an echo is the echo's: then the time this pass found it.
+        firstSeen_ = true;
+        uint32_t first = 0, newest = 0;
+        noteFirst(!opt_.echo && port_.rxTimes(first, newest) ? first : now);
       }
       switch (parser_.feed(b)) {
         case StatusParser::Event::Packet:
@@ -178,6 +239,11 @@ void FeetechBus::receive(uint32_t now) {
           break;
         case StatusParser::Event::Malformed:
           ++stats_.badFrames;
+          if (parser_.malformed() == StatusParser::Bad::TooShort) {
+            ++stats_.badShort;
+          } else {
+            ++stats_.badLong;
+          }
           break;
         case StatusParser::Event::None:
         default:
@@ -197,7 +263,16 @@ void FeetechBus::onPacket(uint32_t now) {
   for (size_t j = 0; j < NUM_JOINTS; ++j) {
     uint16_t bit = static_cast<uint16_t>(1u << j);
     if (opt_.ids[j] != id || !(expected_ & bit)) continue;
-    if (parser_.paramCount() != FEEDBACK_LEN || (received_ & bit)) break;
+    if (parser_.paramCount() != FEEDBACK_LEN) {
+      ++stats_.badFrames;
+      ++stats_.badLen;
+      return;
+    }
+    if (received_ & bit) {
+      ++stats_.badFrames;
+      ++stats_.badDup;
+      return;
+    }
     Joint& jt = joints_[j];
     memcpy(jt.fb, parser_.params(), FEEDBACK_LEN);
     jt.err = parser_.error();
@@ -205,6 +280,10 @@ void FeetechBus::onPacket(uint32_t now) {
     jt.atUs = now;
     received_ = static_cast<uint16_t>(received_ | bit);
     ++stats_.replies;
+    if (received_ == expected_) {
+      uint32_t first = 0, newest = 0;
+      noteDone(port_.rxTimes(first, newest) ? newest : now);
+    }
     if (rebootJoint_ == static_cast<int>(j) && !rebootPending_ &&
         since(readStartUs_, rebootAtUs_) >= static_cast<int32_t>(REBOOT_SETTLE_US)) {
       // Back from its reboot: its RAM is the EPROM's again. Put the core's settings back.
@@ -213,6 +292,7 @@ void FeetechBus::onPacket(uint32_t now) {
     return;
   }
   ++stats_.badFrames;
+  ++stats_.badId;
 }
 
 void FeetechBus::finishRead(uint32_t now) {
@@ -221,6 +301,9 @@ void FeetechBus::finishRead(uint32_t now) {
     // A servo in its reboot is expected to be silent.
     if (((missing >> j) & 1u) && rebootJoint_ != static_cast<int>(j)) ++stats_.timeouts;
   }
+  // Ended at the deadline with an answer begun and not finished: its bytes were lost, or the rest
+  // is still coming (then it is counted late when the next read starts).
+  if (parser_.midPacket()) ++stats_.cut;
   ++stats_.cycles;
   noteMax(stats_.cycleMaxUs, now - readStartUs_);
   state_ = State::Idle;
@@ -441,6 +524,8 @@ BusStatus FeetechBus::reboot(size_t joint) {
 
 bool FeetechBus::stats(BusStats& out) {
   out = stats_;
+  out.junkBytes = parser_.skipped() - lateSkipped_;
+  port_.stats(out);
   allFresh(port_.micros(), &out.stale);
   return true;
 }

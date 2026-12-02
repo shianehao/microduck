@@ -38,10 +38,11 @@ TEST(a_hello_answer_too_long_for_the_line_degrades_and_says_so) {
     bool answered;
   };
   const Case cases[] = {
-      {16, true, true, 0, true},       // everything
-      {1300, true, false, 1, true},    // without bus and imu
-      {1800, false, false, 2, true},   // protocol and firmware alone
-      {2100, false, false, 3, false},  // nothing fits: no answer, and nothing cut
+      // The fakes' full answer is some 880 bytes beside the name, `link` alone some 360.
+      {16, true, true, 0, true},                                // everything
+      {coproc::MAX_OUT_LINE - 650, true, false, 1, true},     // without bus and imu
+      {coproc::MAX_OUT_LINE - 150, false, false, 2, true},    // protocol and firmware alone
+      {coproc::MAX_OUT_LINE + 30, false, false, 3, false},    // nothing fits: no answer, nothing cut
   };
   for (const Case& c : cases) {
     std::string name(c.firmware, 'f');

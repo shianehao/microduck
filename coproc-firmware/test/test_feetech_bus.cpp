@@ -485,6 +485,240 @@ TEST(feetech_under_the_core_reboot) {
   CHECK_EQ(r.line.collisions, uint32_t(0));
 }
 
+// --- The diagnosis of a line that loses answers (coproc.md §6.5) ------------------------------
+
+namespace {
+
+// Joint 12 is ID 12, the bench's servo; joint 13 (ID 13) is a second one.
+constexpr uint16_t JOINT_12 = 1u << 12;
+constexpr uint16_t JOINT_13 = 1u << 13;
+
+coproc::FeetechOptions only(uint16_t present) {
+  coproc::FeetechOptions o;
+  o.present = present;
+  return o;
+}
+
+std::vector<uint8_t> answer(uint8_t id, size_t nparams) {
+  uint8_t params[32] = {};
+  uint8_t pkt[64];
+  size_t n = ft::buildPacket(pkt, sizeof pkt, id, 0, params, nparams);
+  return std::vector<uint8_t>(pkt, pkt + n);
+}
+
+uint32_t reasons(const coproc::BusStats& s) {
+  return s.badEcho + s.badShort + s.badLong + s.badId + s.badLen + s.badDup;
+}
+
+}  // namespace
+
+// Each kind of bad frame is counted under its own name, and they add up to `bad_frames`. The
+// bytes are put on the line while a read waits for a servo that does not answer, so they arrive
+// inside the read.
+TEST(feetech_bad_frames_are_counted_by_reason) {
+  struct Case {
+    const char* name;
+    std::vector<uint8_t> bytes;
+    uint32_t coproc::BusStats::*counter;
+    uint32_t junk;
+  };
+  const Case cases[] = {
+      {"short", {0xFF, 0xFF, 0x0C, 0x01}, &coproc::BusStats::badShort, 0},
+      {"long", {0xFF, 0xFF, 0x0C, 0x30}, &coproc::BusStats::badLong, 0},
+      {"id", answer(99, ft::FEEDBACK_LEN), &coproc::BusStats::badId, 0},
+      {"len", answer(12, 2), &coproc::BusStats::badLen, 0},
+      {"dup", answer(12, ft::FEEDBACK_LEN), &coproc::BusStats::badDup, 0},
+      {"junk", {0x00, 0x11, 0x22, 0xFF, 0x00}, nullptr, 5},
+  };
+  for (const Case& c : cases) {
+    BusRig r(only(JOINT_12 | JOINT_13));
+    r.line.byId(13)->missing = true;
+    r.run(100);
+    CHECK(r.bus->reading());
+    r.line.inject(800, c.bytes);  // after ID 12's answer, before the read's deadline
+    r.run(1900);
+    CHECK(!r.bus->reading());
+    coproc::BusStats s;
+    r.bus->stats(s);
+    std::printf("    %s: bad_frames %u, junk %u\n", c.name, unsigned(s.badFrames), unsigned(s.junkBytes));
+    CHECK_EQ(s.cycles, uint32_t(1));
+    CHECK_EQ(s.replies, uint32_t(1));
+    CHECK_EQ(s.badFrames, c.counter ? uint32_t(1) : uint32_t(0));
+    if (c.counter) CHECK_EQ(s.*(c.counter), uint32_t(1));
+    CHECK_EQ(reasons(s), s.badFrames);
+    CHECK_EQ(s.junkBytes, c.junk);
+    CHECK_EQ(s.lateBytes, uint32_t(0));
+  }
+  // An echo expected and not there: the answer's third byte is where the echo's was.
+  coproc::FeetechOptions o = only(JOINT_12);
+  o.echo = true;
+  BusRig r(o);
+  r.run(50000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK(s.cycles >= 4);
+  CHECK_EQ(s.badEcho, s.cycles);
+  CHECK_EQ(s.badFrames, s.badEcho);
+  CHECK_EQ(reasons(s), s.badFrames);
+  CHECK_EQ(s.replies, uint32_t(0));
+}
+
+// The servo's return delay, seen from the board: the first answer byte and the last answer
+// complete, after the end of the request. With the port's stamps they are exact (the simulated
+// servo turns round in 50 µs; its first byte is in 10 µs later; 21 bytes take 210 µs); without
+// them they are the loop's poll times, here every 100 µs.
+TEST(feetech_answer_timing_is_measured_from_the_end_of_the_request) {
+  for (bool stamps : {true, false}) {
+    BusRig r(only(JOINT_12));
+    r.line.stamps = stamps;
+    r.run(50000);
+    coproc::BusStats s;
+    r.bus->stats(s);
+    std::printf("    one servo, %s: first %u..%u us, done %u..%u us, deadline %u us\n",
+                stamps ? "stamped" : "polled", unsigned(s.firstUsMin), unsigned(s.firstUsMax),
+                unsigned(s.doneUsMin), unsigned(s.doneUsMax), unsigned(s.deadlineUs));
+    CHECK(s.cycles >= 4);
+    CHECK_EQ(s.replies, s.cycles);
+    // One answer: 310 µs (21 bytes and the reply slack), and the 1 ms margin.
+    CHECK_EQ(s.deadlineUs, uint32_t(1310));
+    if (stamps) {
+      CHECK_EQ(s.firstUsMin, uint32_t(60));
+      CHECK_EQ(s.firstUsMax, uint32_t(60));
+      CHECK_EQ(s.doneUsMin, uint32_t(260));
+      CHECK_EQ(s.doneUsMax, uint32_t(260));
+    } else {
+      CHECK(s.firstUsMin >= 60 && s.firstUsMax < 160);
+      CHECK(s.doneUsMin >= 260 && s.doneUsMax < 360);
+    }
+    CHECK_EQ(s.firstHist[0], stamps ? s.cycles : uint32_t(0));
+    uint32_t total = 0;
+    for (uint32_t h : s.firstHist) total += h;
+    CHECK_EQ(total, s.cycles);
+    CHECK_EQ(s.cut, uint32_t(0));
+    CHECK_EQ(s.lateBytes, uint32_t(0));
+  }
+  // Fifteen servos, one after the other.
+  BusRig r;
+  r.run(25000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK_EQ(s.doneUsMax, uint32_t(15 * (50 + 210)));
+  CHECK_EQ(s.firstUsMax, uint32_t(60));
+}
+
+// An answer that comes after the deadline is not lost: the next read counts its bytes as late,
+// finishes the packet the deadline cut, and says how late it was. Hypothesis (b) at the bench.
+TEST(feetech_late_answers_are_counted_when_the_next_read_flushes_them) {
+  // Wholly after the deadline (1310 µs after the request): 50 + 1300 µs turnaround.
+  {
+    BusRig r(only(JOINT_12));
+    r.line.byId(12)->delayUs = 1300;
+    r.run(55000);
+    coproc::BusStats s;
+    r.bus->stats(s);
+    CHECK(s.cycles >= 5);
+    CHECK_EQ(s.replies, uint32_t(0));
+    CHECK_EQ(s.timeouts, s.cycles);
+    CHECK_EQ(s.cut, uint32_t(0));
+    // Every read's answer but the last is flushed by the read after it.
+    CHECK_EQ(s.latePackets, s.cycles - 1);
+    CHECK_EQ(s.lateBytes, 21 * (s.cycles - 1));
+    CHECK_EQ(s.lateUsMax, uint32_t(50 + 1300 + 210));
+    CHECK_EQ(s.badFrames, uint32_t(0));
+  }
+  // Across the deadline: the read ends mid-answer (cut), and the rest arrives late.
+  {
+    BusRig r(only(JOINT_12));
+    r.line.byId(12)->delayUs = 1200;
+    r.run(55000);
+    coproc::BusStats s;
+    r.bus->stats(s);
+    CHECK_EQ(s.replies, uint32_t(0));
+    CHECK_EQ(s.cut, s.cycles);
+    CHECK_EQ(s.latePackets, s.cycles - 1);
+    CHECK(s.lateBytes > 0 && s.lateBytes < 21 * (s.cycles - 1));
+    CHECK_EQ(s.firstUsMin, uint32_t(1260));
+    CHECK_EQ(s.firstHist[4], s.cycles);  // 1000..2000 µs
+    CHECK_EQ(s.badFrames, uint32_t(0));
+  }
+}
+
+// A byte lost on the board's side leaves the answer one byte short: the read ends mid-packet, and
+// nothing comes late. Hypothesis (a) at the bench, told apart from (b) by `late_bytes`.
+TEST(feetech_a_lost_byte_is_a_cut_read_with_nothing_late) {
+  BusRig r(only(JOINT_12));
+  r.run(15000);
+  r.line.byId(12)->dropFrom = 10;
+  r.run(10000);
+  r.run(10000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK(s.cycles >= 3);
+  CHECK_EQ(s.timeouts, uint32_t(1));
+  CHECK_EQ(s.replies, s.cycles - 1);
+  CHECK_EQ(s.cut, uint32_t(1));
+  CHECK_EQ(s.lateBytes, uint32_t(0));
+  CHECK_EQ(s.badFrames, uint32_t(0));
+}
+
+// The sketch's bench knobs reach the driver's timing: the deadline's margin and per-answer slack,
+// and the read period.
+TEST(feetech_timing_knobs_move_the_deadline_and_the_period) {
+  // The 1300 µs-late servo, read in full once the margin covers it.
+  coproc::FeetechOptions o = only(JOINT_12);
+  o.deadlineMarginUs = 3000;
+  BusRig r(o);
+  r.line.byId(12)->delayUs = 1300;
+  r.run(55000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK_EQ(s.deadlineUs, uint32_t(310 + 3000));
+  CHECK_EQ(s.replies, s.cycles);
+  CHECK_EQ(s.lateBytes, uint32_t(0));
+  CHECK_EQ(s.doneUsMax, uint32_t(50 + 1300 + 210));
+
+  coproc::FeetechOptions o2 = only(JOINT_12 | JOINT_13);
+  o2.replySlackUs = 500;
+  o2.cyclePeriodUs = 20000;
+  BusRig r2(o2);
+  r2.run(100000);
+  coproc::BusStats s2;
+  r2.bus->stats(s2);
+  CHECK_EQ(s2.deadlineUs, uint32_t(2 * (210 + 500) + 1000));
+  CHECK(s2.cycles >= 4 && s2.cycles <= 6);  // every 20 ms, not every 10
+}
+
+// The board's receive counters, when its port has them, reach the hello result beside the
+// driver's; a port without them sends none rather than zeros.
+TEST(feetech_hello_carries_the_diagnosis_and_the_port_counters) {
+  for (bool port : {false, true}) {
+    CoreRig r(only(JOINT_12));
+    r.line.portStats = port;
+    r.advance(50);
+    r.link.lines.clear();
+    r.send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}");
+    auto a = r.answers();
+    CHECK_EQ(a.size(), size_t(1));
+    if (a.empty()) continue;
+    auto bus = a[0]["result"]["bus"];
+    CHECK_EQ(bus["deadline_us"].as<uint32_t>(), uint32_t(1310));
+    CHECK_EQ(bus["first_us_min"].as<uint32_t>(), uint32_t(60));
+    CHECK_EQ(bus["done_us_max"].as<uint32_t>(), uint32_t(260));
+    CHECK_EQ(bus["first_us_hist"].size(), size_t(coproc::BusStats::FIRST_HIST));
+    CHECK(bus["first_us_hist"][0].as<uint32_t>() >= 4);
+    CHECK_EQ(bus["bad_dup"].as<uint32_t>(), uint32_t(0));
+    CHECK_EQ(bus["late_bytes"].as<uint32_t>(), uint32_t(0));
+    CHECK_EQ(bus["rx_bytes"].isNull(), !port);
+    CHECK_EQ(bus["uart_rx_bytes"].isNull(), !port);
+    if (port) {
+      CHECK_EQ(bus["rx_overflow"].as<uint32_t>(), uint32_t(7));
+      CHECK_EQ(bus["uart_rx_bytes"].as<uint32_t>(), bus["rx_bytes"].as<uint32_t>() + 3);
+      CHECK_EQ(bus["uart_framing"].as<uint32_t>(), uint32_t(2));
+    }
+    CHECK_EQ(r.core->counters().outOverflow, uint32_t(0));
+  }
+}
+
 // The hello result names the bus driver's counters for a person at the bench.
 TEST(feetech_hello_reports_the_bus_counters) {
   CoreRig r;

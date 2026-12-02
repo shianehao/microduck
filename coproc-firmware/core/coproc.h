@@ -40,7 +40,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.10";
+  const char* firmware = "microduck-coproc/0.11";
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;

@@ -112,3 +112,32 @@ TEST(feetech_sign_magnitude_round_trips) {
   CHECK_EQ(ft::decodeSignMagnitude(2048, 15), 2048);
   CHECK_EQ(ft::encodeSignMagnitude(-5000, 10), uint16_t(0x0400 | 0x03FF));
 }
+
+// Why a packet was malformed, and the bytes skipped looking for a header: the driver's diagnosis
+// of a line that loses answers (coproc.md §6.5) counts them apart.
+TEST(feetech_parser_says_why_a_packet_was_malformed_and_counts_junk) {
+  ft::StatusParser p;
+  const uint8_t junk[] = {0x00, 0x11, 0xFF, 0x22};  // two bytes, then a lone FF and its follower
+  for (uint8_t b : junk) CHECK(p.feed(b) == ft::StatusParser::Event::None);
+  CHECK_EQ(p.skipped(), uint32_t(4));
+  CHECK(!p.midPacket());
+  const uint8_t shortLen[] = {0xFF, 0xFF, 0x0C, 0x01};
+  ft::StatusParser::Event e = ft::StatusParser::Event::None;
+  for (uint8_t b : shortLen) e = p.feed(b);
+  CHECK(e == ft::StatusParser::Event::Malformed);
+  CHECK(p.malformed() == ft::StatusParser::Bad::TooShort);
+  const uint8_t longLen[] = {0xFF, 0xFF, 0x0C, 0x30};
+  for (uint8_t b : longLen) e = p.feed(b);
+  CHECK(e == ft::StatusParser::Event::Malformed);
+  CHECK(p.malformed() == ft::StatusParser::Bad::TooLong);
+  CHECK_EQ(p.skipped(), uint32_t(4));  // a malformed packet's bytes are not junk
+  // Past FF FF a packet is in progress; reset() forgets it and keeps the count.
+  p.feed(0xFF);
+  CHECK(!p.midPacket());
+  p.feed(0xFF);
+  p.feed(0x0C);
+  CHECK(p.midPacket());
+  p.reset();
+  CHECK(!p.midPacket());
+  CHECK_EQ(p.skipped(), uint32_t(4));
+}

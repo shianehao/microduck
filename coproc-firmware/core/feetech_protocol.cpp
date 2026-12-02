@@ -84,10 +84,19 @@ uint16_t encodeSignMagnitude(int32_t value, unsigned signBit) {
 StatusParser::Event StatusParser::feed(uint8_t byte) {
   switch (state_) {
     case State::Header1:
-      if (byte == HEADER) state_ = State::Header2;
+      if (byte == HEADER) {
+        state_ = State::Header2;
+      } else {
+        ++skipped_;
+      }
       return Event::None;
     case State::Header2:
-      state_ = byte == HEADER ? State::Id : State::Header1;
+      if (byte == HEADER) {
+        state_ = State::Id;
+      } else {
+        state_ = State::Header1;
+        skipped_ += 2;
+      }
       return Event::None;
     case State::Id:
       // A third FF is still header: no servo has ID 255.
@@ -99,6 +108,7 @@ StatusParser::Event StatusParser::feed(uint8_t byte) {
     case State::Length:
       // LEN = parameters + 2 (ERR and CHK).
       if (byte < 2 || static_cast<size_t>(byte) - 2 > MAX_STATUS_PARAMS) {
+        bad_ = byte < 2 ? Bad::TooShort : Bad::TooLong;
         state_ = byte == HEADER ? State::Header2 : State::Header1;
         return Event::Malformed;
       }

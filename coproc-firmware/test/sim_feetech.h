@@ -5,13 +5,17 @@
 // turnaround, as the replica measured (15 answers in about 4.8 ms). The servos keep a memory table
 // with the HD-1910's power-up values, apply sync writes to it, reboot (silent for ~800 ms, RAM
 // reloaded from EPROM), and can be told to be missing, to garble a checksum, or to raise status
-// bits. The line counts what a real one would punish: a transmission while servos are still
+// bits, to answer late (`delayUs`), or to lose bytes of an answer (`dropBytes`); the test can put
+// any bytes on the line (`inject`). Received bytes are stamped as they arrive, as the board's
+// hardware stamps them (`stamps`), and the port can report receive counters (`portStats`). The
+// line counts what a real one would punish: a transmission while servos are still
 // answering (a collision), and any write to EPROM or the lock.
 #pragma once
 
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
 #include <deque>
 #include <vector>
 
@@ -31,6 +35,9 @@ struct Servo {
   int garble = 0;                // the next N answers carry a wrong checksum
   uint8_t errByte = 0;           // the ERR byte of every answer
   uint32_t offlineUntil = 0;     // rebooting: silent until then (µs)
+  uint32_t delayUs = 0;          // added to the line's turnaround before this servo answers
+  int dropFrom = -1;             // the next answer loses `dropCount` bytes from this index
+  int dropCount = 1;
   bool rebooting = false;
   uint32_t epromWrites = 0;      // writes below 40, or to the lock (55)
   uint32_t reboots = 0;
@@ -83,6 +90,7 @@ class Line : public coproc::HalfDuplexPort {
   // --- HalfDuplexPort ---
   void write(const uint8_t* data, size_t len) override {
     uint32_t start = now > wireFree ? now : wireFree;
+    arrive();
     if (!rx.empty() && rx.back().at > now) ++collisions;
     ++writes;
     txBytes += len;
@@ -94,17 +102,48 @@ class Line : public coproc::HalfDuplexPort {
     parse(data, len);
   }
   size_t read(uint8_t* data, size_t max) override {
+    arrive();
     size_t n = 0;
-    while (n < max && !rx.empty() && rx.front().at <= now) {
-      data[n++] = rx.front().b;
-      rx.pop_front();
+    while (n < max && !arrived.empty()) {
+      data[n++] = arrived.front();
+      arrived.pop_front();
     }
     return n;
   }
-  void flushInput() override {
-    while (!rx.empty() && rx.front().at <= now) rx.pop_front();
+  size_t flushInput() override {
+    arrive();
+    size_t n = arrived.size();
+    arrived.clear();
+    haveFirst = false;
+    return n;
   }
   uint32_t micros() override { return now; }
+  bool rxTimes(uint32_t& firstUs, uint32_t& newestUs) override {
+    arrive();
+    if (!stamps || !haveFirst) return false;
+    firstUs = firstAt;
+    newestUs = newestAt;
+    return true;
+  }
+  bool stats(coproc::BusStats& out) override {
+    if (!portStats) return false;
+    out.portCounts = true;
+    out.rxBytes = rxCount;
+    out.rxOverflow = 7;
+    out.uartCounts = true;
+    out.uartRxBytes = rxCount + 3;
+    out.uartOverrun = 1;
+    out.uartFraming = 2;
+    out.uartBreak = 0;
+    return true;
+  }
+
+  // Put `bytes` on the line, the first arriving `afterUs` from now, back to back.
+  void inject(uint32_t afterUs, const std::vector<uint8_t>& bytes) {
+    for (size_t i = 0; i < bytes.size(); ++i)
+      rx.push_back({now + afterUs + static_cast<uint32_t>(i) * ft::BYTE_US, bytes[i]});
+    std::stable_sort(rx.begin(), rx.end(), [](const Byte& a, const Byte& b) { return a.at < b.at; });
+  }
 
   // Let `us` pass, updating rebooting servos and the physics: with torque on, a servo is at its
   // goal (instantly — the tests are about the bus, not the motor).
@@ -128,6 +167,9 @@ class Line : public coproc::HalfDuplexPort {
   Servo servos[coproc::NUM_JOINTS];
   uint32_t now = 0;
   bool echo = false;
+  bool stamps = true;
+  bool portStats = false;
+  uint32_t rxCount = 0;
   uint32_t turnaroundUs = 50;
   uint32_t collisions = 0;
   uint32_t badPackets = 0;  // packets from the driver that did not parse
@@ -188,7 +230,7 @@ class Line : public coproc::HalfDuplexPort {
       for (size_t k = 2; k < np; ++k) {
         Servo* s = byId(params[k]);
         if (!s || s->missing || s->rebooting) continue;
-        t += turnaroundUs;
+        t += turnaroundUs + s->delayUs;
         std::vector<uint8_t> body;
         body.push_back(s->errByte);
         body.insert(body.end(), s->mem + addr, s->mem + addr + dl);
@@ -198,7 +240,12 @@ class Line : public coproc::HalfDuplexPort {
           --s->garble;
           pkt[n - 1] = static_cast<uint8_t>(pkt[n - 1] ^ 0x5A);
         }
-        for (size_t b = 0; b < n; ++b) rx.push_back({t + static_cast<uint32_t>(b + 1) * ft::BYTE_US, pkt[b]});
+        for (size_t b = 0; b < n; ++b) {
+          int k = static_cast<int>(b);
+          bool lost = s->dropFrom >= 0 && k >= s->dropFrom && k < s->dropFrom + s->dropCount;
+          if (!lost) rx.push_back({t + static_cast<uint32_t>(b + 1) * ft::BYTE_US, pkt[b]});
+        }
+        s->dropFrom = -1;
         t += static_cast<uint32_t>(n) * ft::BYTE_US;
       }
       wireFree = t;
@@ -215,7 +262,25 @@ class Line : public coproc::HalfDuplexPort {
     }
   }
 
-  std::deque<Byte> rx;
+  // Bytes whose time has come leave the wire for the port's input, stamped.
+  void arrive() {
+    while (!rx.empty() && rx.front().at <= now) {
+      if (!haveFirst) {
+        haveFirst = true;
+        firstAt = rx.front().at;
+      }
+      newestAt = rx.front().at;
+      ++rxCount;
+      arrived.push_back(rx.front().b);
+      rx.pop_front();
+    }
+  }
+
+  std::deque<Byte> rx;  // on the wire, in time order
+  std::deque<uint8_t> arrived;
+  bool haveFirst = false;
+  uint32_t firstAt = 0;
+  uint32_t newestAt = 0;
   uint32_t wireFree = 0;
 };
 

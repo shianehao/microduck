@@ -67,8 +67,10 @@ constexpr uint16_t GOAL_PWM_MAX = 885;
 constexpr size_t MAX_LINE = 1024;
 
 // Room for the longest line the core writes: a `state` with every optional member, every number at
-// its longest. `test_state_json` checks the worst case fits.
-constexpr size_t MAX_OUT_LINE = 2048;
+// its longest (`test_state_json` checks it fits), and the hello answer with every counter at its
+// widest (`test_bmi270`). 2048 until 0.11, whose bus diagnosis took that answer to about 2.1 KB at
+// its widest; robotd takes lines up to 8 KB.
+constexpr size_t MAX_OUT_LINE = 3072;
 
 // The board sketch's receive ring (byte_ring.h), between the USB receive interrupt and the loop:
 // how much the host may send while the loop is busy elsewhere. A power of two. 4 KB through 0.4,
