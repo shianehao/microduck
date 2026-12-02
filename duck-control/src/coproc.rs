@@ -96,6 +96,9 @@ pub const PROTOCOL: u32 = 2;
 /// so a stream without newlines cannot grow the buffer without bound.
 const MAX_LINE: usize = 8 * 1024;
 
+/// How much of an unreadable line the debug log shows: this many bytes from each end.
+const EXCERPT: usize = 48;
+
 /// Default serial speed. The co-processor's side of the link is its own; 1 Mbps is what a UART
 /// between two 3.3 V parts carries comfortably, and USB CDC ignores it.
 pub const DEFAULT_BAUD: u32 = 1_000_000;
@@ -726,8 +729,9 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
     let mut port = BufReader::new(rx);
     // Bytes, not a `String`: a timeout may fall inside a multi-byte character.
     let mut line: Vec<u8> = Vec::new();
-    // Past `MAX_LINE` without a newline: drop everything up to the next one.
-    let mut skipping = false;
+    // Past `MAX_LINE` without a newline: drop everything up to the next one, keeping only its
+    // length and ends for the debug log.
+    let mut skipping: Option<Dropped> = None;
     loop {
         let buf = match port.fill_buf() {
             Ok([]) => break,
@@ -750,31 +754,34 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
         };
         let newline = buf.iter().position(|&b| b == b'\n');
         let chunk = &buf[..newline.unwrap_or(buf.len())];
-        if !skipping {
-            if line.len() + chunk.len() > MAX_LINE {
-                skipping = true;
+        match &mut skipping {
+            Some(dropped) => dropped.push(chunk),
+            None if line.len() + chunk.len() > MAX_LINE => {
+                let mut dropped = Dropped::starting(&line);
+                dropped.push(chunk);
+                skipping = Some(dropped);
                 line = Vec::new();
-                garbled(
+                count_garbled(
                     shared,
                     &format_args!("a line longer than {MAX_LINE} bytes without its newline"),
                 );
-            } else {
-                line.extend_from_slice(chunk);
             }
+            None => line.extend_from_slice(chunk),
         }
         let used = chunk.len() + usize::from(newline.is_some());
         port.consume(used);
         if newline.is_some() {
-            if !skipping {
-                take_bytes(&line, shared);
+            match skipping.take() {
+                Some(dropped) => dropped.log(),
+                None => take_bytes(&line, shared),
             }
             line.clear();
-            skipping = false;
         }
     }
     // The stream ended in the middle of a line: whatever came is read for what it is.
-    if !skipping {
-        take_bytes(&line, shared);
+    match skipping {
+        Some(dropped) => dropped.log(),
+        None => take_bytes(&line, shared),
     }
     shared.dead.store(true, Ordering::Relaxed);
     // Under the lock, so a first read checking `dead` cannot miss it and wait out its time.
@@ -785,18 +792,125 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
     shared.arrived.notify_all();
 }
 
-fn garbled(shared: &Shared, error: &dyn std::fmt::Display) {
+/// Counts an unreadable line, warning at the 1st, 2nd, 4th, 8th… Returns the count.
+fn count_garbled(shared: &Shared, error: &dyn std::fmt::Display) -> u64 {
     // Counted and skipped: the newline already resynchronised the stream.
     let n = shared.garbled.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
         tracing::warn!(%error, garbled = n, "unreadable line from the co-processor");
     }
+    n
+}
+
+/// Counts an unreadable line and, at `debug`, shows every one: its length and its ends, which is
+/// what tells a line missing its start from one missing its middle without a raw capture.
+fn garbled(shared: &Shared, error: &dyn std::fmt::Display, line: &[u8]) {
+    let n = count_garbled(shared, error);
+    tracing::debug!(
+        garbled = n,
+        len = line.len(),
+        line = %Excerpt::of(line),
+        %error,
+        "unreadable line from the co-processor"
+    );
+}
+
+/// An overlong line being dropped: its length so far and its two ends, for the debug log.
+struct Dropped {
+    len: usize,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl Dropped {
+    fn starting(line: &[u8]) -> Self {
+        let mut dropped = Dropped {
+            len: 0,
+            head: Vec::with_capacity(EXCERPT),
+            tail: Vec::with_capacity(2 * EXCERPT),
+        };
+        dropped.push(line);
+        dropped
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.len += bytes.len();
+        let room = EXCERPT - self.head.len();
+        self.head.extend_from_slice(&bytes[..room.min(bytes.len())]);
+        // Only the last EXCERPT bytes can be the line's tail.
+        self.tail
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(EXCERPT)..]);
+        let excess = self.tail.len().saturating_sub(EXCERPT);
+        self.tail.drain(..excess);
+    }
+
+    fn log(&self) {
+        let excerpt = Excerpt {
+            head: &self.head,
+            tail: &self.tail,
+            len: self.len,
+        };
+        tracing::debug!(
+            len = self.len,
+            line = %excerpt,
+            "dropped a co-processor line longer than {MAX_LINE} bytes"
+        );
+    }
+}
+
+/// A line's first and last `EXCERPT` bytes, escaped so control characters and bytes that are not
+/// UTF-8 show as what they are; the middle, if any was left out, as its length. A log record stays
+/// a couple of hundred characters however long the line.
+struct Excerpt<'a> {
+    head: &'a [u8],
+    tail: &'a [u8],
+    /// The whole line's length: more than `head` and `tail` together if bytes were left out.
+    len: usize,
+}
+
+impl<'a> Excerpt<'a> {
+    fn of(line: &'a [u8]) -> Self {
+        let (head, tail) = if line.len() <= 2 * EXCERPT {
+            (line, &line[line.len()..])
+        } else {
+            (&line[..EXCERPT], &line[line.len() - EXCERPT..])
+        };
+        Excerpt {
+            head,
+            tail,
+            len: line.len(),
+        }
+    }
+}
+
+impl std::fmt::Display for Excerpt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn escaped(bytes: &[u8], f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            for &b in bytes {
+                match b {
+                    b'\\' => f.write_str("\\\\")?,
+                    b'\n' => f.write_str("\\n")?,
+                    b'\r' => f.write_str("\\r")?,
+                    b'\t' => f.write_str("\\t")?,
+                    b' '..=b'~' => write!(f, "{}", b as char)?,
+                    _ => write!(f, "\\x{b:02x}")?,
+                }
+            }
+            Ok(())
+        }
+        escaped(self.head, f)?;
+        let left_out = self.len.saturating_sub(self.head.len() + self.tail.len());
+        if left_out > 0 {
+            write!(f, " …{left_out} bytes… ")?;
+        }
+        escaped(self.tail, f)
+    }
 }
 
 fn take_bytes(line: &[u8], shared: &Shared) {
     match std::str::from_utf8(line) {
-        Ok(line) => take(line.trim(), shared),
-        Err(error) => garbled(shared, &error),
+        Ok(text) => take(text.trim(), shared),
+        Err(error) => garbled(shared, &error, line),
     }
 }
 
@@ -806,7 +920,7 @@ fn take(line: &str, shared: &Shared) {
     }
     let incoming: Incoming = match serde_json::from_str(line) {
         Ok(incoming) => incoming,
-        Err(error) => return garbled(shared, &error),
+        Err(error) => return garbled(shared, &error, line.as_bytes()),
     };
 
     // An error is an answer whatever its `id`: a parse error, or a request with no usable id, is
@@ -853,7 +967,7 @@ fn take(line: &str, shared: &Shared) {
     match incoming.method.as_deref() {
         Some("state") => match serde_json::from_value::<StateFrame>(params) {
             Ok(state) => take_state(state, shared),
-            Err(error) => garbled(shared, &error),
+            Err(error) => garbled(shared, &error, line.as_bytes()),
         },
         // Unprompted: the co-processor has just started — reset, or plugged in. It has lost the
         // desired state, which the next `cmd` carries whole anyway.
@@ -866,7 +980,7 @@ fn take(line: &str, shared: &Shared) {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 latest.restarts += 1;
             }
-            Err(error) => garbled(shared, &error),
+            Err(error) => garbled(shared, &error, line.as_bytes()),
         },
         // Something newer than this host: ignored, as an older robot ignores a newer field.
         _ => {}
@@ -1471,6 +1585,75 @@ mod tests {
         assert_eq!(sensors.positions[0], 0.125);
         assert_eq!(io.last_seq, Some(9));
         assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_short_line_is_shown_whole() {
+        let line = br#"{"method":"state","params":{"seq":1}}"#;
+        assert_eq!(
+            Excerpt::of(line).to_string(),
+            r#"{"method":"state","params":{"seq":1}}"#
+        );
+        assert_eq!(Excerpt::of(b"").to_string(), "");
+        // Exactly two excerpts' worth is still whole: nothing is left out.
+        let edge = vec![b'a'; 2 * EXCERPT];
+        assert_eq!(Excerpt::of(&edge).to_string(), "a".repeat(2 * EXCERPT));
+    }
+
+    #[test]
+    fn a_long_line_is_shown_by_its_ends_and_its_length() {
+        let mut line = vec![b'h'; EXCERPT];
+        line.extend(std::iter::repeat_n(b'm', 1000));
+        line.extend(std::iter::repeat_n(b't', EXCERPT));
+        let shown = Excerpt::of(&line).to_string();
+        assert_eq!(
+            shown,
+            format!(
+                "{} …1000 bytes… {}",
+                "h".repeat(EXCERPT),
+                "t".repeat(EXCERPT)
+            )
+        );
+        // A megabyte costs the log no more than a line does.
+        let huge = vec![b'x'; 1 << 20];
+        assert!(Excerpt::of(&huge).to_string().len() < 2 * EXCERPT + 32);
+    }
+
+    #[test]
+    fn control_characters_and_bytes_that_are_not_utf8_are_escaped() {
+        assert_eq!(
+            Excerpt::of(b"a\tb\r\n\x00\x1b[0m\x7f\\").to_string(),
+            r"a\tb\r\n\x00\x1b[0m\x7f\\"
+        );
+        // Not UTF-8, and UTF-8 that is not ASCII: each byte as itself.
+        assert_eq!(Excerpt::of(b"\xff\xfe").to_string(), r"\xff\xfe");
+        assert_eq!(Excerpt::of("é".as_bytes()).to_string(), r"\xc3\xa9");
+        // A line that lost its start, as the reader bug of PR #15 left them.
+        assert_eq!(
+            Excerpt::of(br#"3,0.4],"imu_ready":true}}"#).to_string(),
+            r#"3,0.4],"imu_ready":true}}"#
+        );
+    }
+
+    #[test]
+    fn a_dropped_line_keeps_its_length_and_ends_across_chunks() {
+        let mut line = b"{\"head\":".to_vec();
+        line.extend(std::iter::repeat_n(b'.', 3 * MAX_LINE));
+        line.extend_from_slice(b"\"tail\x01\"}");
+        let mut dropped = Dropped::starting(&line[..5]);
+        for piece in line[5..].chunks(7) {
+            dropped.push(piece);
+        }
+        assert_eq!(dropped.len, line.len());
+        assert_eq!(dropped.head, line[..EXCERPT]);
+        assert_eq!(dropped.tail, line[line.len() - EXCERPT..]);
+        let excerpt = Excerpt {
+            head: &dropped.head,
+            tail: &dropped.tail,
+            len: dropped.len,
+        };
+        assert_eq!(excerpt.to_string(), Excerpt::of(&line).to_string());
+        assert!(excerpt.to_string().ends_with(r#""tail\x01"}"#));
     }
 
     #[test]

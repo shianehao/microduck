@@ -71,7 +71,9 @@ ctest --test-dir /tmp/coproc-build --output-on-failure
 ```
 
 `coproc_tests` is the suite; `coproc_tests [substring]` runs the cases whose name contains it.
-`coproc_tests_small` is the same suite on a 4 KB arena, which ctest uses to exhaust it on purpose.
+`coproc_tests_small` is the same suite on a 4 KB arena, half the board's, and ctest runs all of
+it: the arena runs out on purpose in some cases, and nothing may crash or write a cut line when it
+does (since 0.10 the hello answer degrades instead, `docs/design/coproc.md` §6.1).
 Each test's comment says which failure it prevents.
 
 ## Without the board: a fake co-processor, and the checker
@@ -89,7 +91,7 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.9 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.10 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 
 The checker plays the host against any co-processor — either fake now, the board later — and
@@ -337,13 +339,15 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 131824 bytes (13%) of program storage space. Maximum is 983040 bytes.
+Sketch uses 131968 bytes (13%) of program storage space. Maximum is 983040 bytes.
 Global variables use 70720 bytes (26%) of dynamic memory, leaving 191424 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.9 usbfix`, fake servos and the BMI270, in the container on
-2026-12-02. With `--define COPROC_IMU_BMI270=0` (`… usbfix fakeimu`) it is 106632 and 68920; with
-`--define COPROC_BUS_FEETECH=1` (`… usbfix feetech-ro`, and the BMI270) 135344 and 73048. 0.9's
+(That is `microduck-coproc/0.10 usbfix`, fake servos and the BMI270, in the container on
+2026-12-02. With `--define COPROC_IMU_BMI270=0` (`… usbfix fakeimu`) it is 106832 and 68920; with
+`--define COPROC_BUS_FEETECH=1` (`… usbfix feetech-ro`, and the BMI270) 135488 and 73048. 0.10's
+hello answer that degrades rather than going unanswered (coproc.md §6.1) cost 144–200 bytes of
+flash and no RAM; 0.9 was 131824, 106632 and 135344. 0.9's
 fakes naming themselves in hello cost 64 bytes of flash (144 with both fakes). 0.8 was 131760,
 106488 and 135344 with the same RAM. The
 BMI270's 25 KB is 8 KB of Bosch's configuration file, the rest the driver, the fusion, the board
@@ -767,6 +771,7 @@ Things to know:
 | `No device found` / upload times out | double-tap reset (step 5) and use the port it shows then |
 | the checker sees no `state` | another program has the port open, or the wrong port |
 | the checker's rate check fails | report it, with `coproc_tool.py stats` (`loop_max_us`, `tx_dropped`) |
+| `robotd` logs `unreadable line from the co-processor` | run it with `RUST_LOG=info,duck_control::coproc=debug` to see every such line's length and ends (`docs/design/coproc.md` §3), and report them with `coproc_tool.py stats` |
 | `robotd` logs `the co-processor refused a request` | run `coproc_tool.py bench` and `stats` and report both; see [Finding the lost bytes](#finding-the-lost-bytes-pr-9) and `docs/design/coproc.md` §6.2 |
 
 ### What to report back
@@ -914,7 +919,7 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-fakeimu --
 It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the Feetech driver with
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
 `usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `fakeimu` with the fake IMU — so
-`microduck-coproc/0.9 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+`microduck-coproc/0.10 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
 and `robotctl health` shows them as they were when `robotd` opened the port. The board's rotation
@@ -933,7 +938,7 @@ stays the fake, and nothing is wired but USB. Each step says what to look for; r
    arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P
    ```
-   Want `firmware` `microduck-coproc/0.9 usbfix` (0.8: `…/0.8 usbfix`; 0.7: `… usbfix bmi270`), `bus` with `driver` `fake` (0.9 on), and in `imu`: `state` `running`,
+   Want `firmware` `microduck-coproc/0.10 usbfix` (0.9: `…/0.9 usbfix`; 0.8: `…/0.8 usbfix`; 0.7: `… usbfix bmi270`), `bus` with `driver` `fake` (0.9 on), and in `imu`: `state` `running`,
    `init_failures` 0, `chip_id` 36 (0x24), `internal_status` 1, `i2c_errors` 0, `init_ms` about
    500, and — if the board lay still since it started — `ready` true with `ready_ms` about 1500.
    What else means:

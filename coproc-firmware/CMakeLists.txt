@@ -45,7 +45,9 @@ add_executable(coproc_tests ${COPROC_TEST_SOURCES})
 target_link_libraries(coproc_tests PRIVATE coproc_core Threads::Threads)
 target_compile_options(coproc_tests PRIVATE -Wall -Wextra -Werror)
 
-# The same core with an arena small enough to exhaust on purpose.
+# The same core with half the board's arena, to exhaust on purpose — and the whole suite runs on it:
+# the core must neither crash nor write a cut line whatever the arena, and the hello answer, its
+# longest line, degrades rather than going unanswered (coproc.md §6.1).
 add_library(coproc_core_small STATIC ${COPROC_CORE_SOURCES})
 target_include_directories(coproc_core_small PUBLIC core third_party/ArduinoJson)
 target_compile_definitions(coproc_core_small PUBLIC COPROC_JSON_ARENA_BYTES=4096)
@@ -64,4 +66,4 @@ target_compile_options(coproc_pty PRIVATE ${COPROC_FLAGS})
 
 enable_testing()
 add_test(NAME coproc_tests COMMAND coproc_tests)
-add_test(NAME coproc_tests_small_arena COMMAND coproc_tests_small arena_exhaustion)
+add_test(NAME coproc_tests_small_arena COMMAND coproc_tests_small)

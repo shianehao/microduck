@@ -1,7 +1,8 @@
 # The co-processor backend — a microcontroller owns the bus
 
 Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
-`bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1)
+`bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1;
+firmware 0.10: a hello answer that does not fit degrades, §6.1)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -50,7 +51,10 @@ Newline-delimited JSON shaped like a pared-down JSON-RPC 2.0: no `"jsonrpc"` mem
 one peer. A line that will not parse is counted and skipped; the newline is the resynchronisation
 point. The host's reader keeps a partial line across its port's 5 ms read timeouts, since the
 firmware can take several loop passes to get one line out; only a line past 8 KB without its
-newline is dropped, up to the next newline, and counted once. The host flushes the port's input when it opens it, so frames buffered before it started
+newline is dropped, up to the next newline, and counted once. `robotd` warns about unreadable lines
+at the 1st, 2nd, 4th, 8th… and logs every one at `debug` (`RUST_LOG=duck_control::coproc=debug`):
+its length and its first and last 48 bytes, escaped, so a line missing its start or its middle
+shows as such; an overlong line is logged with its full length when its newline comes. The host flushes the port's input when it opens it, so frames buffered before it started
 are never read. Units are the robot's own — radians, rad/s, mA, volts, °C — and the IMU is already in the
 trunk frame, the same shapes the simulator sends, so nothing on the host converts. Joints are in
 `duck_ipc_proto::JOINT_NAMES` order. About 1 KB a tick, 50 KB/s at 50 Hz.
@@ -383,6 +387,14 @@ The first firmware had to choose in places the list above leaves open. These are
 - **Unknown members are ignored, and `targets: null` is treated as absent.**
 - **After a servo `reboot`, cached settings are forgotten**, so the next `cmd` writes gain and torque
   again.
+- **The hello answer degrades rather than going unanswered.** It is the longest line the firmware
+  writes, and a line that does not fit `MAX_OUT_LINE` or the JSON arena is never written cut —
+  it is dropped and counted in `out_overflow`. For hello the firmware then tries again smaller:
+  without `bus` and `imu`, then `protocol` and `firmware` alone; the answer that fits carries the
+  `out_overflow` that the larger ones cost. The request's own document gives the arena back before
+  the answer is built. On the board's 8 KB arena the full answer fits with room (3.3 KB on the
+  host's 64-bit build, the widest counters); the host build with a 4 KB arena runs the whole test
+  suite to keep it so.
 - **A parse error is answered with `"id":null`**, the JSON-RPC convention, since there is no `id` to
   echo; the host logs and counts it like any error.
 - The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's

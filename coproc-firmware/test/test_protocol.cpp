@@ -26,6 +26,55 @@ TEST(hello_is_answered_with_the_protocol_and_the_same_id) {
   CHECK(a[0]["error"].isNull());
 }
 
+// The hello answer is the longest line the core writes. When it does not fit — MAX_OUT_LINE, or
+// the arena on the small-arena build, stretched here by a long firmware name — it degrades rather
+// than going unanswered or going out cut: first without `bus` and `imu`, then without `link`, each
+// size that did not fit counted in `out_overflow`. Nothing that fits nowhere is written at all.
+TEST(a_hello_answer_too_long_for_the_line_degrades_and_says_so) {
+  struct Case {
+    size_t firmware;   // characters of firmware name
+    bool link, stats;  // what the answer carries; neither link nor stats: protocol and firmware
+    uint32_t overflow;  // sizes that did not fit
+    bool answered;
+  };
+  const Case cases[] = {
+      {16, true, true, 0, true},       // everything
+      {1300, true, false, 1, true},    // without bus and imu
+      {1800, false, false, 2, true},   // protocol and firmware alone
+      {2100, false, false, 3, false},  // nothing fits: no answer, and nothing cut
+  };
+  for (const Case& c : cases) {
+    std::string name(c.firmware, 'f');
+    coproc::Config config;
+    config.firmware = name.c_str();
+    auto r = make(config);
+    r->clear();
+    r->send(R"({"id":5,"method":"hello","params":{"protocol":2}})");
+    for (const std::string& l : r->link.lines) {
+      CHECK(l.size() <= coproc::MAX_OUT_LINE);
+      CHECK(!l.empty() && l.back() == '\n');
+    }
+    CHECK_EQ(r->core.counters().outOverflow, c.overflow);
+    // On the small-arena build it is the arena that runs out first, so both limits are exercised.
+    if (coproc::JSON_ARENA_BYTES <= 4096 && c.overflow > 0) CHECK(r->core.arena().failures() > 0);
+    CHECK_EQ(r->core.arena().inUse(), size_t(0));
+    auto a = r->answers();
+    // And the core goes on: the stream is not held up by an answer it could not write.
+    r->state();
+    CHECK_EQ(a.size(), size_t(c.answered ? 1 : 0));
+    if (a.size() != 1) continue;
+    CHECK_EQ(a[0]["id"].as<uint64_t>(), uint64_t(5));
+    ArduinoJson::JsonObjectConst result = a[0]["result"];
+    CHECK_EQ(result["protocol"].as<uint32_t>(), coproc::PROTOCOL);
+    CHECK_EQ(std::string(result["firmware"].as<const char*>()), name);
+    CHECK_EQ(result["link"].is<ArduinoJson::JsonObjectConst>(), c.link);
+    CHECK_EQ(result["bus"].is<ArduinoJson::JsonObjectConst>(), c.stats);
+    CHECK_EQ(result["imu"].is<ArduinoJson::JsonObjectConst>(), c.stats);
+    // The smaller answer reports the larger one that was dropped.
+    if (c.link) CHECK_EQ(result["link"]["out_overflow"].as<uint32_t>(), c.overflow);
+  }
+}
+
 // §3.2.1: a version skew is logged and served, never refused — refusing it would leave a robot
 // that could walk standing still over a number.
 TEST(hello_from_another_protocol_is_served_not_refused) {
