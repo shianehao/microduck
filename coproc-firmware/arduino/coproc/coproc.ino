@@ -140,9 +140,11 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.8 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.9 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "fakeimu" the fake IMU (default: the BMI270, which 0.7
-// marked "bmi270" while it was the switch).
+// marked "bmi270" while it was the switch). They are for a person: what a program needs to know —
+// whether the servos or the IMU are fakes — the hello result says in `bus.driver` and
+// `imu.driver` (since 0.9, coproc.md §3.2.1).
 #if !COPROC_BUS_FEETECH
 #define COPROC_BUS_NAME ""
 #elif COPROC_FEETECH_READ_ONLY
@@ -155,7 +157,7 @@ extern "C" {
 #else
 #define COPROC_IMU_NAME " fakeimu"
 #endif
-#define COPROC_FIRMWARE "microduck-coproc/0.8 usbfix" COPROC_BUS_NAME COPROC_IMU_NAME
+#define COPROC_FIRMWARE "microduck-coproc/0.9 usbfix" COPROC_BUS_NAME COPROC_IMU_NAME
 
 namespace {
 

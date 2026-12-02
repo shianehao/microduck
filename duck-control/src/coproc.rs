@@ -159,9 +159,10 @@ pub struct HelloReport {
     /// The firmware's name and version, with its build markers (`microduck-coproc/0.8 usbfix`).
     pub firmware: Option<String>,
     pub link: Option<LinkCounters>,
-    /// Only from a build with a real servo bus driver; fake servos report none.
+    /// From a build with a real servo bus driver, and since firmware 0.9 from the fake servos too,
+    /// with `driver` `"fake"` (coproc.md §3.2.1). Before 0.9 the fake reported none.
     pub bus: Option<BusCounters>,
-    /// Only from a build with a real IMU driver; the fake IMU reports none.
+    /// From a build with a real IMU driver, and since 0.9 from the fake IMU (`"fake"`) too.
     pub imu: Option<ImuCounters>,
 }
 
@@ -1433,6 +1434,25 @@ mod tests {
         assert_eq!(imu.ready, Some(true));
         assert_eq!((imu.samples, imu.missed), (Some(7511), Some(22)));
         assert_eq!(imu.last_error.as_deref(), Some(""));
+    }
+
+    /// Firmware 0.9's fake body names itself: `bus.driver` and `imu.driver` are `"fake"`, with
+    /// only the counters it can keep. Kept as sent, so health can mark what the fakes made up.
+    #[test]
+    fn a_fake_body_hello_result_keeps_its_driver_names() {
+        let (mut io, mut mcu, _heard) = pair();
+        let result = r#"{"id":1,"result":{"protocol":2,"firmware":"microduck-coproc/0.9 pty fakeimu","link":{"garbled":0},"bus":{"driver":"fake","cycles":5,"replies":0,"timeouts":0,"bad_checksum":0,"bad_frames":0,"echo_seen":0,"queue_full":0,"refused":0,"reboots":0,"cycle_max_us":0,"poll_max_us":0,"stale":0},"imu":{"driver":"fake","state":"running","last_error":"","ready":true,"ready_ms":0,"init_ms":0,"init_attempts":0,"init_failures":0,"restarts":0,"reads":5,"samples":5,"duplicates":0,"missed":0,"i2c_errors":0,"saturated":0,"still_windows":0,"read_max_us":0,"step_max_us":0,"chip_id":0,"internal_status":0,"cross_sense":0,"bias":[0,0,0]}}}"#;
+        mcu.write_all(format!("{result}\n").as_bytes()).unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.status().hello.is_some()));
+        let hello = io.status().hello.unwrap();
+        let bus = hello.bus.expect("bus");
+        assert_eq!(bus.driver.as_deref(), Some("fake"));
+        assert_eq!((bus.cycles, bus.stale), (Some(5), Some(0)));
+        let imu = hello.imu.expect("imu");
+        assert_eq!(imu.driver.as_deref(), Some("fake"));
+        assert_eq!(imu.ready, Some(true));
     }
 
     /// An older firmware answers with `protocol` alone, or with a `link` that lacks fields added

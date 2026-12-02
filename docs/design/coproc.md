@@ -1,7 +1,7 @@
 # The co-processor backend — a microcontroller owns the bus
 
 Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
-`bus.coproc`; the co-processor in `robot.health`)
+`bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -175,8 +175,15 @@ step it is on), `last_error` (why the last start-up failed or running stopped), 
 `ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
 succeeded), `init_attempts`, `init_failures`, `restarts`, `reads`, `samples`, `duplicates`,
 `missed`, `i2c_errors`, `saturated`, `still_windows`, `read_max_us`, `step_max_us`, `chip_id`,
-`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame). `coproc_tool.py stats` prints
-`link`, `bus` and `imu`.
+`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame). Since firmware 0.9 the fakes
+report themselves too, with `driver` `"fake"`: the fake servo bus sends `bus` (`cycles` its joint
+reads, every other counter 0), the fake IMU sends `imu` (`state` `running`, `ready`, and `reads`
+and `samples` its reads). **`driver` is how a host tells a fake from hardware** — the firmware
+string's markers are for a person, and a plain build names none — so it is the one field that is
+more than a counter: a `bus.driver` of `"fake"` says the voltage, temperatures and joint readings
+in `state` are made up (7.6 V and 30 °C), an `imu.driver` of `"fake"` that the trunk is. A
+firmware before 0.9 sends neither member from its fakes, and the host then reads the driver as
+unknown, not as fake. `coproc_tool.py stats` prints `link`, `bus` and `imu`.
 
 **What the host does with them: shows them, nothing else.** It acts on none of the four. It keeps
 `firmware` and a subset of the counters — `link`'s `garbled`, `errors`, `overlong`,
@@ -188,7 +195,11 @@ carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70) beside what th
 the link itself: lines it could not read, refusals, unprompted `hello`s, links opened. Each member
 is read on its own and every field is optional: a firmware without them, or with a member whose
 shape changed, costs that member and nothing else. `robotctl health` prints them and says, in a
-`check:` line, what is worth a look (`CoprocHealth::concerns`; never `healthy`).
+`check:` line, what is worth a look (`CoprocHealth::concerns`; never `healthy`). A fake named in
+`driver` (`CoprocHealth::bus_is_fake`, `imu_is_fake`) is marked where its numbers are shown — `bus`,
+`battery` and `motors` read `(fake bus)`, `imu` reads `(fake IMU)` — and is not a concern: a bench
+is not a fault, and the verdict does not change. The snapshot's age is told to the second under a
+minute (`just now` only for the first two).
 
 **They are the answer to this link's `hello`, and are not refreshed.** Counted from the
 co-processor's boot, read once when the link opened, and reported with their age. Re-sending

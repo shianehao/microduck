@@ -1,8 +1,13 @@
 // A body made of nothing, behind the core's interfaces.
 //
 // For the host tests, the pty simulator, and the sketch's default build (the Feetech driver is
-// behind a build switch; the BMI270 driver does not exist yet) — so the protocol can be brought up
-// on the board, and checked with `coproc_tool.py check`, before a single servo is wired. Header-only and allocation-free for that last reason.
+// behind a build switch, and the fake IMU behind another) — so the protocol can be brought up on
+// the board, and checked with `coproc_tool.py check`, before a single servo is wired. Header-only
+// and allocation-free for that last reason.
+//
+// Both say they are fakes, in the hello result's `bus.driver` and `imu.driver` ("fake", since 0.9,
+// coproc.md §3.2.1): the voltage and temperatures below are made up, and a host has to be able to
+// tell them from a measurement without parsing the firmware string.
 #pragma once
 
 #include <string.h>
@@ -97,6 +102,15 @@ class FakeBus : public Bus {
     return BusStatus::Ok;
   }
 
+  // Names itself, so the host can mark what it reports (7.6 V, 30 °C) as made up. `cycles` is the
+  // joint reads; the rest of a real driver's counters have nothing to count here.
+  bool stats(BusStats& out) override {
+    out = BusStats();
+    out.driver = "fake";
+    out.cycles = reads;
+    return true;
+  }
+
   // writeGoals while torque was off, not immediately followed by torque on.
   uint32_t contractBreaches() const { return breaches + (goalsWhileOff ? 1 : 0); }
 
@@ -145,6 +159,16 @@ class FakeImu : public Imu {
     out.quat[2] = 0.0f;
     out.quat[3] = 0.0f;
     out.ready = ready;
+    return true;
+  }
+  // Names itself, for the same reason as FakeBus: its upright trunk is not a measurement.
+  bool stats(ImuStats& out) override {
+    out = ImuStats();
+    out.driver = "fake";
+    out.state = "running";
+    out.ready = ready;
+    out.reads = n;
+    out.samples = n;
     return true;
   }
   bool ready = true;

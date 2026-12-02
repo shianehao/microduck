@@ -10136,7 +10136,8 @@ mod tests {
             health.imu.as_ref().and_then(|m| m.state.as_deref()),
             Some("running")
         );
-        assert!(health.bus.is_none(), "fake servos report no bus section");
+        assert!(health.bus.is_none(), "a 0.8 fake body sends no bus section");
+        assert!(!health.bus_is_fake(), "and unknown is not fake");
         assert_eq!(health.concerns(), Vec::<String>::new());
 
         let first = health.counters_age_ms.expect("an age");
@@ -10145,6 +10146,44 @@ mod tests {
         assert!(later >= first + 30, "the age moves on: {first} → {later}");
         drop(safety);
         coproc.join().unwrap();
+    }
+
+    /// A 0.9 fake body names its drivers `fake`, and health carries the names through so a client
+    /// can mark what they made up; the snapshot's age is moved on to the moment health is asked.
+    #[test]
+    fn coproc_health_carries_the_fake_drivers_and_ages_the_snapshot() {
+        use duck_control::coproc::{BusCounters, CoprocStatus, HelloReport, ImuCounters};
+        let status = CoprocStatus {
+            connected: true,
+            links: 1,
+            hello: Some(HelloReport {
+                protocol: 2,
+                firmware: Some("microduck-coproc/0.9 usbfix".into()),
+                bus: Some(BusCounters {
+                    driver: Some("fake".into()),
+                    ..Default::default()
+                }),
+                imu: Some(ImuCounters {
+                    driver: Some("bmi270".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            hello_age: Some(Duration::from_secs(9)),
+            ..Default::default()
+        };
+        let sample = CoprocSample {
+            health: coproc_health(&status),
+            at: Instant::now() - Duration::from_secs(2),
+        };
+        let health = sample.now();
+        assert!(health.bus_is_fake());
+        assert!(!health.imu_is_fake());
+        let age = health.counters_age_ms.unwrap();
+        assert!(
+            (11_000..12_000).contains(&age),
+            "9 s at the sample, 2 s since: {age}"
+        );
     }
 
     /// Which body the loop drives. The command line wins over `[bus]` (a laptop running a robot's

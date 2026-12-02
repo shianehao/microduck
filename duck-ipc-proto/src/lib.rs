@@ -5159,10 +5159,11 @@ pub struct CoprocHealth {
     pub refused: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<CoprocLinkCounters>,
-    /// Only from a firmware with a real servo bus driver.
+    /// From a firmware with a real servo bus driver, and since firmware 0.9 from the fake one too,
+    /// whose `driver` is then [`CoprocHealth::FAKE_DRIVER`]. Absent: this firmware does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bus: Option<CoprocBusCounters>,
-    /// Only from a firmware with a real IMU driver.
+    /// From a firmware with a real IMU driver, and since firmware 0.9 from the fake one too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imu: Option<CoprocImuCounters>,
 }
@@ -5249,6 +5250,28 @@ impl CoprocHealth {
     /// Missed IMU samples above this share (percent) of the samples due are worth saying. A bare
     /// board under heavy USB traffic missed 0.3 % (`coproc-firmware/README.md`), which is not.
     pub const IMU_MISSED_PERCENT: u64 = 1;
+
+    /// The `driver` a co-processor's fake servo bus or fake IMU names itself with in its `hello`
+    /// result (`coproc.md` §3.2.1, firmware 0.9 on).
+    pub const FAKE_DRIVER: &'static str = "fake";
+
+    /// The co-processor said its servo bus is a fake: the battery, the servo temperatures and the
+    /// joint readings behind this robot's health are made up by its firmware, not measured.
+    /// `false` when it said otherwise *or said nothing* (a firmware before 0.9): unknown is not
+    /// shown as fake.
+    pub fn bus_is_fake(&self) -> bool {
+        self.bus
+            .as_ref()
+            .is_some_and(|b| b.driver.as_deref() == Some(Self::FAKE_DRIVER))
+    }
+
+    /// The co-processor said its IMU is a fake (an upright, still trunk), as for
+    /// [`Self::bus_is_fake`].
+    pub fn imu_is_fake(&self) -> bool {
+        self.imu
+            .as_ref()
+            .is_some_and(|m| m.driver.as_deref() == Some(Self::FAKE_DRIVER))
+    }
 
     /// What in this report is worth a person's attention, in words, most pressing first. Empty on
     /// a co-processor with nothing to say. Never consulted by `healthy`.
@@ -8981,6 +9004,48 @@ mod tests {
                 "IMU failed"
             ]
         );
+    }
+
+    /// A fake is named, not guessed: `driver: "fake"` in `bus` or `imu` marks that part fake, a
+    /// real driver's name or a firmware that sends no such member (before 0.9) marks nothing —
+    /// whatever its firmware string says. And a fake body is not a concern: it is a bench, not a
+    /// fault, and `healthy` never reads any of this.
+    #[test]
+    fn coproc_fakes_are_what_the_firmware_names_fake() {
+        let unknown = CoprocHealth {
+            connected: true,
+            firmware: Some("microduck-coproc/0.8 usbfix".into()),
+            ..Default::default()
+        };
+        assert!(!unknown.bus_is_fake() && !unknown.imu_is_fake());
+
+        let fake: CoprocHealth = serde_json::from_str(
+            r#"{"connected":true,"links":1,"restarts":0,"garbled":0,"refused":0,
+                "bus":{"driver":"fake","cycles":12,"timeouts":0,"stale":0},
+                "imu":{"driver":"fake","state":"running","ready":true,"samples":12}}"#,
+        )
+        .unwrap();
+        assert!(fake.bus_is_fake() && fake.imu_is_fake());
+        assert_eq!(fake.concerns(), Vec::<String>::new());
+
+        let real = CoprocHealth {
+            bus: Some(CoprocBusCounters {
+                driver: Some("feetech".into()),
+                ..Default::default()
+            }),
+            imu: Some(CoprocImuCounters {
+                driver: Some("bmi270".into()),
+                ..Default::default()
+            }),
+            ..fake.clone()
+        };
+        assert!(!real.bus_is_fake() && !real.imu_is_fake());
+
+        let half = CoprocHealth {
+            imu: real.imu.clone(),
+            ..fake
+        };
+        assert!(half.bus_is_fake() && !half.imu_is_fake());
     }
 
     /// A `robot.state` frame from a `robotd` predating odometry has no `odom`

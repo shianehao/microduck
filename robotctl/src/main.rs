@@ -2595,7 +2595,14 @@ fn render_health(report: &HealthReport) -> String {
                 }
                 (n, _) => format!("{n} consecutive read failures"),
             };
-            let _ = writeln!(out, "  {:<9} {bus}", "bus");
+            // A co-processor that names its servo bus or IMU a fake (`coproc.md` §3.2.1) makes up
+            // what the lines below read from them: say so on each, so a bench's 7.60 V is never
+            // read as a battery. Nothing when it does not say (a firmware before 0.9), and the
+            // verdict above never looks.
+            let fake_bus = health.coproc.as_ref().is_some_and(|c| c.bus_is_fake());
+            let fake_imu = health.coproc.as_ref().is_some_and(|c| c.imu_is_fake());
+            let bus_tag = if fake_bus { " (fake bus)" } else { "" };
+            let _ = writeln!(out, "  {:<9} {bus}{bus_tag}", "bus");
 
             if let Some(imu) = &health.imu {
                 // Ticks are what make a stale count mean anything: 9 of them is a healthy board
@@ -2627,13 +2634,14 @@ fn render_health(report: &HealthReport) -> String {
                 };
                 let _ = writeln!(
                     out,
-                    "  {:<9} {}{stale}",
+                    "  {:<9} {}{}{stale}",
                     "imu",
                     match (imu.missing, imu.ready) {
                         (true, _) => "not answering on the motor bus — is it plugged in?",
                         (false, true) => "ready",
                         (false, false) => "not ready",
                     },
+                    if fake_imu { " (fake IMU)" } else { "" },
                 );
             }
 
@@ -2650,14 +2658,14 @@ fn render_health(report: &HealthReport) -> String {
             if let Some(b) = &health.battery {
                 let _ = writeln!(
                     out,
-                    "  {:<9} {:.2} V ({:.0}%)",
+                    "  {:<9} {:.2} V ({:.0}%){bus_tag}",
                     "battery", b.volts, b.percent
                 );
             }
             if let Some(m) = &health.motors {
                 let _ = writeln!(
                     out,
-                    "  {:<9} {:.0} °C max ({}) · {:.0} °C mean",
+                    "  {:<9} {:.0} °C max ({}) · {:.0} °C mean{bus_tag}",
                     "motors", m.max_c, m.hottest, m.mean_c
                 );
             }
@@ -3045,10 +3053,9 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
     // reading an IMU line that says "not ready" under a live `imu ready` above it.
     let counters = c.link.is_some() || c.imu.is_some() || c.bus.is_some();
     if counters {
-        let age = c.counters_age_ms.map_or_else(
-            || "at an unknown time".to_owned(),
-            |ms| describe_age((ms / 1000) as i64),
-        );
+        let age = c
+            .counters_age_ms
+            .map_or_else(|| "at an unknown time".to_owned(), describe_snapshot_age);
         more(
             &mut out,
             format!("as it reported when the link opened ({age}), counted from its boot:"),
@@ -3072,7 +3079,12 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
             ),
         );
     }
-    if let Some(m) = &c.imu {
+    if c.imu_is_fake() {
+        more(
+            &mut out,
+            "imu   fake — an upright, still trunk, made up by the firmware".to_owned(),
+        );
+    } else if let Some(m) = &c.imu {
         let ready = match m.ready {
             Some(true) => ", ready",
             Some(false) => ", not ready",
@@ -3090,7 +3102,14 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
             ),
         );
     }
-    if let Some(b) = &c.bus {
+    if c.bus_is_fake() {
+        more(
+            &mut out,
+            "bus   fake — no servos: battery, motor temperatures and joints are made up by the \
+             firmware"
+                .to_owned(),
+        );
+    } else if let Some(b) = &c.bus {
         more(
             &mut out,
             format!(
@@ -3121,6 +3140,18 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
         more(&mut out, format!("check: {}", concerns.join("; ")));
     }
     out
+}
+
+/// How old the co-processor's `hello` snapshot is. Finer than [`describe_age`] under a minute,
+/// because this age starts at the link opening rather than at some event hours back: "just now"
+/// for eleven seconds reads as fresher than it is, and on a robot that has just reconnected the
+/// seconds are what tell this link's snapshot from the last one's.
+fn describe_snapshot_age(ms: u64) -> String {
+    match ms / 1000 {
+        0..2 => "just now".to_owned(),
+        s @ 2..60 => format!("{s} s ago"),
+        s => describe_age(s as i64),
+    }
 }
 
 /// How long ago, in the unit a person would pick. Takes an age rather than a timestamp: a clock
@@ -8194,6 +8225,146 @@ mod tests {
             "no counters, no age line: {out}"
         );
         assert!(!out.contains("check:"), "{out}");
+    }
+
+    /// The robot's lines with a co-processor attached, at the numbers the firmware's fake servo
+    /// bus makes up (7.6 V, 30 °C).
+    fn coproc_robot(coproc: proto::CoprocHealth) -> String {
+        render_health(&health_report(
+            Some(proto::HealthResult {
+                healthy: true,
+                battery: Some(proto::Battery {
+                    volts: 7.6,
+                    percent: 63.0,
+                }),
+                motors: Some(proto::MotorThermal {
+                    hottest: "left_hip_yaw".into(),
+                    max_c: 30.0,
+                    mean_c: 30.0,
+                }),
+                bus: proto::BusHealth::default(),
+                imu: Some(proto::ImuHealth {
+                    ready: true,
+                    ..Default::default()
+                }),
+                coproc: Some(coproc),
+                ..Default::default()
+            }),
+            None,
+        ))
+    }
+
+    fn fake_bus() -> proto::CoprocBusCounters {
+        proto::CoprocBusCounters {
+            driver: Some("fake".into()),
+            cycles: Some(300),
+            timeouts: Some(0),
+            stale: Some(0),
+            ..Default::default()
+        }
+    }
+
+    /// A co-processor that names its servo bus a fake: the battery, motors and bus lines say the
+    /// numbers are made up, the co-processor block names the fake instead of its zero counters,
+    /// and the verdict is untouched. Its real BMI270 is not marked.
+    #[test]
+    fn health_marks_what_a_fake_servo_bus_made_up() {
+        let mut c = a_coproc();
+        c.firmware = Some("microduck-coproc/0.9 usbfix".into());
+        c.bus = Some(fake_bus());
+        let out = coproc_robot(c);
+        assert!(out.contains("robot     healthy"), "{out}");
+        assert!(out.contains("  bus       ok (fake bus)\n"), "{out}");
+        assert!(
+            out.contains("  battery   7.60 V (63%) (fake bus)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  motors    30 °C max (left_hip_yaw) · 30 °C mean (fake bus)\n"),
+            "{out}"
+        );
+        assert!(out.contains("  imu       ready\n"), "a real IMU: {out}");
+        assert!(
+            out.contains(
+                "bus   fake — no servos: battery, motor temperatures and joints are made up by \
+                 the firmware\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains(" cycles"),
+            "no zero counters for a fake: {out}"
+        );
+        assert!(
+            out.contains("imu   bmi270 running, ready · 7511 samples"),
+            "{out}"
+        );
+        assert!(!out.contains("check:"), "a bench is not a fault: {out}");
+    }
+
+    /// A fake IMU is marked on the `imu` line and named in the block, as the bus is.
+    #[test]
+    fn health_marks_a_fake_imu() {
+        let mut c = a_coproc();
+        c.bus = Some(fake_bus());
+        c.imu = Some(proto::CoprocImuCounters {
+            driver: Some("fake".into()),
+            state: Some("running".into()),
+            ready: Some(true),
+            samples: Some(300),
+            ..Default::default()
+        });
+        let out = coproc_robot(c);
+        assert!(out.contains("  imu       ready (fake IMU)\n"), "{out}");
+        assert!(
+            out.contains("imu   fake — an upright, still trunk, made up by the firmware\n"),
+            "{out}"
+        );
+        assert!(!out.contains("samples"), "{out}");
+    }
+
+    /// A real bus, and a firmware that says nothing about its bus (before 0.9 a fake sent no
+    /// `bus`): nothing is marked. Unknown is not fake, whatever the firmware string says.
+    #[test]
+    fn health_marks_nothing_without_a_fake_named() {
+        let mut old = a_coproc();
+        old.firmware = Some("microduck-coproc/0.8 usbfix".into());
+        let mut real = a_coproc();
+        real.bus = Some(proto::CoprocBusCounters {
+            driver: Some("feetech".into()),
+            cycles: Some(300),
+            ..Default::default()
+        });
+        for c in [old, real] {
+            let out = coproc_robot(c);
+            assert!(!out.contains("fake"), "{out}");
+            assert!(out.contains("  battery   7.60 V (63%)\n"), "{out}");
+            assert!(out.contains("  bus       ok\n"), "{out}");
+        }
+    }
+
+    /// The snapshot's age: "just now" only for the first two seconds, seconds after that, then
+    /// the coarse units — an eleven-second-old snapshot no longer reads as fresh.
+    #[test]
+    fn coproc_snapshot_age_is_said_in_seconds_under_a_minute() {
+        for (ms, want) in [
+            (0, "just now"),
+            (1_999, "just now"),
+            (2_000, "2 s ago"),
+            (11_400, "11 s ago"),
+            (59_999, "59 s ago"),
+            (60_000, "1 minute ago"),
+            (125_000, "2 minutes ago"),
+            (7_200_000, "2 hours ago"),
+        ] {
+            assert_eq!(describe_snapshot_age(ms), want, "{ms} ms");
+        }
+        let mut c = a_coproc();
+        c.counters_age_ms = Some(11_000);
+        assert!(
+            with_coproc(c).contains("as it reported when the link opened (11 s ago)"),
+            "rendered"
+        );
     }
 
     /// A robot without a co-processor has no such section, rather than an empty one.
