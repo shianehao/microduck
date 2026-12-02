@@ -5,8 +5,9 @@
 // and is tested on the host. This file only connects the core to the board's serial port, clock,
 // servo bus and IMU.
 //
-// By default both the servo bus and the IMU are the core's fakes; the build switches below select
-// the Feetech HD-1910 driver and the onboard BMI270, so by default the protocol runs on a bare
+// By default the servo bus is the core's fake and the IMU is the board's own BMI270 (on since 0.8,
+// once it had run on a bare board); the build switches below select the Feetech HD-1910 driver and
+// put the fake IMU back. Neither default needs anything wired, so the plain build runs on a bare
 // board — checked with `tools/coproc_tool.py check --port /dev/ttyACM0` — with no servo wired.
 // Build: see coproc-firmware/README.md; no flags beyond its plain compile.
 //
@@ -94,9 +95,10 @@
 // ---------------------------------------------------------------------------------------------
 // The IMU: the build switch (coproc.md §6.6, README "The BMI270 and the fusion").
 //
-// COPROC_IMU_BMI270 0 (the default): the fake IMU, upright and still, as every build before 0.7.
-// 1: the onboard BMI270, fused on the board (core/bmi270.h). It is on the board itself, so this
-// needs no wiring. `--define COPROC_IMU_BMI270=1` with tools/cross_compile.sh, as for the bus.
+// COPROC_IMU_BMI270 1 (the default since 0.8): the onboard BMI270, fused on the board
+// (core/bmi270.h). It is on the board itself, so this needs no wiring; checked on a bare board
+// (coproc.md §6.6). 0: the fake IMU, upright, still and always ready, as every default build
+// before 0.8 — `--define COPROC_IMU_BMI270=0` with tools/cross_compile.sh, as for the bus.
 //   COPROC_IMU_I2C_HZ 400000   the internal bus's clock. 100000 if `imu.i2c_errors` climbs.
 //
 // What the core 4.6.0 variant shows (variants/ARDUINO_NANO33BLE/):
@@ -111,7 +113,7 @@
 // - Wire1's begin() allocates its mbed::I2C once, in setup(); every transaction after blocks until
 //   done (a data read: 24 bytes, ~0.6 ms at 400 kHz; a config chunk at start-up, ~1.6 ms).
 #ifndef COPROC_IMU_BMI270
-#define COPROC_IMU_BMI270 0
+#define COPROC_IMU_BMI270 1
 #endif
 #ifndef COPROC_IMU_I2C_HZ
 #define COPROC_IMU_I2C_HZ 400000
@@ -136,9 +138,11 @@ extern "C" {
 #include "nrf_drv_usbd.h"
 }
 
-// "usbfix": the received-length fix of coproc.md §6.2 is in this build (every build has it).
-// "feetech" / "feetech-ro": the HD-1910 driver, read-only or not; nothing: fake servos.
-// "bmi270": the onboard IMU; nothing: the fake IMU.
+// The markers after the version name what a build has. "usbfix": the received-length fix of
+// coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
+// plain build reads "microduck-coproc/0.8 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// read-only or not (default: fake servos); "fakeimu" the fake IMU (default: the BMI270, which 0.7
+// marked "bmi270" while it was the switch).
 #if !COPROC_BUS_FEETECH
 #define COPROC_BUS_NAME ""
 #elif COPROC_FEETECH_READ_ONLY
@@ -147,11 +151,11 @@ extern "C" {
 #define COPROC_BUS_NAME " feetech"
 #endif
 #if COPROC_IMU_BMI270
-#define COPROC_IMU_NAME " bmi270"
-#else
 #define COPROC_IMU_NAME ""
+#else
+#define COPROC_IMU_NAME " fakeimu"
 #endif
-#define COPROC_FIRMWARE "microduck-coproc/0.7 usbfix" COPROC_BUS_NAME COPROC_IMU_NAME
+#define COPROC_FIRMWARE "microduck-coproc/0.8 usbfix" COPROC_BUS_NAME COPROC_IMU_NAME
 
 namespace {
 

@@ -127,6 +127,16 @@ pub const REGISTRY: &[Entry] = &[
         "Cap motor PWM so the motors see ~6 V whatever the battery charge",
     ),
     entry(
+        "bus.coproc",
+        Kind::Text,
+        "Co-processor serial port (/dev/ttyACM0) — set, it owns the servo bus; empty, none",
+    ),
+    entry(
+        "bus.coproc_baud",
+        Kind::Integer,
+        "Co-processor serial speed; USB CDC ignores it",
+    ),
+    entry(
         "bus.impact_guard_v_min",
         Kind::Integer,
         "Impact guard: an impact counts only above this speed toward the goal, rad/s",

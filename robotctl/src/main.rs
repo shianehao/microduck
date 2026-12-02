@@ -2637,6 +2637,13 @@ fn render_health(report: &HealthReport) -> String {
                 );
             }
 
+            // Under the bus and IMU lines because it is what is behind them on a robot built
+            // that way: those two say what the loop makes of the link, this says what is on the
+            // other end of it.
+            if let Some(coproc) = &health.coproc {
+                out.push_str(&render_coproc(coproc));
+            }
+
             // Silent when unknown rather than printing a zero: for the first second of uptime,
             // and on a robot whose bus cannot answer, there is genuinely no reading, and
             // "0.00 V" would read as a dead pack.
@@ -3008,6 +3015,112 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// The co-processor block of `robotctl health`: what it is, its counters a line per part, how old
+/// they are, and what in them is worth a look.
+///
+/// The counters come from its answer to `hello` when the link opened, counted from its boot — the
+/// age line says so, because a number that looks live and is an hour old is how a fixed fault
+/// keeps getting reported. What `robotd` has counted since is on the same line, and is live.
+fn render_coproc(c: &proto::CoprocHealth) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let n = |v: Option<u64>| v.map_or_else(|| "?".to_owned(), |v| v.to_string());
+    let port = c.port.as_deref().unwrap_or("its link");
+
+    let first = match (&c.firmware, c.protocol) {
+        (Some(firmware), Some(protocol)) => format!("{firmware} · protocol {protocol} · {port}"),
+        (None, Some(protocol)) => format!("firmware unnamed · protocol {protocol} · {port}"),
+        // Never answered `hello` on this link: nothing below it to show.
+        (_, None) if c.connected => format!("{port} — no answer to hello yet"),
+        (_, None) => format!("{port} — not connected"),
+    };
+    let _ = writeln!(out, "  {:<9} {first}", "coproc");
+    let more = |out: &mut String, line: String| {
+        let _ = writeln!(out, "  {:<9} {line}", "");
+    };
+
+    // Before the counters, not after: they are a snapshot, and a reader has to know that before
+    // reading an IMU line that says "not ready" under a live `imu ready` above it.
+    let counters = c.link.is_some() || c.imu.is_some() || c.bus.is_some();
+    if counters {
+        let age = c.counters_age_ms.map_or_else(
+            || "at an unknown time".to_owned(),
+            |ms| describe_age((ms / 1000) as i64),
+        );
+        more(
+            &mut out,
+            format!("as it reported when the link opened ({age}), counted from its boot:"),
+        );
+    }
+    if let Some(l) = &c.link {
+        more(
+            &mut out,
+            format!(
+                "link  {} garbled · {} errors · {} dropped · {} size-fixed · ring peak {} B · \
+                 loop max {}",
+                n(l.garbled),
+                n(l.errors),
+                n(l.tx_dropped),
+                n(l.rx_size_fixed),
+                n(l.rx_ring_peak),
+                l.loop_max_us.map_or_else(
+                    || "?".to_owned(),
+                    |us| format!("{:.1} ms", us as f64 / 1000.0)
+                ),
+            ),
+        );
+    }
+    if let Some(m) = &c.imu {
+        let ready = match m.ready {
+            Some(true) => ", ready",
+            Some(false) => ", not ready",
+            None => "",
+        };
+        more(
+            &mut out,
+            format!(
+                "imu   {} {}{ready} · {} samples, {} missed · {} I2C errors",
+                m.driver.as_deref().unwrap_or("driver"),
+                m.state.as_deref().unwrap_or("?"),
+                n(m.samples),
+                n(m.missed),
+                n(m.i2c_errors),
+            ),
+        );
+    }
+    if let Some(b) = &c.bus {
+        more(
+            &mut out,
+            format!(
+                "bus   {} · {} cycles · {} timeouts · {} bad checksums · stale {}",
+                b.driver.as_deref().unwrap_or("driver"),
+                n(b.cycles),
+                n(b.timeouts),
+                n(b.bad_checksum),
+                b.stale
+                    .map_or_else(|| "?".to_owned(), |s| format!("{s:#06x}")),
+            ),
+        );
+    }
+    if counters {
+        more(
+            &mut out,
+            format!(
+                "since then, robotd: {} unreadable, {} refused, {} {}",
+                c.garbled,
+                c.refused,
+                c.links,
+                if c.links == 1 { "link" } else { "links" },
+            ),
+        );
+    }
+    let concerns = c.concerns();
+    if !concerns.is_empty() {
+        more(&mut out, format!("check: {}", concerns.join("; ")));
+    }
+    out
 }
 
 /// How long ago, in the unit a person would pick. Takes an age rather than a timestamp: a clock
@@ -7918,6 +8031,182 @@ mod tests {
         // No battery line and no motors line at all, rather than zeroed ones.
         assert!(!out.contains(" V ("), "{out}");
         assert!(!out.contains("°C"), "{out}");
+    }
+
+    fn a_coproc() -> proto::CoprocHealth {
+        proto::CoprocHealth {
+            port: Some("/dev/ttyACM0".into()),
+            connected: true,
+            links: 1,
+            host_protocol: Some(2),
+            protocol: Some(2),
+            firmware: Some("microduck-coproc/0.8 usbfix".into()),
+            counters_age_ms: Some(125_000),
+            link: Some(proto::CoprocLinkCounters {
+                garbled: Some(0),
+                errors: Some(0),
+                tx_dropped: Some(0),
+                rx_size_fixed: Some(934),
+                rx_ring_peak: Some(1915),
+                loop_max_us: Some(7300),
+                ..Default::default()
+            }),
+            imu: Some(proto::CoprocImuCounters {
+                driver: Some("bmi270".into()),
+                state: Some("running".into()),
+                ready: Some(true),
+                samples: Some(7511),
+                missed: Some(22),
+                i2c_errors: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn with_coproc(coproc: proto::CoprocHealth) -> String {
+        render_health(&health_report(
+            Some(proto::HealthResult {
+                healthy: true,
+                coproc: Some(coproc),
+                ..Default::default()
+            }),
+            None,
+        ))
+    }
+
+    /// A co-processor with nothing wrong: firmware, protocol and port on the first line, its
+    /// counters a line per part, how old they are — and no `check:` line. `rx_size_fixed` and
+    /// 0.3 % missed IMU samples are what a working bare board shows, so neither may read as a
+    /// fault, or the line would be on every robot and read on none.
+    #[test]
+    fn health_renders_a_working_coprocessor_without_alarm() {
+        let out = with_coproc(a_coproc());
+        assert!(
+            out.contains("  coproc    microduck-coproc/0.8 usbfix · protocol 2 · /dev/ttyACM0\n"),
+            "{out}"
+        );
+        assert!(out.contains("934 size-fixed"), "{out}");
+        assert!(out.contains("ring peak 1915 B"), "{out}");
+        assert!(out.contains("loop max 7.3 ms"), "{out}");
+        assert!(
+            out.contains("imu   bmi270 running, ready · 7511 samples, 22 missed"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "as it reported when the link opened (2 minutes ago), counted from its boot:\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("since then, robotd: 0 unreadable, 0 refused, 1 link"),
+            "{out}"
+        );
+        assert!(
+            !out.contains(" cycles"),
+            "fake servos report no bus counters: {out}"
+        );
+        assert!(!out.contains("check:"), "{out}");
+    }
+
+    /// What is worth a look is said in words on one line: a failed IMU with its reason, garbage
+    /// on the link since boot, refusals and a co-processor restart on this link, and a skewed
+    /// protocol — which is served, so it must be visible here rather than only in the journal.
+    #[test]
+    fn health_flags_what_is_abnormal_on_the_coprocessor() {
+        let mut c = a_coproc();
+        c.protocol = Some(1);
+        c.refused = 3;
+        c.restarts = 1;
+        c.link.as_mut().unwrap().garbled = Some(5);
+        let imu = c.imu.as_mut().unwrap();
+        imu.state = Some("failed".into());
+        imu.ready = Some(false);
+        imu.last_error = Some("no answer from the BMI270".into());
+        c.bus = Some(proto::CoprocBusCounters {
+            driver: Some("feetech read-only".into()),
+            cycles: Some(100),
+            timeouts: Some(4),
+            stale: Some(0x0008),
+            ..Default::default()
+        });
+        let out = with_coproc(c);
+        let check = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("check:"))
+            .unwrap_or_else(|| panic!("a check line: {out}"));
+        for want in [
+            "protocol 1, robotd speaks 2",
+            "restarted 1 time since the link opened",
+            "it refused 3 requests",
+            "IMU failed: no answer from the BMI270",
+            "bus 4 servo timeouts",
+            "no fresh reading from",
+            "5 unreadable lines since it booted",
+        ] {
+            assert!(check.contains(want), "{want:?} in {check}");
+        }
+        assert!(
+            out.contains("bus   feetech read-only · 100 cycles · 4 timeouts"),
+            "{out}"
+        );
+        assert!(out.contains("stale 0x0008"), "{out}");
+    }
+
+    /// A co-processor that is not there yet — the port configured, nothing on it — says so on its
+    /// own line, with no counter lines made of question marks.
+    #[test]
+    fn health_renders_a_coprocessor_that_has_not_answered() {
+        let out = with_coproc(proto::CoprocHealth {
+            port: Some("/dev/ttyACM0".into()),
+            connected: false,
+            host_protocol: Some(2),
+            ..Default::default()
+        });
+        assert!(
+            out.contains("  coproc    /dev/ttyACM0 — not connected\n"),
+            "{out}"
+        );
+        assert!(out.contains("check: link down"), "{out}");
+        assert!(!out.contains("link  "), "{out}");
+        assert!(!out.contains("when the link opened"), "{out}");
+    }
+
+    /// An older firmware: protocol only, no name and no counters. Served, and shown as what it is.
+    #[test]
+    fn health_renders_a_coprocessor_that_reports_only_its_protocol() {
+        let out = with_coproc(proto::CoprocHealth {
+            port: Some("/dev/ttyACM0".into()),
+            connected: true,
+            links: 1,
+            host_protocol: Some(2),
+            protocol: Some(2),
+            counters_age_ms: Some(1000),
+            ..Default::default()
+        });
+        assert!(
+            out.contains("  coproc    firmware unnamed · protocol 2 · /dev/ttyACM0\n"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("when the link opened"),
+            "no counters, no age line: {out}"
+        );
+        assert!(!out.contains("check:"), "{out}");
+    }
+
+    /// A robot without a co-processor has no such section, rather than an empty one.
+    #[test]
+    fn health_without_a_coprocessor_has_no_coproc_line() {
+        let out = render_health(&health_report(
+            Some(proto::HealthResult {
+                healthy: true,
+                ..Default::default()
+            }),
+            None,
+        ));
+        assert!(!out.contains("coproc"), "{out}");
     }
 
     /// The two findings that must not hide: a bus that has stopped answering, and an IMU that

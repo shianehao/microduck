@@ -235,6 +235,15 @@ pub trait RobotIo {
     fn census(&mut self) -> Result<Option<Census>> {
         Ok(None)
     }
+
+    /// The co-processor that owns the bus, and the link to it: what it said about itself and
+    /// what this host has counted since. Reads what the backend already holds and sends nothing,
+    /// so it is cheap and never touches the bus.
+    ///
+    /// `None` from every backend that is not a co-processor, which is the default.
+    fn coproc_status(&self) -> Option<crate::coproc::CoprocStatus> {
+        None
+    }
 }
 
 /// Who answered a ping — see [`RobotIo::census`].

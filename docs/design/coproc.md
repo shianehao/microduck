@@ -1,6 +1,7 @@
 # The co-processor backend — a microcontroller owns the bus
 
-Status: draft · Date: 2026-11-29
+Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
+`bus.coproc`; the co-processor in `robot.health`)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -10,7 +11,11 @@ to `robotd` over one serial link. `duck-control/src/coproc.rs` is the host half;
 its host tests, an Arduino sketch, and a fake co-processor and conformance checker. This page is
 what the co-processor owes; the firmware implements it.
 
-Selected with `robotd --coproc <port> [--coproc-baud <baud>]`, wired the way `--sim` is.
+Selected by `bus.coproc = "<port>"` in `robotd.toml` (and `bus.coproc_baud`), or for one run by
+`robotd --coproc <port> [--coproc-baud <baud>]`, which overrides it; wired the way `--sim` is, and
+`--fake` or `--sim` still win over both. Empty, the default, is no co-processor. `robotd init`
+drives the Dynamixel bus itself, so on a co-processor robot it refuses and names
+`robotctl robot init` instead.
 
 ## 1. Why
 
@@ -63,7 +68,7 @@ Every message the link carries, in one table:
 | [`hello`](#311-hello) | request | once per link, on open | — |
 | [`cmd`](#312-cmd) | request | every tick (`write`), and at once on a gain, torque or PWM change | — |
 | [`reboot`](#313-reboot) | request | when `robotd` reboots a servo to clear a latched error | — |
-| [`hello` result](#321-hello-result) | answer | to `hello` | records the protocol; logs a mismatch |
+| [`hello` result](#321-hello-result) | answer | to `hello` | records the protocol; logs a mismatch; keeps the rest for `robot.health` |
 | [error](#322-error) | answer | to any request it cannot honour | logs it with a running count |
 | [`state`](#331-state) | notification | ≥ 50 Hz, continuously | keeps the newest; `read` returns it |
 | [`hello`](#332-hello-notification) | notification | when the co-processor starts | logs a restart; records the protocol |
@@ -79,7 +84,8 @@ are contiguous: a write that failed still used one.
 
 #### 3.1.1 `hello`
 
-Sent once on every new link, before anything else.
+Sent once on every new link, before anything else — and only then: the host never sends one to
+refresh what the answer reports (§3.2.1).
 
 ```json
 {"id":1,"method":"hello","params":{"protocol":2,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
@@ -169,8 +175,29 @@ step it is on), `last_error` (why the last start-up failed or running stopped), 
 `ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
 succeeded), `init_attempts`, `init_failures`, `restarts`, `reads`, `samples`, `duplicates`,
 `missed`, `i2c_errors`, `saturated`, `still_windows`, `read_max_us`, `step_max_us`, `chip_id`,
-`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame). The host ignores all four;
-`coproc_tool.py stats` prints `link`, `bus` and `imu`. Protocol 2 added
+`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame). `coproc_tool.py stats` prints
+`link`, `bus` and `imu`.
+
+**What the host does with them: shows them, nothing else.** It acts on none of the four. It keeps
+`firmware` and a subset of the counters — `link`'s `garbled`, `errors`, `overlong`,
+`rx_size_fixed`, `tx_dropped`, `out_overflow`, `rx_ring_peak`, `rx_ring_full`, `loop_max_us`,
+`connects`; `bus`'s `driver`, `cycles`, `timeouts`, `bad_checksum`, `bad_frames`, `queue_full`,
+`refused`, `stale`; `imu`'s `driver`, `state`, `last_error`, `ready`, `samples`, `missed`,
+`i2c_errors`, `init_failures`, `restarts`, `saturated` — with when they arrived, and `robot.health`
+carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70) beside what the host counts on
+the link itself: lines it could not read, refusals, unprompted `hello`s, links opened. Each member
+is read on its own and every field is optional: a firmware without them, or with a member whose
+shape changed, costs that member and nothing else. `robotctl health` prints them and says, in a
+`check:` line, what is worth a look (`CoprocHealth::concerns`; never `healthy`).
+
+**They are the answer to this link's `hello`, and are not refreshed.** Counted from the
+co-processor's boot, read once when the link opened, and reported with their age. Re-sending
+`hello` would change nothing on today's firmware — the same durations, all or nothing (§6.1) — but
+§3.1.1 says once per link, a co-processor may take a `hello` as a new host, its result is the
+longest line the firmware writes, formatted inside the loop that runs the watchdog, and
+`robot.health` is polled by whoever likes, as often as they like. A live view of the board's
+counters needs a method of its own (a `stats` request, a protocol bump), not a `hello`; until
+then, `coproc_tool.py stats` reads them with `robotd` stopped. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
@@ -556,21 +583,122 @@ driver is built) refuses goals, torque on, gain and torque limit with a bus erro
 but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, the others reading
 0 — never for a robot.
 
+**Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
+between the board's UART and the bus and whether it echoes; the speed and current units; the
+direction table; whether a missing servo in a sync read delays the ones after it; the receive
+interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; the gain scale.
+
+### 6.6 The BMI270 and the fusion
+
+The driver is `coproc-firmware/core/bmi270.h` (`Bmi270`, the chip; `Bmi270Imu`, a `coproc::Imu`),
+over an `I2cPort`, with every register and value in `bmi270_regs.h` and its source; the fusion is
+`imu_fusion.h`; where the board sits is `imu_config.h`. Host-tested on a register-level simulated
+chip (`test/sim_bmi270.h`) alone and under the real core, and on synthetic motion
+(`test/test_imu_fusion.cpp`); `coproc_pty --bmi270` runs it for `coproc_tool.py check`. It has run
+on a bare board (below), and since firmware 0.8 it is **the default** (`COPROC_IMU_BMI270`, 1);
+`COPROC_IMU_BMI270=0` builds the fake IMU instead, and the firmware string then ends in `fakeimu`.
+
+**The chip.** The Nano 33 BLE Sense Rev2's BMI270 is on the board's internal I2C (`Wire1`, P0.14
+and P0.15) at 0x68, behind a switched supply and switched pull-ups that the board core turns on
+before the sketch starts (the sketch's comment cites the variant). Its start-up is Bosch's Sensor
+API's (`bmi2.c` v2.71.8, cited per step in `bmi270_regs.h`): CHIP_ID 0x24, a soft reset, advanced
+power save off, Bosch's 8 KB configuration file uploaded in 64-byte chunks with INIT_CTRL 0 then
+1, INTERNAL_STATUS read until init_ok (first at 140 ms, as Bosch waits), the gyro's cross-axis
+factor from feature page 0, the settings written and read back, then 50 ms for the gyro to start.
+The configuration file is vendored unchanged with its BSD-3-Clause licence in
+`coproc-firmware/third_party/bosch_bmi270/` — not the Arduino library, so the driver stays
+portable and host-testable; Bosch's 328-byte "maximum FIFO" variant was not chosen, because the
+8 KB file is the one proven on this board (Arduino's library loads it).
+
+**Settings, and why.**
+
+| setting | value | why |
+|---|---|---|
+| accelerometer range | ±8 g | a footfall or a fall exceeds ±4 g; a clipped accelerometer only loses the correction, which the gate below drops anyway, but ±8 g keeps impacts measurable for the stats |
+| gyro range | ±2000 °/s | a saturated gyro corrupts the integrated attitude, and a fall reaches several hundred °/s; at 0.061 °/s a count the resolution is still finer than the noise (~0.07 °/s rms) |
+| output rate | 200 Hz, both | four samples per 50 Hz control tick and two per 100 Hz `state` frame; the integration error at the rates a fall reaches is small at 5 ms |
+| filters | performance mode, `normal` bandwidth (−3 dB about 80 Hz accelerometer, 75 Hz gyro) | the datasheet's performance-mode recipe; no extra lag on the gyro the policy reads |
+| reads | one 24-byte burst (status, data, sensor time) every 4 ms | faster than the 5 ms sample period, so none is missed while the loop keeps up; the drdy bit says whether a read found a new sample (about one in five does not) |
+
+**Time.** A sample's interval is the chip's, not the loop's. The Bosch IMUs update their data
+registers on the sensor time's tick — at 200 Hz, as bit 7 of the 25.6 kHz count toggles — so
+`time >> 7` numbers the samples and the difference since the last says how many 5 ms periods a
+sample stands for. A loop that stalls loses samples (`missed`) but not time. Should the BMI270's
+updates not line up with bit 7, an edge read counts a period too few or too many and the next
+corrects it, so the total stays right (on the bare board, 3 missed in a minute at rest). A read
+is ~0.6 ms of I2C at 400 kHz by count and blocks the loop for up to ~1.3 ms on the real bus
+(`read_max_us`), every 4 ms; a start-up step ~2 ms at most (`step_max_us`), so even a restart
+mid-walk never holds the loop for longer, and a start-up takes about 0.5 s.
+
+**Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
+load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
+`failed` with the reason in `last_error`. Running, a failed read is no sample; ten in a row
+(40 ms), or no new sample for 50 ms, start the chip again from its reset (`restarts`).
+
+**What `read` reports.** Running with a sample at most 20 ms old: the fusion's estimate. Running
+with an older one (reads failing): `false`, and the frame is skipped, never sent with an old
+reading. **Not running at all** — starting, restarting, or failed: `true`, with `imu_ready` false
+and a gyro of zeros, so the servos' readings still reach the host. A host gates the policy, the
+fall detector and odometry on `imu_ready`, so those values are never used; and a board whose IMU
+never starts fails the checker's frozen-gyro rule (§3.3.1), as it should.
+
+**The fusion.** Mahony's complementary filter, proportional only, in float:
+
+- The gyro (less its bias) is integrated as an exact rotation per sample. The accelerometer pulls
+  the estimated up toward the measured one at **kp = 0.5 /s** (a 2 s time constant; walking's
+  accelerations, at a few Hz, are left to the gyro), weighted down to nothing as |a| moves from
+  10 % to 20 % away from 1 g, so an impact does not tilt the horizon. Mahony over Madgwick: the
+  same cost, and its correction is a rate whose gain is a time constant, so the gate and the gain
+  have a meaning one can check (`fusion_accelerometer_corrects_a_tilt_error`: 10° closes to 3.7°
+  in 2 s, e⁻¹).
+- **No integral term.** The gyro bias comes from **rest**: one second in which every gyro axis
+  stays within 0.05 rad/s (max − min), every accelerometer axis within 0.5 m/s², the mean rate
+  under 0.05 rad/s on every axis and the mean |a| within 10 % of 1 g. Its mean gyro is the bias,
+  yaw included, which an integral on the accelerometer's error cannot see; every later rest
+  measures it again (`still_windows`), so a bias that drifts with temperature is followed while
+  the robot stands.
+- **No magnetometer.** Yaw starts at 0 at the first rest and drifts only with what is left of the
+  bias — the game rotation vector the XL330 robots' LSM6DSV16X gave (`duck-control/src/imu.rs`).
+
+**`ready`, honestly.** False from start (and from any restart of the chip) until the first rest
+has been measured: the bias is known and the tilt is the rest's mean accelerometer. So a board
+lying still is ready about 1.5 s after power-on (0.5 s of start-up, 1 s of rest), and one that is
+moving is not ready until it has been still for a second — what `robotd` already tells the person
+("IMU converging (keep the robot still)"). Once ready it stays ready through impacts, saturation
+and walking; only a gap of more than 100 ms between samples (the attitude across it is unknown)
+or a restart of the chip clears it. Before ready the estimate follows the accelerometer quickly
+(kp 5 /s) so a view of it is not stale, but it is flagged.
+
+**Frames**, as the host's (`duck-control/src/imu.rs` `ImuData`; the simulator sends the same):
+trunk x forward, y left, z up; `gyro` in the trunk frame; `gravity` world down seen from the trunk,
+`q⁻¹·[0,0,−1]·q`, upright `[0,0,−1]` and pitched forward `+x` (`fall.rs`); `quat` trunk → world,
+scalar first, with w ≥ 0 as the LSM6DSV16X's was. `coproc_tool.py check` checks that a ready
+frame's gravity and quat are unit and agree.
+
+**Mounting.** `IMU_BOARD_TO_TRUNK` (`imu_config.h`) rotates each sample from the board's frame —
+the BMI270's own axes — into the trunk's, accelerometer and gyro alike, before the fusion: the
+role `SflpDecoder::DEFAULT_MOUNT` played on the host. It is **identity until the board is
+mounted** (lying flat, components up, reads upright): neither `porting.md` nor the replica (whose
+body IMU was a separate board) says where it goes. The board's axes, read on the bench: +x towards
+the D2–D12 side, +y towards the USB end, +z out of the component side. The robot standing upright
+sets the rotation.
+
 **Checked on a bare board** (2026-12-01, PR #13; the README has the table): it starts at 400 kHz
 with no I2C error, the axes and gyro signs are as above, a read costs ~1.3 ms on the real bus,
 yaw drifts ~0.01° a minute at rest, and heavy USB traffic costs it 0.3 % of samples. **Still
 open**: the rest thresholds against a robot whose servos hold (one that buzzes may never look
-still), and `missed` while the loop also carries the servo bus.
+still), and `missed` while the loop also carries the servo bus. The `imu` counters reach
+`robotctl health` (§3.2.1), so a board on the robot can be checked there without the checker.
 
 ## 7. Not covered yet
 
 - `servo_identity` and the impact guard are `None` from this backend; neither is needed to walk.
-- `robotd` has no `[bus]` key for this; `--coproc` on the command line (a systemd drop-in on a
-  robot) is the switch until it earns one.
 - The firmware's hardware drivers: the HD-1910 driver (§6.5) is host-tested and has not run on a
-  servo; the BMI270 driver and fusion (§6.6) are host-tested on a simulated chip and have not run
-  on the board. The default build runs on a bare board with fakes for both.
-  `coproc-firmware/README.md` tracks them.
+  servo; the BMI270 driver and fusion (§6.6) have run on a bare board and are the default since
+  firmware 0.8, not yet under a robot's servo load. The default build runs on a bare board with
+  fake servos and the board's own BMI270. `coproc-firmware/README.md` tracks them.
+- The co-processor's counters in `robot.health` are the connect-time snapshot (§3.2.1); a `stats`
+  request would make them live.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The measurement §4 asks for.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from

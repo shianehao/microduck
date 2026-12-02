@@ -47,7 +47,8 @@ upstream's `main`, never by rewriting. The fork's hardware direction is decided,
 [`docs/design/coproc.md`](docs/design/coproc.md) owns it — read that before touching the bus:
 
 - **A microcontroller owns the servo bus and the body IMU** (first target: Arduino Nano 33 BLE Sense
-  Rev2 → URT-2 → Feetech HD-1910). `robotd --coproc <port>` selects `duck_control::coproc::CoprocIo`.
+  Rev2 → URT-2 → Feetech HD-1910). `[bus] coproc = "<port>"` in robotd's config (or `--coproc <port>`, which overrides it) selects
+  `duck_control::coproc::CoprocIo`.
 - **Asynchronous.** The co-processor streams `state`; `read` takes the newest without waiting, and a
   state older than 60 ms is a failed read. Commands are sent and never waited for: every `cmd` is the
   whole desired state, so a lost line heals on the next tick.
