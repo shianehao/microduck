@@ -11,8 +11,8 @@ throughout as *the runtime*.
 four other IMUs, the three cameras and the Pi are dropped, and every shipped policy is
 `alpha_*`. The wheeled configuration survives as one params switch — `policy.mode = "roller"`
 (§4.2) — because what it selects is a policy set and a tuning preset, not a hardware variant.
-One exception sits below the seam rather than beside it: `--coproc` hands the bus and the body IMU
-to a microcontroller, and [`coproc.md`](coproc.md) owns it.
+One exception sits below the seam rather than beside it: `bus.coproc` (or `--coproc`) hands the bus
+and the body IMU to a microcontroller, and [`coproc.md`](coproc.md) owns it.
 
 ## 1. The shape of it
 
@@ -921,7 +921,7 @@ robot.
 
 | method | answer |
 |---|---|
-| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, and the board's clock ceiling |
+| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1) |
 | `robot.safeToRestart` | false while the policy is enabled and the robot is moving |
 | `robot.modelApi` | constant |
 

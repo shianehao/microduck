@@ -203,6 +203,10 @@ impl<T: RobotIo> Safety<T> {
         self.io.imu_ready()
     }
 
+    pub fn coproc_status(&self) -> Option<crate::coproc::CoprocStatus> {
+        self.io.coproc_status()
+    }
+
     pub fn hardware_errors(&mut self) -> Result<Option<[u8; crate::model::NUM_JOINTS]>, IoError> {
         self.io.hardware_errors()
     }

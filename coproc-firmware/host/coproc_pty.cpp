@@ -6,6 +6,11 @@
 // `--bmi270`, the IMU is the real BMI270 driver and fusion (core/bmi270.h) on the tests' simulated
 // chip (test/sim_bmi270.h), lying still and flat, with the chip's noise: `imu_ready` goes true about
 // 1.4 s after start, as on a bare board.
+//
+// The fake IMU stays this tool's default although the board's build now runs the BMI270: what is
+// run against the pty is the host (`robotd`, the checker), and a fake that is ready at once keeps
+// that check about the link rather than about a simulated chip's 1.4 s start-up. Its `firmware`
+// says which it is ("pty fakeimu" or "pty bmi270-sim"), as the board's markers do.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -123,7 +128,7 @@ int main(int argc, char** argv) {
   chip.t_us = 1000000;
   static coproc::Bmi270Imu bmiImu(chip);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  if (bmi270) config.firmware = "microduck-coproc/0.7 pty bmi270-sim";
+  config.firmware = bmi270 ? "microduck-coproc/0.9 pty bmi270-sim" : "microduck-coproc/0.9 pty fakeimu";
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();

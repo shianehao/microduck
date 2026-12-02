@@ -53,6 +53,24 @@
 //! one peer. Values are in the robot's own units, the shapes [`crate::sim`] uses, so nothing here
 //! converts. ~1 KB a tick is 50 KB/s, well inside 1 Mbps. A line that will not parse is counted and
 //! skipped: the newline is the resynchronisation point, so one bad line costs one frame.
+//!
+//! ## What the co-processor says about itself
+//!
+//! Its `hello` result may carry more than `protocol`: the firmware in `coproc-firmware/` adds a
+//! `firmware` string and `link`, `bus` and `imu` counters (coproc.md §3.2.1). They are kept as a
+//! [`HelloReport`], with when they arrived, and [`CoprocIo::status`] hands them to `robotd`'s
+//! health with this host's own live counts. Each member is read on its own and every field is
+//! optional, so an older firmware without them, or one whose member has changed shape, costs only
+//! that member — never the link (a version skew is logged and served).
+//!
+//! **Only the connect-time snapshot, never a `hello` to refresh it.** A `hello` changes nothing
+//! on today's firmware when repeated with the same durations, but the wire says it is sent once
+//! per link, before anything else (coproc.md §3.1.1), a co-processor may take it as a new host,
+//! and its result is the largest line the firmware writes — formatted inside the loop that runs
+//! the watchdog. Health is asked by whoever polls it, as often as they like; the control link is
+//! not where that should land. So the counters are the co-processor's at the moment this link
+//! opened, counted from its own boot, and are reported with their age; what has happened since is
+//! this host's counts (lines it could not read, refusals, restarts the co-processor announced).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,6 +149,131 @@ struct HelloParams {
     protocol: u32,
 }
 
+/// What a `hello` result says beyond `protocol`, as the firmware in `coproc-firmware/` sends it
+/// (coproc.md §3.2.1). Every member, and every field in one, is optional: absent is unknown, not
+/// zero, and a field this host does not know is ignored.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HelloReport {
+    /// The co-processor's wire version.
+    pub protocol: u32,
+    /// The firmware's name and version, with its build markers (`microduck-coproc/0.8 usbfix`).
+    pub firmware: Option<String>,
+    pub link: Option<LinkCounters>,
+    /// From a build with a real servo bus driver, and since firmware 0.9 from the fake servos too,
+    /// with `driver` `"fake"` (coproc.md §3.2.1). Before 0.9 the fake reported none.
+    pub bus: Option<BusCounters>,
+    /// From a build with a real IMU driver, and since 0.9 from the fake IMU (`"fake"`) too.
+    pub imu: Option<ImuCounters>,
+}
+
+/// The serial link as the co-processor saw it, counted from its boot (coproc.md §3.2.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LinkCounters {
+    /// Lines that were not JSON.
+    pub garbled: Option<u64>,
+    /// Error answers of any code.
+    pub errors: Option<u64>,
+    /// Lines longer than the firmware's limit, discarded.
+    pub overlong: Option<u64>,
+    /// Packets whose length the USB driver misreported and the firmware corrected (§6.2): the
+    /// fix at work, not a fault.
+    pub rx_size_fixed: Option<u64>,
+    /// Lines the co-processor dropped because the host was not draining.
+    pub tx_dropped: Option<u64>,
+    /// Lines the co-processor could not fit in its output buffer.
+    pub out_overflow: Option<u64>,
+    /// Most bytes ever waiting in the firmware's receive ring, and times it was full.
+    pub rx_ring_peak: Option<u64>,
+    pub rx_ring_full: Option<u64>,
+    /// The longest loop pass, µs.
+    pub loop_max_us: Option<u64>,
+    /// Times a host has opened the port.
+    pub connects: Option<u64>,
+}
+
+/// The servo bus driver's counters (coproc.md §6.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BusCounters {
+    pub driver: Option<String>,
+    pub cycles: Option<u64>,
+    pub timeouts: Option<u64>,
+    pub bad_checksum: Option<u64>,
+    pub bad_frames: Option<u64>,
+    pub queue_full: Option<u64>,
+    pub refused: Option<u64>,
+    /// A bit per joint (`JOINT_NAMES` order) with no fresh reading.
+    pub stale: Option<u32>,
+}
+
+/// The IMU driver's counters (coproc.md §6.6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ImuCounters {
+    pub driver: Option<String>,
+    /// `running`, `failed`, or the start-up step it is on.
+    pub state: Option<String>,
+    /// Why the last start-up failed or running stopped; empty when nothing has.
+    pub last_error: Option<String>,
+    pub ready: Option<bool>,
+    pub samples: Option<u64>,
+    pub missed: Option<u64>,
+    pub i2c_errors: Option<u64>,
+    pub init_failures: Option<u64>,
+    pub restarts: Option<u64>,
+    pub saturated: Option<u64>,
+}
+
+impl HelloReport {
+    /// A `hello` result, or `None` when it does not carry a usable `protocol` — the one member
+    /// the host acts on. Each other member is read on its own: one that does not parse is
+    /// dropped and said once, and the rest are kept.
+    fn from_result(result: &Value) -> Option<Self> {
+        let protocol = serde_json::from_value::<HelloParams>(result.clone())
+            .ok()?
+            .protocol;
+        fn member<T: serde::de::DeserializeOwned>(result: &Value, name: &str) -> Option<T> {
+            let value = result.get(name).filter(|v| !v.is_null())?;
+            match serde_json::from_value(value.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    tracing::debug!(member = name, %error, "a hello member this host cannot read; ignored");
+                    None
+                }
+            }
+        }
+        Some(Self {
+            protocol,
+            firmware: member(result, "firmware"),
+            link: member(result, "link"),
+            bus: member(result, "bus"),
+            imu: member(result, "imu"),
+        })
+    }
+}
+
+/// The co-processor as [`CoprocIo::status`] reports it, for `robotd`'s health.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CoprocStatus {
+    /// The serial port, when the link is one this backend opens.
+    pub port: Option<String>,
+    /// Whether the link is up now.
+    pub connected: bool,
+    /// Times this host has opened the link: more than one is reconnects.
+    pub links: u64,
+    /// What the co-processor said in its answer to this link's `hello`, and how long ago.
+    pub hello: Option<HelloReport>,
+    pub hello_age: Option<Duration>,
+    /// Unprompted `hello`s on this link: the co-processor restarted under a host that kept the
+    /// port, so [`Self::hello`]'s counters are from before that.
+    pub restarts: u64,
+    /// Lines from the co-processor this host could not read, on this link.
+    pub garbled: u64,
+    /// Requests the co-processor refused, on this link.
+    pub refused: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct StateFrame {
     /// The co-processor's own frame counter. Repeats are how a frozen sampler shows itself.
@@ -190,6 +333,10 @@ struct Latest {
     watchdog: Option<String>,
     /// Torque as the last `state` reported it; `None` is unknown.
     torque: Option<bool>,
+    /// The answer to this link's `hello`, and when it arrived.
+    hello: Option<(HelloReport, Instant)>,
+    /// Unprompted `hello`s: the co-processor restarting.
+    restarts: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +405,8 @@ pub struct CoprocIo {
     /// Until when the first read on this link may wait for the first `state` — see
     /// [`FIRST_STATE_WAIT`]. Set by `hello`, cleared by the first read, so no later read waits.
     first_state_by: Option<Instant>,
+    /// Links opened, for [`CoprocStatus::links`].
+    links: u64,
 }
 
 impl CoprocIo {
@@ -298,6 +447,7 @@ impl CoprocIo {
             torque_disagrees: false,
             complained: false,
             first_state_by: None,
+            links: 0,
         }
     }
 
@@ -319,6 +469,23 @@ impl CoprocIo {
     /// Torque as the co-processor last reported it; `None` is unknown.
     pub fn reported_torque(&self) -> Option<bool> {
         self.lock().torque
+    }
+
+    /// The co-processor and this link, for a person reading health. Reads what the reader thread
+    /// has kept; sends nothing (see the module doc on why no `hello` refreshes it).
+    pub fn status(&self) -> CoprocStatus {
+        let connected = self.tx.is_some() && !self.shared.dead.load(Ordering::Relaxed);
+        let latest = self.lock();
+        CoprocStatus {
+            port: self.reopen.as_ref().map(|r| r.path.clone()),
+            connected,
+            links: self.links,
+            hello: latest.hello.as_ref().map(|(report, _)| report.clone()),
+            hello_age: latest.hello.as_ref().map(|(_, at)| at.elapsed()),
+            restarts: latest.restarts,
+            garbled: self.shared.garbled.load(Ordering::Relaxed),
+            refused: self.shared.refused.load(Ordering::Relaxed),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Latest> {
@@ -343,6 +510,7 @@ impl CoprocIo {
         }
         self.shared = shared;
         self.tx = Some(tx);
+        self.links += 1;
         self.last_seq = None;
         self.last_cmd = None;
         self.first_state_by = Some(Instant::now() + FIRST_STATE_WAIT);
@@ -613,9 +781,19 @@ fn take(line: &str, shared: &Shared) {
     // An answer to one of our requests.
     if incoming.id.is_some() {
         if let Some(result) = incoming.result {
-            // The only answer with content the host keeps is hello's.
-            if let Ok(hello) = serde_json::from_value::<HelloParams>(result) {
-                hello_from(hello.protocol, shared, "answered hello");
+            // The only answer with content the host keeps is hello's: the protocol it acts on,
+            // and the rest for a person reading health.
+            if let Some(report) = HelloReport::from_result(&result) {
+                hello_from(report.protocol, shared, "answered hello");
+                tracing::info!(
+                    firmware = report.firmware.as_deref().unwrap_or("unnamed"),
+                    "co-processor firmware"
+                );
+                let mut latest = shared
+                    .latest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                latest.hello = Some((report, Instant::now()));
             }
         }
         return;
@@ -631,7 +809,14 @@ fn take(line: &str, shared: &Shared) {
         // Unprompted: the co-processor has just started — reset, or plugged in. It has lost the
         // desired state, which the next `cmd` carries whole anyway.
         Some("hello") => match serde_json::from_value::<HelloParams>(params) {
-            Ok(hello) => hello_from(hello.protocol, shared, "started"),
+            Ok(hello) => {
+                hello_from(hello.protocol, shared, "started");
+                let mut latest = shared
+                    .latest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                latest.restarts += 1;
+            }
             Err(error) => garbled(shared, &error),
         },
         // Something newer than this host: ignored, as an older robot ignores a newer field.
@@ -796,6 +981,10 @@ impl RobotIo for CoprocIo {
 
     fn hardware_errors(&mut self) -> Result<Option<[u8; NUM_JOINTS]>> {
         Ok(self.lock().hw)
+    }
+
+    fn coproc_status(&self) -> Option<CoprocStatus> {
+        Some(self.status())
     }
 }
 
@@ -1206,6 +1395,146 @@ mod tests {
         assert_eq!(io.hardware_errors().unwrap().unwrap()[4], 0x20);
     }
 
+    /// The firmware's `hello` result, as `coproc-firmware/` 0.8 sends it with the BMI270 and a
+    /// Feetech bus built in: everything a person reads in health is kept, and members this host
+    /// does not know (`drain_max_us`, `chip_id`, `bias`, …) are ignored rather than refusing it.
+    #[test]
+    fn a_full_hello_result_is_kept_for_health() {
+        let (mut io, mut mcu, _heard) = pair();
+        let result = r#"{"id":1,"result":{"protocol":2,"firmware":"microduck-coproc/0.8 usbfix feetech-ro","link":{"rx_bytes":9,"lines":3,"garbled":1,"overlong":0,"partial":0,"errors":2,"frames":40,"out_overflow":0,"rx_peak":64,"rx_ring_peak":1915,"rx_ring_full":0,"tx_dropped":0,"loop_max_us":7300,"drain_max_us":1,"tick_max_us":2,"pump_max_us":3,"gap_max_us":4,"rx_isr_max_us":5,"rx_size_fixed":934,"connects":2,"fast_cmds":1616},"bus":{"driver":"feetech read-only","cycles":100,"replies":96,"timeouts":4,"bad_checksum":0,"bad_frames":0,"echo_seen":0,"queue_full":0,"refused":7,"reboots":0,"cycle_max_us":4100,"poll_max_us":500,"stale":8},"imu":{"driver":"bmi270","state":"running","last_error":"","ready":true,"ready_ms":1535,"init_ms":495,"init_attempts":1,"init_failures":0,"restarts":0,"reads":9000,"samples":7511,"duplicates":1800,"missed":22,"i2c_errors":0,"saturated":21,"still_windows":60,"read_max_us":1270,"step_max_us":2000,"chip_id":36,"internal_status":1,"cross_sense":-3,"bias":[0.003,0.002,0.002]}}}"#;
+        mcu.write_all(format!("{result}\n").as_bytes()).unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.status().hello.is_some()));
+        let status = io.status();
+        assert!(status.connected);
+        assert_eq!(status.links, 1);
+        assert!(status.hello_age.is_some());
+        let hello = status.hello.unwrap();
+        assert_eq!(hello.protocol, 2);
+        assert_eq!(
+            hello.firmware.as_deref(),
+            Some("microduck-coproc/0.8 usbfix feetech-ro")
+        );
+        let link = hello.link.expect("link");
+        assert_eq!(link.garbled, Some(1));
+        assert_eq!(link.errors, Some(2));
+        assert_eq!(link.rx_size_fixed, Some(934));
+        assert_eq!(link.rx_ring_peak, Some(1915));
+        assert_eq!(link.loop_max_us, Some(7300));
+        assert_eq!(link.connects, Some(2));
+        let bus = hello.bus.expect("bus");
+        assert_eq!(bus.driver.as_deref(), Some("feetech read-only"));
+        assert_eq!(
+            (bus.timeouts, bus.refused, bus.stale),
+            (Some(4), Some(7), Some(8))
+        );
+        let imu = hello.imu.expect("imu");
+        assert_eq!(imu.state.as_deref(), Some("running"));
+        assert_eq!(imu.ready, Some(true));
+        assert_eq!((imu.samples, imu.missed), (Some(7511), Some(22)));
+        assert_eq!(imu.last_error.as_deref(), Some(""));
+    }
+
+    /// Firmware 0.9's fake body names itself: `bus.driver` and `imu.driver` are `"fake"`, with
+    /// only the counters it can keep. Kept as sent, so health can mark what the fakes made up.
+    #[test]
+    fn a_fake_body_hello_result_keeps_its_driver_names() {
+        let (mut io, mut mcu, _heard) = pair();
+        let result = r#"{"id":1,"result":{"protocol":2,"firmware":"microduck-coproc/0.9 pty fakeimu","link":{"garbled":0},"bus":{"driver":"fake","cycles":5,"replies":0,"timeouts":0,"bad_checksum":0,"bad_frames":0,"echo_seen":0,"queue_full":0,"refused":0,"reboots":0,"cycle_max_us":0,"poll_max_us":0,"stale":0},"imu":{"driver":"fake","state":"running","last_error":"","ready":true,"ready_ms":0,"init_ms":0,"init_attempts":0,"init_failures":0,"restarts":0,"reads":5,"samples":5,"duplicates":0,"missed":0,"i2c_errors":0,"saturated":0,"still_windows":0,"read_max_us":0,"step_max_us":0,"chip_id":0,"internal_status":0,"cross_sense":0,"bias":[0,0,0]}}}"#;
+        mcu.write_all(format!("{result}\n").as_bytes()).unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.status().hello.is_some()));
+        let hello = io.status().hello.unwrap();
+        let bus = hello.bus.expect("bus");
+        assert_eq!(bus.driver.as_deref(), Some("fake"));
+        assert_eq!((bus.cycles, bus.stale), (Some(5), Some(0)));
+        let imu = hello.imu.expect("imu");
+        assert_eq!(imu.driver.as_deref(), Some("fake"));
+        assert_eq!(imu.ready, Some(true));
+    }
+
+    /// An older firmware answers with `protocol` alone, or with a `link` that lacks fields added
+    /// since: served, and what it does not say reads as unknown (`None`), never as zero.
+    #[test]
+    fn a_hello_result_without_the_newer_members_is_served() {
+        let (mut io, mut mcu, _heard) = pair();
+        mcu.write_all(b"{\"id\":1,\"result\":{\"protocol\":2}}\n")
+            .unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("served");
+        assert!(eventually(|| io.status().hello.is_some()));
+        let hello = io.status().hello.unwrap();
+        assert_eq!(
+            hello,
+            HelloReport {
+                protocol: 2,
+                ..Default::default()
+            }
+        );
+
+        let partial = HelloReport::from_result(&serde_json::json!({
+            "protocol": 2,
+            "firmware": "microduck-coproc/0.1",
+            "link": {"garbled": 3},
+        }))
+        .expect("a protocol");
+        let link = partial.link.expect("link");
+        assert_eq!(link.garbled, Some(3));
+        assert_eq!(link.rx_size_fixed, None, "absent is unknown, not 0");
+        assert!(partial.bus.is_none() && partial.imu.is_none());
+    }
+
+    /// One member that has changed shape costs that member, not the hello: the protocol the host
+    /// acts on, and the other members, are still kept. A result without a usable protocol is not
+    /// a hello result at all.
+    #[test]
+    fn a_hello_member_that_does_not_parse_costs_only_itself() {
+        let report = HelloReport::from_result(&serde_json::json!({
+            "protocol": 2,
+            "firmware": 7,
+            "link": {"garbled": "many"},
+            "imu": {"state": "running", "missed": 1},
+            "bus": null,
+        }))
+        .expect("the protocol still counts");
+        assert_eq!(report.protocol, 2);
+        assert_eq!(report.firmware, None);
+        assert_eq!(report.link, None);
+        assert!(report.bus.is_none());
+        assert_eq!(report.imu.expect("imu").missed, Some(1));
+
+        assert!(HelloReport::from_result(&serde_json::json!({"firmware": "x"})).is_none());
+        assert!(HelloReport::from_result(&serde_json::json!({})).is_none());
+    }
+
+    /// An unprompted `hello` is the co-processor restarting under a host that kept the port: the
+    /// counters from this link's `hello` are then from before it, which health has to be able to
+    /// say. The status says so without a `hello` being sent to refresh them.
+    #[test]
+    fn a_restart_is_counted_and_nothing_is_sent_to_ask_again() {
+        let (mut io, mut mcu, mut heard) = pair();
+        next_line(&mut heard); // the link's own hello
+        mcu.write_all(b"{\"id\":1,\"result\":{\"protocol\":2,\"firmware\":\"f\"}}\n")
+            .unwrap();
+        mcu.write_all(b"{\"method\":\"hello\",\"params\":{\"protocol\":2}}\n")
+            .unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.status().restarts == 1));
+        assert_eq!(
+            io.status().hello.and_then(|h| h.firmware).as_deref(),
+            Some("f"),
+            "the snapshot is kept, and its age says how old"
+        );
+        // Asking for the status sends nothing: the next line the co-processor hears is the
+        // loop's own `cmd`, not a second `hello`.
+        let _ = io.status();
+        io.set_torque(false).expect("sent");
+        assert_eq!(next_line(&mut heard)["method"], "cmd");
+    }
+
     #[test]
     fn a_closed_link_is_a_failed_read() {
         let (mut io, mcu, heard) = pair();
@@ -1214,5 +1543,6 @@ mod tests {
         drop(heard);
         assert!(eventually(|| io.shared.dead.load(Ordering::Relaxed)));
         assert!(io.read().is_err());
+        assert!(!io.status().connected, "health says the link is down");
     }
 }

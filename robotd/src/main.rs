@@ -390,7 +390,8 @@ struct Args {
     sim: Option<String>,
 
     /// Run against a co-processor that owns the servo bus and the body IMU, on this serial port
-    /// (a USB CDC device such as `/dev/ttyACM0`, or a UART).
+    /// (a USB CDC device such as `/dev/ttyACM0`, or a UART). Overrides `bus.coproc` in the params
+    /// file, which is how a robot built that way selects it without a flag.
     ///
     /// **Asynchronous.** The co-processor streams state at its own cadence and `robotd` reads the
     /// newest frame without waiting; commands are sent and never acknowledged, each one the whole
@@ -400,9 +401,10 @@ struct Args {
     #[arg(long, conflicts_with_all = ["fake", "sim"])]
     coproc: Option<String>,
 
-    /// Serial speed for `--coproc`. USB CDC ignores it.
-    #[arg(long, default_value_t = duck_control::coproc::DEFAULT_BAUD, requires = "coproc")]
-    coproc_baud: u32,
+    /// Serial speed for the co-processor, whether `--coproc` or `bus.coproc` named it. Overrides
+    /// `bus.coproc_baud`. USB CDC ignores it.
+    #[arg(long)]
+    coproc_baud: Option<u32>,
 
     /// Do not load a policy: run the loop and hold the startup pose.
     ///
@@ -812,6 +814,10 @@ struct RobotState {
     /// run is still growing whenever the next sample lands.
     imu_stale_run: AtomicU64,
     imu_ready: AtomicBool,
+    /// What the co-processor backend last said about itself and its link, with when it was
+    /// sampled. `None` on every other backend. Mirrored like the IMU counters above, so the IPC
+    /// side reports it without touching the loop's IO.
+    coproc: ArcSwapOption<CoprocSample>,
     shutdown: AtomicBool,
     /// What `robot.flashlight` last asked for, as [`leds::Flashlight`] stores it.
     flashlight: AtomicU8,
@@ -989,6 +995,7 @@ impl RobotState {
             imu_stale_blocks: AtomicU64::new(0),
             imu_stale_run: AtomicU64::new(0),
             imu_ready: AtomicBool::new(false),
+            coproc: ArcSwapOption::empty(),
             shutdown: AtomicBool::new(false),
             flashlight: AtomicU8::new(0),
             flashlight_level: std::sync::atomic::AtomicU16::new(leds::FULL),
@@ -1071,6 +1078,7 @@ impl RobotState {
                     consecutive_stale_blocks: self.imu_stale_run.load(Ordering::Relaxed),
                     missing: self.imu_missing.load(Ordering::Relaxed),
                 }),
+                coproc: self.coproc.load_full().map(|sample| sample.now()),
             };
 
         let unhealthy = |reason: String| describe(false, false, Some(reason));
@@ -1331,7 +1339,26 @@ async fn main() -> ExitCode {
         params.policy.enabled = false;
     }
 
+    let body = select_body(
+        args.fake,
+        args.sim.as_deref(),
+        args.coproc.as_deref(),
+        args.coproc_baud,
+        &params.bus,
+    );
+
     if let Some(Command::Init { duration }) = args.command {
+        // `init` drives the Dynamixel bus itself, so on a robot whose bus belongs to a
+        // co-processor it has nothing to open: refused, by name, rather than opening `bus.port`
+        // under a co-processor that is also driving the servos.
+        if let Body::Coproc { port, .. } = &body {
+            tracing::error!(
+                %port,
+                "robotd init drives the Dynamixel bus; this robot's bus belongs to a co-processor. \
+                 Start robotd and use `robotctl robot init` instead"
+            );
+            return ExitCode::FAILURE;
+        }
         // init opens the motor bus itself. Keep ownership until the whole ramp returns,
         // so neither a daemon nor another init can join it partway through.
         let _instance_lock = match claim_lock(&args.socket) {
@@ -1390,6 +1417,7 @@ async fn main() -> ExitCode {
 
     let control = match spawn_control_thread(
         &args,
+        body,
         &params,
         Arc::clone(&state),
         Arc::clone(&intents),
@@ -1500,6 +1528,142 @@ fn run_init(_params: &Params, _duration: Duration) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// What the control loop drives. Decided once at startup, the command line over `[bus]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Body {
+    /// `--fake`: a robot made of nothing.
+    Fake,
+    /// `--sim host:port`: a body in MuJoCo.
+    Sim(String),
+    /// A co-processor owns the servo bus and the body IMU (`docs/design/coproc.md`). `from` says
+    /// which named it, for the log: `--coproc` or `bus.coproc`.
+    Coproc {
+        port: String,
+        baud: u32,
+        from: &'static str,
+    },
+    /// The Dynamixel bus on `bus.port`, driven by this daemon: every robot without one of the
+    /// above.
+    Dynamixel,
+}
+
+/// Which body to drive. `--fake` and `--sim` win over everything — they are how a laptop runs
+/// a robot's own config — and clap already refuses either with `--coproc`. Then `--coproc`, then
+/// `bus.coproc`; `--coproc-baud` overrides `bus.coproc_baud` for whichever named the port. Then
+/// the Dynamixel bus.
+fn select_body(
+    fake: bool,
+    sim: Option<&str>,
+    coproc: Option<&str>,
+    coproc_baud: Option<u32>,
+    bus: &params::Bus,
+) -> Body {
+    if fake {
+        return Body::Fake;
+    }
+    if let Some(addr) = sim {
+        return Body::Sim(addr.to_owned());
+    }
+    let baud = coproc_baud.unwrap_or(bus.coproc_baud);
+    if let Some(port) = coproc {
+        return Body::Coproc {
+            port: port.to_owned(),
+            baud,
+            from: "--coproc",
+        };
+    }
+    if let Some(port) = bus.coproc_port() {
+        return Body::Coproc {
+            port: port.to_owned(),
+            baud,
+            from: "bus.coproc",
+        };
+    }
+    Body::Dynamixel
+}
+
+/// What [`RobotState::coproc`] holds: a co-processor report and when it was taken, so its age
+/// can be told at the moment `robot.health` is answered rather than at the last sample.
+struct CoprocSample {
+    health: proto::CoprocHealth,
+    at: Instant,
+}
+
+impl CoprocSample {
+    fn of(status: &duck_control::coproc::CoprocStatus) -> Self {
+        Self {
+            health: coproc_health(status),
+            at: Instant::now(),
+        }
+    }
+
+    /// The report as of now: the counters' age moved on by the time since the sample.
+    fn now(&self) -> proto::CoprocHealth {
+        let mut health = self.health.clone();
+        let since = self.at.elapsed().as_millis() as u64;
+        health.counters_age_ms = health.counters_age_ms.map(|age| age.saturating_add(since));
+        health
+    }
+}
+
+/// The co-processor backend's status in the wire's vocabulary. Field for field: the backend
+/// keeps its own types because `duck-control` does not speak IPC.
+fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHealth {
+    let hello = status.hello.as_ref();
+    proto::CoprocHealth {
+        port: status.port.clone(),
+        connected: status.connected,
+        links: status.links,
+        host_protocol: Some(duck_control::coproc::PROTOCOL),
+        protocol: hello.map(|h| h.protocol),
+        firmware: hello.and_then(|h| h.firmware.clone()),
+        counters_age_ms: status.hello_age.map(|age| age.as_millis() as u64),
+        restarts: status.restarts,
+        garbled: status.garbled,
+        refused: status.refused,
+        link: hello
+            .and_then(|h| h.link)
+            .map(|l| proto::CoprocLinkCounters {
+                garbled: l.garbled,
+                errors: l.errors,
+                overlong: l.overlong,
+                rx_size_fixed: l.rx_size_fixed,
+                tx_dropped: l.tx_dropped,
+                out_overflow: l.out_overflow,
+                rx_ring_peak: l.rx_ring_peak,
+                rx_ring_full: l.rx_ring_full,
+                loop_max_us: l.loop_max_us,
+                connects: l.connects,
+            }),
+        bus: hello
+            .and_then(|h| h.bus.as_ref())
+            .map(|b| proto::CoprocBusCounters {
+                driver: b.driver.clone(),
+                cycles: b.cycles,
+                timeouts: b.timeouts,
+                bad_checksum: b.bad_checksum,
+                bad_frames: b.bad_frames,
+                queue_full: b.queue_full,
+                refused: b.refused,
+                stale: b.stale,
+            }),
+        imu: hello
+            .and_then(|h| h.imu.as_ref())
+            .map(|m| proto::CoprocImuCounters {
+                driver: m.driver.clone(),
+                state: m.state.clone(),
+                last_error: m.last_error.clone(),
+                ready: m.ready,
+                samples: m.samples,
+                missed: m.missed,
+                i2c_errors: m.i2c_errors,
+                init_failures: m.init_failures,
+                restarts: m.restarts,
+                saturated: m.saturated,
+            }),
+    }
+}
+
 /// Start the control loop on its own OS thread, with its own current-thread runtime.
 ///
 /// Its own thread because the bus read is *blocking* serial I/O — on a shared runtime it
@@ -1508,15 +1672,13 @@ fn run_init(_params: &Params, _duration: Duration) -> ExitCode {
 /// likewise had a runtime to itself and everything else lived on threads.
 fn spawn_control_thread(
     args: &Args,
+    body: Body,
     params: &Params,
     state: Arc<RobotState>,
     intents: Arc<Intents>,
     poweroff: PowerOff,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let period = params.period();
-    let fake = args.fake;
-    let sim = args.sim.clone();
-    let coproc = args.coproc.clone().map(|port| (port, args.coproc_baud));
     let bus = params.bus.clone();
     let params = params.clone();
     // So a reload can re-read `[policy]` without a restart. The path rather than the loaded
@@ -1540,7 +1702,7 @@ fn spawn_control_thread(
                 }
             };
 
-            if fake {
+            if body == Body::Fake {
                 tracing::warn!("--fake: no bus, no robot");
                 runtime.block_on(control_loop(
                     FakeIo::at(DEFAULT_POSITION),
@@ -1558,10 +1720,10 @@ fn spawn_control_thread(
             // reconnects on every tick, so a duck started before its simulator simply reports
             // unhealthy until the simulator answers — which is what a robot with no power on the
             // bus does too, by a different route.
-            if let Some(addr) = sim {
+            if let Body::Sim(addr) = &body {
                 tracing::warn!(%addr, "--sim: the body is in MuJoCo");
                 runtime.block_on(control_loop(
-                    duck_control::sim::RemoteIo::at(addr),
+                    duck_control::sim::RemoteIo::at(addr.clone()),
                     state,
                     intents,
                     params,
@@ -1575,10 +1737,10 @@ fn spawn_control_thread(
             // Like `--sim`: the co-processor link opens on the first tick and reopens after any
             // failure, so a duck started before its co-processor reports unhealthy until it
             // streams. The co-processor verifies its own servos; there is no `open_bus` here.
-            if let Some((port, baud)) = coproc {
-                tracing::info!(%port, baud, "--coproc: the bus belongs to a co-processor");
+            if let Body::Coproc { port, baud, from } = &body {
+                tracing::info!(%port, baud, from, "the bus belongs to a co-processor");
                 runtime.block_on(control_loop(
-                    duck_control::coproc::CoprocIo::at(port, baud),
+                    duck_control::coproc::CoprocIo::at(port.clone(), *baud),
                     state,
                     intents,
                     params,
@@ -2129,6 +2291,7 @@ async fn adopt_startup_pose<T: RobotIo>(
         match safety.read() {
             Ok(sensors) => {
                 state.startup_bus_failures.store(0, Ordering::Relaxed);
+                publish_coproc(safety, state);
                 if attempt > 0 {
                     // Only worth a line if it had to wait — otherwise "control loop running"
                     // below already says everything, and this would just double it.
@@ -2145,6 +2308,9 @@ async fn adopt_startup_pose<T: RobotIo>(
                 // Published before sleeping, so `robot.health` can name the cause on the
                 // very first failure rather than after the first log line.
                 state.startup_bus_failures.store(attempt, Ordering::Relaxed);
+                // And a co-processor's port and link with it: "waiting for a robot" says
+                // little when the robot is a USB device that is not there.
+                publish_coproc(safety, state);
                 if attempt == 1 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY) {
                     tracing::warn!(
                         error = %e,
@@ -4944,6 +5110,7 @@ fn publish_slow_sensors<T: RobotIo>(
     state.imu_stale_blocks.store(stale.total, Ordering::Relaxed);
     state.imu_stale_run.store(stale.run, Ordering::Relaxed);
     state.imu_ready.store(io.imu_ready(), Ordering::Relaxed);
+    publish_coproc(io, state);
 
     // Before the bus read, and unconditionally: this is a `sysfs` read that owes the motor bus
     // nothing, and a board cooking behind a blocked vent is *more* likely to be worth seeing on
@@ -4996,6 +5163,16 @@ fn publish_slow_sensors<T: RobotIo>(
             tracing::debug!(error = %e, "slow-sensor read failed; keeping the last sample");
             None
         }
+    }
+}
+
+/// Mirror the co-processor backend's report into [`RobotState::coproc`]. Reads what the backend
+/// holds and sends nothing, so it is as cheap on a waiting loop as on a running one.
+fn publish_coproc<T: RobotIo>(io: &Safety<T>, state: &RobotState) {
+    if let Some(status) = io.coproc_status() {
+        state
+            .coproc
+            .store(Some(std::sync::Arc::new(CoprocSample::of(&status))));
     }
 }
 
@@ -9894,6 +10071,185 @@ mod tests {
         );
         drop(safety);
         coproc.join().unwrap();
+    }
+
+    /// `robot.health` on a co-processor robot says what is on the other end: what it answered to
+    /// `hello`, published as soon as the loop has the pose — not a second later with the first
+    /// thermal sample — and its counters' age moving on with the clock, since nothing refreshes
+    /// them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_reports_what_the_coprocessor_said_about_itself() {
+        use std::io::{BufRead, Write};
+        let s = RobotState::new(
+            &Params::default(),
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        assert_eq!(
+            s.health().coproc,
+            None,
+            "nothing until a co-processor backend reports"
+        );
+        let (mut safety, mcu) = coproc_pair();
+        let coproc = std::thread::spawn(move || {
+            let mut heard = std::io::BufReader::new(mcu.try_clone().unwrap());
+            let mut hello = String::new();
+            heard.read_line(&mut hello).unwrap();
+            let mut mcu = mcu;
+            mcu.write_all(
+                br#"{"id":1,"result":{"protocol":2,"firmware":"microduck-coproc/0.8 usbfix","link":{"garbled":0,"rx_size_fixed":12},"imu":{"driver":"bmi270","state":"running","ready":true}}}"#,
+            )
+            .unwrap();
+            mcu.write_all(b"\n").unwrap();
+            let zeros = serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap();
+            for seq in 1..=20 {
+                std::thread::sleep(Duration::from_millis(5));
+                let line = format!(
+                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok"}}}}"#
+                ) + "\n";
+                if mcu.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::timeout(
+            STARTUP_RETRY_INTERVAL / 2,
+            adopt_startup_pose(&mut safety, &s, Duration::from_millis(20)),
+        )
+        .await
+        .expect("the pose")
+        .expect("adopted");
+
+        let health = s.health().coproc.expect("published with the pose");
+        assert!(health.connected);
+        assert_eq!(health.links, 1);
+        assert_eq!(health.host_protocol, Some(duck_control::coproc::PROTOCOL));
+        assert_eq!(health.protocol, Some(2));
+        assert_eq!(
+            health.firmware.as_deref(),
+            Some("microduck-coproc/0.8 usbfix")
+        );
+        assert_eq!(health.link.and_then(|l| l.rx_size_fixed), Some(12));
+        assert_eq!(
+            health.imu.as_ref().and_then(|m| m.state.as_deref()),
+            Some("running")
+        );
+        assert!(health.bus.is_none(), "a 0.8 fake body sends no bus section");
+        assert!(!health.bus_is_fake(), "and unknown is not fake");
+        assert_eq!(health.concerns(), Vec::<String>::new());
+
+        let first = health.counters_age_ms.expect("an age");
+        std::thread::sleep(Duration::from_millis(30));
+        let later = s.health().coproc.unwrap().counters_age_ms.unwrap();
+        assert!(later >= first + 30, "the age moves on: {first} → {later}");
+        drop(safety);
+        coproc.join().unwrap();
+    }
+
+    /// A 0.9 fake body names its drivers `fake`, and health carries the names through so a client
+    /// can mark what they made up; the snapshot's age is moved on to the moment health is asked.
+    #[test]
+    fn coproc_health_carries_the_fake_drivers_and_ages_the_snapshot() {
+        use duck_control::coproc::{BusCounters, CoprocStatus, HelloReport, ImuCounters};
+        let status = CoprocStatus {
+            connected: true,
+            links: 1,
+            hello: Some(HelloReport {
+                protocol: 2,
+                firmware: Some("microduck-coproc/0.9 usbfix".into()),
+                bus: Some(BusCounters {
+                    driver: Some("fake".into()),
+                    ..Default::default()
+                }),
+                imu: Some(ImuCounters {
+                    driver: Some("bmi270".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            hello_age: Some(Duration::from_secs(9)),
+            ..Default::default()
+        };
+        let sample = CoprocSample {
+            health: coproc_health(&status),
+            at: Instant::now() - Duration::from_secs(2),
+        };
+        let health = sample.now();
+        assert!(health.bus_is_fake());
+        assert!(!health.imu_is_fake());
+        let age = health.counters_age_ms.unwrap();
+        assert!(
+            (11_000..12_000).contains(&age),
+            "9 s at the sample, 2 s since: {age}"
+        );
+    }
+
+    /// Which body the loop drives. The command line wins over `[bus]` (a laptop running a robot's
+    /// own config with `--fake` or `--sim` must not open its co-processor), `--coproc` over
+    /// `bus.coproc`, `--coproc-baud` over `bus.coproc_baud` whichever named the port — and a robot
+    /// with neither keeps the Dynamixel bus.
+    #[test]
+    fn the_body_is_the_command_line_then_the_params_file() {
+        let plain = params::Bus::default();
+        let configured = params::Bus {
+            coproc: "/dev/ttyACM0".into(),
+            coproc_baud: 115_200,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            select_body(false, None, None, None, &plain),
+            Body::Dynamixel
+        );
+        assert_eq!(
+            select_body(false, None, None, None, &configured),
+            Body::Coproc {
+                port: "/dev/ttyACM0".into(),
+                baud: 115_200,
+                from: "bus.coproc"
+            }
+        );
+        assert_eq!(
+            select_body(false, None, Some("/dev/ttyACM1"), None, &configured),
+            Body::Coproc {
+                port: "/dev/ttyACM1".into(),
+                baud: 115_200,
+                from: "--coproc"
+            }
+        );
+        assert_eq!(
+            select_body(false, None, None, Some(1_000_000), &configured),
+            Body::Coproc {
+                port: "/dev/ttyACM0".into(),
+                baud: 1_000_000,
+                from: "bus.coproc"
+            }
+        );
+        assert_eq!(
+            select_body(false, None, Some("/tmp/coproc-pty"), None, &plain),
+            Body::Coproc {
+                port: "/tmp/coproc-pty".into(),
+                baud: duck_control::coproc::DEFAULT_BAUD,
+                from: "--coproc"
+            }
+        );
+        assert_eq!(select_body(true, None, None, None, &configured), Body::Fake);
+        assert_eq!(
+            select_body(false, Some("127.0.0.1:9000"), None, None, &configured),
+            Body::Sim("127.0.0.1:9000".into())
+        );
+    }
+
+    /// `bus.coproc_baud`'s default is `robotd-params`', which cannot see `duck-control`: the two
+    /// numbers are kept equal here, so a robot configured by key runs the speed the flag did.
+    #[test]
+    fn the_coprocessor_baud_default_is_the_backends() {
+        assert_eq!(
+            params::Bus::default().coproc_baud,
+            duck_control::coproc::DEFAULT_BAUD
+        );
     }
 
     /// The other side of the wait above: a link that opens and never streams must still be the

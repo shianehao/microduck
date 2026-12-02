@@ -500,12 +500,26 @@ TEST(feetech_hello_reports_the_bus_counters) {
   }
 }
 
-// FakeBus reports no driver counters, so the fake body's hello is unchanged.
-TEST(fake_bus_hello_has_no_bus_member) {
+// The fake body says it is one (since 0.9, coproc.md §3.2.1): `bus.driver` and `imu.driver` are
+// "fake", so a host can mark the 7.6 V and 30 °C FakeBus makes up as made up, without reading the
+// firmware string. Nothing else in a real driver's counters has anything to count here.
+TEST(fake_body_hello_names_its_drivers_fake) {
   auto r = rig::make();
+  r->advance(100);
   r->clear();
   r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}");
   auto a = r->answers();
   CHECK_EQ(a.size(), size_t(1));
-  if (!a.empty()) CHECK(a[0]["result"]["bus"].isNull());
+  if (a.empty()) return;
+  auto bus = a[0]["result"]["bus"];
+  CHECK_EQ(rig::str(bus["driver"]), std::string("fake"));
+  CHECK(bus["cycles"].as<uint32_t>() > 0);
+  CHECK_EQ(bus["timeouts"].as<uint32_t>(), uint32_t(0));
+  CHECK_EQ(bus["stale"].as<int>(), 0);
+  auto imu = a[0]["result"]["imu"];
+  CHECK_EQ(rig::str(imu["driver"]), std::string("fake"));
+  CHECK_EQ(rig::str(imu["state"]), std::string("running"));
+  CHECK(imu["ready"].as<bool>());
+  CHECK(imu["samples"].as<uint32_t>() > 0);
+  CHECK_EQ(r->core.counters().outOverflow, uint32_t(0));
 }

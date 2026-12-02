@@ -11,10 +11,10 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
 host-tested on simulated servos but has **not yet run on a servo**; the BMI270 driver and fusion
 (0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
-agrees with the accelerometer on every axis. The default build still runs on fake servos and a
-fake IMU. See [The Feetech HD-1910
-bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo) and [The BMI270 and the
-fusion](#the-bmi270-and-the-fusion-07-checked-on-a-bare-board).
+agrees with the accelerometer on every axis. Since 0.8 the default build runs **fake servos and
+the board's own BMI270**; `--define COPROC_IMU_BMI270=0` puts the fake IMU back. See [The Feetech
+HD-1910 bus](#the-feetech-hd-1910-bus-06-not-yet-on-a-servo) and [The BMI270 and the
+fusion](#the-bmi270-and-the-fusion-on-by-default-since-08).
 
 ## Layout
 
@@ -87,6 +87,10 @@ python3 coproc-firmware/tools/coproc_tool.py fake --link /tmp/coproc-pty
 `coproc_pty --bmi270` puts the real BMI270 driver and fusion under the core instead of the fake
 IMU, on the tests' simulated chip lying flat and still with the chip's noise: its start-up runs,
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
+The pty keeps the fake IMU by default although the board's build no longer does: what runs against
+the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
+`firmware` says which (`microduck-coproc/0.9 pty fakeimu` or `… pty bmi270-sim`), and so does
+hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 
 The checker plays the host against any co-processor — either fake now, the board later — and
 prints PASS or FAIL per check, exiting non-zero on any FAIL:
@@ -137,6 +141,11 @@ RUST_LOG=info target/debug/robotd --coproc /tmp/coproc-pty --no-policy \
   --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
 ```
 
+`--coproc` is the one-run override; a robot built this way names the port in its params file
+instead, `[bus] coproc = "/dev/ttyACM0"` (`docs/design/coproc.md` says how the two combine). The
+same run from a file: `printf '[bus]\ncoproc = "/tmp/coproc-pty"\n' > /tmp/robotd.toml` and
+`--params /tmp/robotd.toml` in place of `--coproc …`.
+
 **Terminal 3 — drive it:**
 
 ```sh
@@ -151,10 +160,37 @@ target/debug/robotctl --robot-socket /tmp/robotd.sock robot relax --yes
 |---|---|---|
 | start | `co-processor link open … protocol=2`, then `co-processor answered hello protocol=2`, then `control loop running joints=15 hz=50.0`, all within about 10 ms. No `no state from the co-processor yet` | `hello from a host`, then `watchdog ok` within about 10 ms; no `hold` |
 | a fresh co-processor | `watchdog tripped step="limp"` then `watchdog: following commands` — it had been alone for more than 2 s before `robotd` came | `watchdog limp (torque off)` → `watchdog ok (torque off)`: torque stays off |
-| `health` | — | — ; `robotctl` prints `robot healthy`, `loop ~50 of 50.0 Hz · 0 missed`, `bus ok`, `imu ready`, `battery 7.60 V`. `updaterd` and `configd` read *unavailable*: they are not running, which is expected |
+| `health` | — | — ; `robotctl` prints `robot healthy`, `loop ~50 of 50.0 Hz · 0 missed`, `bus ok`, `imu ready (fake IMU)`, the `coproc` block below, `battery 7.60 V (63%) (fake bus)`. `updaterd` and `configd` read *unavailable*: they are not running, which is expected |
 | `robot init` | `torque on=true`, `robot.init: torque on, ramping to the home pose`, then `at the home pose` | `watchdog ok (torque on)`; the running count shows `applied` equal to the last `cmd` and `torque on` |
 | stop `robotd` (Ctrl-C) | `control loop stopped` | `watchdog hold (torque on)` at 100 ms, then `watchdog limp (torque off)` at 2 s |
 | start `robotd` again | `answered hello`, `watchdog: following commands` | `hello from a host`, `watchdog ok (torque off)` — **torque stays off until something enables it**; `robot init` again turns it on. Restarted within 2 s of a stop with torque on: `hold (torque on)` → `hello from a host` → `watchdog ok (torque on)` about 10 ms later |
+
+`health`, against `coproc_pty` 0.9, 12 s after `robotd` started (2026-12-02; the pty measures no
+loop or ring, so those read 0):
+
+```text
+robot     healthy
+  loop      50.0 of 50.0 Hz · 645 ticks · 0 missed · last 14 ms ago
+  bus       ok (fake bus)
+  imu       ready (fake IMU), 1 stale reads — 1 in 645
+  coproc    microduck-coproc/0.9 pty fakeimu · protocol 2 · /tmp/coproc-pty
+            as it reported when the link opened (12 s ago), counted from its boot:
+            link  0 garbled · 0 errors · 0 dropped · 0 size-fixed · ring peak 0 B · loop max 0.0 ms
+            imu   fake — an upright, still trunk, made up by the firmware
+            bus   fake — no servos: battery, motor temperatures and joints are made up by the firmware
+            since then, robotd: 0 unreadable, 0 refused, 1 link
+  battery   7.60 V (63%) (fake bus)
+  motors    30 °C max (left_hip_yaw) · 30 °C mean (fake bus)
+```
+
+`(fake bus)` and `(fake IMU)` come from hello's `bus.driver` and `imu.driver` (`"fake"` since 0.9,
+coproc.md §3.2.1), not from the firmware string; a firmware before 0.9 marks nothing. The age is
+told to the second under a minute.
+
+It is the co-processor's answer to this link's `hello`, not refreshed (coproc.md §3.2.1): a board's
+`imu` line read at connect can say `settle, not ready` under a live `imu ready` above it. A `check:`
+line appears only when something is worth a look — a link that is down, garbage or refusals, a
+failed IMU, servo timeouts.
 
 And, throughout, **no `the co-processor's newest state is … ms old`** (stale reads) and no
 `not keeping up with commands` once the loop runs. `coproc_pty`'s running line
@@ -212,9 +248,10 @@ It ends `PASSED: 0 check(s) failed`.
 > `cmd` under `bench` or `robotd`. (Steps 2 and 4 were first run in a Linux
 > container with `arduino-cli` 1.3.1; the results matched.)
 
-The sketch, as built by default, runs the core on **fake** servos and a **fake** IMU (the
-Feetech and BMI270 drivers are behind build switches that are off), so the board needs **nothing
-connected but USB**, and every step below is safe on a bare board.
+The sketch, as built by default, runs the core on **fake** servos and the board's own **BMI270**
+(on by default since 0.8; the Feetech driver is behind a build switch that is off), so the board
+needs **nothing connected but USB**, and every step below is safe on a bare board. Firmware before
+0.8 ran a fake IMU by default; `--define COPROC_IMU_BMI270=0` still builds that.
 
 ### 1. What you need
 
@@ -300,15 +337,19 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 105656 bytes (10%) of program storage space. Maximum is 983040 bytes.
-Global variables use 68920 bytes (26%) of dynamic memory, leaving 193224 bytes for local variables. Maximum is 262144 bytes.
+Sketch uses 131824 bytes (13%) of program storage space. Maximum is 983040 bytes.
+Global variables use 70720 bytes (26%) of dynamic memory, leaving 191424 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.6 usbfix`, fake servos; with `--define COPROC_BUS_FEETECH=1` it is
-109240 and 71248. 0.7, in the container on 2026-12-01: 106488 and 68920 by default (the hello's
-`imu` member, which a fake IMU leaves empty, is the 832 bytes more); with
-`--define COPROC_IMU_BMI270=1` 131760 and 70720 — 8 KB of it Bosch's configuration file, the rest
-the driver, the fusion, the board core's Wire library and the float sine and cosine. 0.5, with the 8 KB receive ring, was 105088 and 68920; 0.4, with the in-place
+(That is `microduck-coproc/0.9 usbfix`, fake servos and the BMI270, in the container on
+2026-12-02. With `--define COPROC_IMU_BMI270=0` (`… usbfix fakeimu`) it is 106632 and 68920; with
+`--define COPROC_BUS_FEETECH=1` (`… usbfix feetech-ro`, and the BMI270) 135344 and 73048. 0.9's
+fakes naming themselves in hello cost 64 bytes of flash (144 with both fakes). 0.8 was 131760,
+106488 and 135344 with the same RAM. The
+BMI270's 25 KB is 8 KB of Bosch's configuration file, the rest the driver, the fusion, the board
+core's Wire library and the float sine and cosine. 0.7 was the same sizes with the switch the other
+way round: 106488 and 68920 by default, 131760 and 70720 with the BMI270. 0.6, fake servos, was
+105656 and 68920, and 109240 and 71248 with the Feetech driver. 0.5, with the 8 KB receive ring, was 105088 and 68920; 0.4, with the in-place
 `cmd` reader and a 4 KB ring, was 105088 and 64824; 0.3, with the status LEDs, was 103408 and
 64816; 0.2 was 103080 and 64792.)
 
@@ -369,6 +410,10 @@ in place of the pty:
 RUST_LOG=info target/debug/robotd --coproc /dev/ttyACM0 --no-policy \
   --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
 ```
+
+On a robot, `[bus] coproc = "/dev/ttyACM0"` in `robotd.toml` selects it without the flag.
+`robotctl health` then shows the board's `firmware` and its `link` and `imu` counters as they were
+when `robotd` opened the port.
 
 Keep `--socket` short: a Unix socket path over about 100 characters fails with `path must be
 shorter than SUN_LEN`.
@@ -830,7 +875,7 @@ torque and needs the owner's go-ahead**, given at the bench for that step.
    (answer `{}`), a second at once (code 2), and after about a second the servo should be back at
    P 2 (read register 50 with FD later, or feel it) and limp until a `cmd` asks for torque.
 
-## The BMI270 and the fusion (0.7, checked on a bare board)
+## The BMI270 and the fusion (on by default since 0.8)
 
 [`docs/design/coproc.md`](../docs/design/coproc.md) §6.6 owns the decisions — the chip's settings
 and why, the start-up, the fusion, what `ready` means, the frames, the mounting rotation, the
@@ -851,37 +896,44 @@ false then true, a gyro that is never a frozen block, the `imu` counters in hell
 not before, tilts in every quadrant, the bias measured and removed (yaw included) and measured
 again as it drifts, constant rates on each axis, a fall-speed rotation, noise, motion at start-up,
 a gap, an impact and a stride's push, and the accelerometer's pull at its stated speed.
-**Nothing has run on the board.**
+It ran on a bare board in 0.7 ([below](#trying-it-on-a-bare-board-a-plan-for-the-bench)), and 0.8
+made it the default.
 
-**The build switch.** Off by default. It needs no wiring — the BMI270 is on the board:
+**The build switch.** On by default since 0.8. It needs no wiring — the BMI270 is on the board —
+so the plain build has it; the fake IMU is one switch away:
 
 ```sh
-coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-imu --define COPROC_IMU_BMI270=1
+coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-fakeimu --define COPROC_IMU_BMI270=0
 ```
 
 | switch | default | meaning |
 |---|---|---|
-| `COPROC_IMU_BMI270` | 0 | 1: the onboard BMI270 on `Wire1`; 0: the fake IMU (upright, still, always ready) |
+| `COPROC_IMU_BMI270` | 1 | 1: the onboard BMI270 on `Wire1`; 0: the fake IMU (upright, still, always ready) |
 | `COPROC_IMU_I2C_HZ` | 400000 | the internal bus's clock; 100000 if `imu.i2c_errors` climbs |
 
-It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1 --define COPROC_IMU_BMI270=1`).
-hello's `firmware` ends in ` bmi270`; `coproc_tool.py stats` prints the driver's counters as `imu`
-(coproc.md §3.2.1). The board's rotation into the trunk is `core/imu_config.h`, identity until the
-board is mounted.
+It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the Feetech driver with
+the BMI270). The markers after hello's `firmware` version name what differs from the default build:
+`usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `fakeimu` with the fake IMU — so
+`microduck-coproc/0.9 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+`bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
+`imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
+and `robotctl health` shows them as they were when `robotd` opened the port. The board's rotation
+into the trunk is `core/imu_config.h`, identity until the board is mounted.
 
 ### Trying it on a bare board (a plan for the bench)
 
-**Nothing moves in any step**: the servo bus stays the fake, and nothing is wired but USB. Each
-step says what to look for; report the outputs.
+Written for 0.7, where the BMI270 was a switch, and run on a bare board with it (the results are
+below); since 0.8 the plain build is the one to try. **Nothing moves in any step**: the servo bus
+stays the fake, and nothing is wired but USB. Each step says what to look for; report the outputs.
 
 1. **Build, upload, and look.**
    ```sh
    P=/dev/ttyACM0   # as `arduino-cli board list` shows it
-   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-imu --define COPROC_IMU_BMI270=1
-   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-imu
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P
    ```
-   Want `firmware` `microduck-coproc/0.7 usbfix bmi270`, and in `imu`: `state` `running`,
+   Want `firmware` `microduck-coproc/0.9 usbfix` (0.8: `…/0.8 usbfix`; 0.7: `… usbfix bmi270`), `bus` with `driver` `fake` (0.9 on), and in `imu`: `state` `running`,
    `init_failures` 0, `chip_id` 36 (0x24), `internal_status` 1, `i2c_errors` 0, `init_ms` about
    500, and — if the board lay still since it started — `ready` true with `ready_ms` about 1500.
    What else means:
@@ -953,9 +1005,12 @@ the signs of step 5, and the time of step 6.
   direction table, the receive interrupt's cost at 1 Mbps, whether a missing servo in a sync read
   delays the ones after it, whether mode 4 honours the torque limit, the gain scale (coproc.md
   §6.5), and the real joint limits (the core clamps to ±π until then).
-- **The BMI270 under load**: benched on a bare board (see above). Still open: whether the rest
-  thresholds suit a board whose servos hold (a buzzing robot may never look still — coproc.md
-  §6.6), and `missed` while the loop also carries the servo bus.
+- **The BMI270 under load**: benched on a bare board (see above), and the default since 0.8. Still
+  open: whether the rest thresholds suit a board whose servos hold (a buzzing robot may never look
+  still — coproc.md §6.6), and `missed` while the loop also carries the servo bus. 0.8 ran on a
+  bare board in PR #14 and showed the same `imu` as 0.7's bmi270 build.
+- **Live counters in `robotctl health`**: they are the connect-time answer to `hello`
+  (coproc.md §3.2.1); a `stats` request would make them live, at the price of a protocol bump.
 - **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
   it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),

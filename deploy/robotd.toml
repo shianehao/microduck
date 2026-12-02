@@ -87,6 +87,15 @@ port = "/dev/ttyS2"
 # impact_guard_v_fast = 7
 # impact_guard_pwm_fast = 40
 
+# A co-processor that owns the servo bus and the body IMU (docs/design/coproc.md): its serial
+# port, a USB CDC device such as /dev/ttyACM0 or a UART. Empty is none, and robotd drives the
+# Dynamixel bus on `port` above itself; set, it replaces that bus, and `port`, `fast_sync_read`
+# and the impact guard are not read. `robotd --coproc <port>` overrides it for one run, and
+# `robotctl health` shows what the co-processor reported. `coproc_baud` is the serial speed;
+# USB CDC ignores it. Needs a robotd restart.
+# coproc = ""
+# coproc_baud = 1000000
+
 # Every value below that is commented out shows the built-in default. LEAVE IT COMMENTED
 # unless this robot genuinely needs a different value: install.sh copies this file to
 # /etc/robot/robotd.toml once and never overwrites it, so an uncommented value is frozen on

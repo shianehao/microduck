@@ -684,7 +684,16 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// as before, and a v69 client writing to a v68 robot is refused for the unknown field — by
 /// `deny_unknown_fields` on `SkillParams`, which names it — rather than seeing a seated skill
 /// silently stored as standing.
-pub const API_VERSION: u32 = 69;
+///
+/// # v70 — the co-processor in `robot.health`
+///
+/// [`HealthResult::coproc`]: on a robot whose servo bus and body IMU belong to a co-processor
+/// (`docs/design/coproc.md`), what it said about itself when the link opened — firmware, protocol,
+/// its link, bus and IMU counters — and what `robotd` has counted on the link since. Reported,
+/// never judged. Optional and absent on every other robot, so a v69 client reading a v70 robot
+/// ignores it and a v70 client reading a v69 robot shows nothing. No install consequence beyond
+/// that: nothing is refused in either direction.
+pub const API_VERSION: u32 = 70;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -4973,6 +4982,12 @@ pub struct HealthResult {
     /// Orientation source. Absent from an older `robotd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imu: Option<ImuHealth>,
+    /// The co-processor that owns the servo bus and the body IMU, when this robot has one
+    /// (`docs/design/coproc.md`). Reported, never judged — same rule as the battery: `bus` and
+    /// `imu` above already carry what the loop makes of it. Absent on a robot without one, and
+    /// from an older `robotd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coproc: Option<CoprocHealth>,
 }
 
 /// The control loop's rate and timing.
@@ -5098,6 +5113,280 @@ impl ImuHealth {
     /// warning that fires on a healthy robot is a warning nobody reads.
     pub fn frozen(&self) -> bool {
         self.consecutive_stale_blocks >= Self::FROZEN_RUN
+    }
+}
+
+/// The co-processor and the link to it, for a person reading `robotctl health`.
+///
+/// Two kinds of number, and the difference matters when reading them. [`Self::link`], [`Self::bus`]
+/// and [`Self::imu`] are the co-processor's own counters, **counted from its boot and read once,
+/// when the link opened** (its answer to `hello`, `coproc.md` §3.2.1) — [`Self::counters_age_ms`]
+/// says how long ago. Nothing refreshes them: a `hello` is once per link on the wire, and the
+/// control link is not where a health poll should land. The rest — [`Self::garbled`],
+/// [`Self::refused`], [`Self::restarts`] — is what `robotd` has counted on this link since, live.
+///
+/// `#[serde(default)]` for [`ImuHealth`]'s reason: every zero here is "nothing to report", and an
+/// absent counter section is "this firmware does not say", which is what `None` means below.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoprocHealth {
+    /// The serial port `robotd` was told to use (`bus.coproc`, or `--coproc`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    /// Whether the link is up now.
+    pub connected: bool,
+    /// Times `robotd` has opened the link; more than one is reconnects.
+    pub links: u64,
+    /// The wire version `robotd` speaks, and the one the co-processor answered with. A difference
+    /// is logged and served, never refused (`coproc.md` §3.2.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_protocol: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
+    /// The firmware's name, version and build markers: `microduck-coproc/0.8 usbfix`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<String>,
+    /// How old the co-processor's counters are: since its answer to this link's `hello`. Absent
+    /// until it has answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counters_age_ms: Option<u64>,
+    /// Times the co-processor announced it had restarted on this link (an unprompted `hello`):
+    /// its counters are then from before that.
+    pub restarts: u64,
+    /// Lines from the co-processor `robotd` could not read, on this link.
+    pub garbled: u64,
+    /// Requests the co-processor refused, on this link.
+    pub refused: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<CoprocLinkCounters>,
+    /// From a firmware with a real servo bus driver, and since firmware 0.9 from the fake one too,
+    /// whose `driver` is then [`CoprocHealth::FAKE_DRIVER`]. Absent: this firmware does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus: Option<CoprocBusCounters>,
+    /// From a firmware with a real IMU driver, and since firmware 0.9 from the fake one too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imu: Option<CoprocImuCounters>,
+}
+
+/// The serial link as the co-processor saw it, from its boot. Each field absent when the firmware
+/// does not report it; `coproc.md` §3.2.1 says what each one counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoprocLinkCounters {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub garbled: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlong: Option<u64>,
+    /// Packets the firmware's USB fix corrected (`coproc.md` §6.2): the fix at work, not a fault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_size_fixed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_dropped: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_overflow: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_ring_peak: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_ring_full: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_max_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connects: Option<u64>,
+}
+
+/// The co-processor's servo bus driver (`coproc.md` §6.5), from its boot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoprocBusCounters {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bad_checksum: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bad_frames: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_full: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<u64>,
+    /// A bit per joint ([`JOINT_NAMES`] order) with no fresh reading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<u32>,
+}
+
+/// The co-processor's IMU driver (`coproc.md` §6.6), from its boot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoprocImuCounters {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// `running`, `failed`, or the start-up step it was on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub i2c_errors: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_failures: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturated: Option<u64>,
+}
+
+impl CoprocHealth {
+    /// Missed IMU samples above this share (percent) of the samples due are worth saying. A bare
+    /// board under heavy USB traffic missed 0.3 % (`coproc-firmware/README.md`), which is not.
+    pub const IMU_MISSED_PERCENT: u64 = 1;
+
+    /// The `driver` a co-processor's fake servo bus or fake IMU names itself with in its `hello`
+    /// result (`coproc.md` §3.2.1, firmware 0.9 on).
+    pub const FAKE_DRIVER: &'static str = "fake";
+
+    /// The co-processor said its servo bus is a fake: the battery, the servo temperatures and the
+    /// joint readings behind this robot's health are made up by its firmware, not measured.
+    /// `false` when it said otherwise *or said nothing* (a firmware before 0.9): unknown is not
+    /// shown as fake.
+    pub fn bus_is_fake(&self) -> bool {
+        self.bus
+            .as_ref()
+            .is_some_and(|b| b.driver.as_deref() == Some(Self::FAKE_DRIVER))
+    }
+
+    /// The co-processor said its IMU is a fake (an upright, still trunk), as for
+    /// [`Self::bus_is_fake`].
+    pub fn imu_is_fake(&self) -> bool {
+        self.imu
+            .as_ref()
+            .is_some_and(|m| m.driver.as_deref() == Some(Self::FAKE_DRIVER))
+    }
+
+    /// What in this report is worth a person's attention, in words, most pressing first. Empty on
+    /// a co-processor with nothing to say. Never consulted by `healthy`.
+    ///
+    /// Here rather than in one client so every client that shows the co-processor flags the same
+    /// things. Not flagged, because they are not faults: `rx_size_fixed` (the USB fix working),
+    /// `saturated` (a shake or a fall), and an IMU still starting when the link opened right
+    /// after the co-processor booted.
+    pub fn concerns(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let some = |n: Option<u64>| n.filter(|&n| n > 0);
+        if !self.connected {
+            out.push("link down".to_owned());
+        }
+        if let (Some(ours), Some(theirs)) = (self.host_protocol, self.protocol)
+            && ours != theirs
+        {
+            out.push(format!("protocol {theirs}, robotd speaks {ours}"));
+        }
+        if self.restarts > 0 {
+            out.push(format!(
+                "restarted {} since the link opened, so the counters are from before",
+                plural(self.restarts, "time", "times")
+            ));
+        }
+        if self.garbled > 0 {
+            out.push(format!(
+                "{} from it robotd could not read",
+                plural(self.garbled, "line", "lines")
+            ));
+        }
+        if self.refused > 0 {
+            out.push(format!(
+                "it refused {}",
+                plural(self.refused, "request", "requests")
+            ));
+        }
+        if let Some(imu) = &self.imu {
+            if imu.state.as_deref() == Some("failed") {
+                out.push(match imu.last_error.as_deref().filter(|e| !e.is_empty()) {
+                    Some(why) => format!("IMU failed: {why}"),
+                    None => "IMU failed".to_owned(),
+                });
+            }
+            if let Some(n) = some(imu.i2c_errors) {
+                out.push(format!("IMU {}", plural(n, "I2C error", "I2C errors")));
+            }
+            if let Some(n) = some(imu.init_failures) {
+                out.push(format!(
+                    "IMU start-up failed {}",
+                    plural(n, "time", "times")
+                ));
+            }
+            if let Some(n) = some(imu.restarts) {
+                out.push(format!("IMU restarted {}", plural(n, "time", "times")));
+            }
+            if let (Some(missed), Some(samples)) = (some(imu.missed), imu.samples) {
+                let due = samples.saturating_add(missed);
+                if missed.saturating_mul(100) > due.saturating_mul(Self::IMU_MISSED_PERCENT) {
+                    out.push(format!("IMU missed {missed} of {due} samples"));
+                }
+            }
+        }
+        if let Some(bus) = &self.bus {
+            for (n, one, many) in [
+                (bus.timeouts, "servo timeout", "servo timeouts"),
+                (bus.bad_checksum, "bad checksum", "bad checksums"),
+                (bus.bad_frames, "bad frame", "bad frames"),
+                (bus.queue_full, "full write queue", "full write queues"),
+            ] {
+                if let Some(n) = some(n) {
+                    out.push(format!("bus {}", plural(n, one, many)));
+                }
+            }
+            if let Some(stale) = bus.stale.filter(|&s| s != 0) {
+                let joints: Vec<&str> = JOINT_NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| stale & (1 << i) != 0)
+                    .map(|(_, name)| *name)
+                    .collect();
+                out.push(format!("no fresh reading from {}", joints.join(", ")));
+            }
+        }
+        if let Some(link) = &self.link {
+            for (n, one, many) in [
+                (link.garbled, "unreadable line", "unreadable lines"),
+                (link.errors, "error answer", "error answers"),
+                (link.overlong, "overlong line", "overlong lines"),
+                (
+                    link.tx_dropped,
+                    "line dropped unsent",
+                    "lines dropped unsent",
+                ),
+                (
+                    link.out_overflow,
+                    "line too long to send",
+                    "lines too long to send",
+                ),
+                (link.rx_ring_full, "full receive ring", "full receive rings"),
+            ] {
+                if let Some(n) = some(n) {
+                    out.push(format!("{} since it booted", plural(n, one, many)));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
     }
 }
 
@@ -8625,6 +8914,138 @@ mod tests {
             !imu.missing,
             "and an older robotd never claims the board is gone"
         );
+    }
+
+    /// v70's `coproc` section, both ways round. A v69 answer has none and must read as a robot
+    /// without one; a section from a `robotd` or firmware that says less — no counters, a link
+    /// section without a field added since — must still parse, with the missing counters unknown
+    /// (`None`) rather than zero, for `ImuHealth`'s reason: a reply that fails to parse is a
+    /// robot the update gate cannot see.
+    #[test]
+    fn the_coproc_section_is_optional_at_every_level() {
+        let v69: HealthResult = serde_json::from_str(r#"{"healthy":true}"#).unwrap();
+        assert_eq!(v69.coproc, None);
+        assert!(
+            !serde_json::to_string(&HealthResult::default())
+                .unwrap()
+                .contains("coproc"),
+            "absent on a robot without one"
+        );
+
+        let answer: HealthResult = serde_json::from_str(
+            r#"{"healthy":true,"coproc":{"port":"/dev/ttyACM0","connected":true,"link":{"garbled":2}}}"#,
+        )
+        .unwrap();
+        let coproc = answer.coproc.expect("sent, so kept");
+        assert_eq!(coproc.port.as_deref(), Some("/dev/ttyACM0"));
+        assert_eq!(coproc.refused, 0);
+        let link = coproc.link.expect("link");
+        assert_eq!(link.garbled, Some(2));
+        assert_eq!(link.tx_dropped, None, "not sent is unknown, not 0");
+
+        let full = CoprocHealth {
+            port: Some("/dev/ttyACM0".into()),
+            connected: true,
+            links: 1,
+            protocol: Some(2),
+            imu: Some(CoprocImuCounters {
+                state: Some("running".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let line = serde_json::to_string(&full).unwrap();
+        assert!(!line.contains("null"), "unknowns are left out: {line}");
+        assert_eq!(serde_json::from_str::<CoprocHealth>(&line).unwrap(), full);
+    }
+
+    /// `concerns` is what a client flags, so what a working board always shows must not be in it:
+    /// the USB fix's corrections, saturation, a 0.3 % IMU miss rate (a bare board under heavy
+    /// USB traffic). Above 1 % missed is worth a look; so is a failed IMU, a link that is down,
+    /// and anything garbled.
+    #[test]
+    fn coproc_concerns_flag_faults_and_not_a_working_board() {
+        let working = CoprocHealth {
+            connected: true,
+            links: 1,
+            host_protocol: Some(2),
+            protocol: Some(2),
+            link: Some(CoprocLinkCounters {
+                garbled: Some(0),
+                rx_size_fixed: Some(934),
+                ..Default::default()
+            }),
+            imu: Some(CoprocImuCounters {
+                state: Some("running".into()),
+                samples: Some(7489),
+                missed: Some(22),
+                saturated: Some(21),
+                i2c_errors: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(working.concerns(), Vec::<String>::new());
+
+        let mut lossy = working.clone();
+        lossy.imu.as_mut().unwrap().missed = Some(200);
+        assert_eq!(lossy.concerns(), vec!["IMU missed 200 of 7689 samples"]);
+
+        let mut down = working.clone();
+        down.connected = false;
+        down.garbled = 1;
+        down.imu.as_mut().unwrap().state = Some("failed".into());
+        down.imu.as_mut().unwrap().last_error = Some(String::new());
+        assert_eq!(
+            down.concerns(),
+            vec![
+                "link down",
+                "1 line from it robotd could not read",
+                "IMU failed"
+            ]
+        );
+    }
+
+    /// A fake is named, not guessed: `driver: "fake"` in `bus` or `imu` marks that part fake, a
+    /// real driver's name or a firmware that sends no such member (before 0.9) marks nothing —
+    /// whatever its firmware string says. And a fake body is not a concern: it is a bench, not a
+    /// fault, and `healthy` never reads any of this.
+    #[test]
+    fn coproc_fakes_are_what_the_firmware_names_fake() {
+        let unknown = CoprocHealth {
+            connected: true,
+            firmware: Some("microduck-coproc/0.8 usbfix".into()),
+            ..Default::default()
+        };
+        assert!(!unknown.bus_is_fake() && !unknown.imu_is_fake());
+
+        let fake: CoprocHealth = serde_json::from_str(
+            r#"{"connected":true,"links":1,"restarts":0,"garbled":0,"refused":0,
+                "bus":{"driver":"fake","cycles":12,"timeouts":0,"stale":0},
+                "imu":{"driver":"fake","state":"running","ready":true,"samples":12}}"#,
+        )
+        .unwrap();
+        assert!(fake.bus_is_fake() && fake.imu_is_fake());
+        assert_eq!(fake.concerns(), Vec::<String>::new());
+
+        let real = CoprocHealth {
+            bus: Some(CoprocBusCounters {
+                driver: Some("feetech".into()),
+                ..Default::default()
+            }),
+            imu: Some(CoprocImuCounters {
+                driver: Some("bmi270".into()),
+                ..Default::default()
+            }),
+            ..fake.clone()
+        };
+        assert!(!real.bus_is_fake() && !real.imu_is_fake());
+
+        let half = CoprocHealth {
+            imu: real.imu.clone(),
+            ..fake
+        };
+        assert!(half.bus_is_fake() && !half.imu_is_fake());
     }
 
     /// A `robot.state` frame from a `robotd` predating odometry has no `odom`

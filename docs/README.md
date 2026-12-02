@@ -83,6 +83,8 @@ thinking is not lost and does not get mistaken for a decision.
 | | |
 |---|---|
 | [`autonomous_behavior.md`](ideas/autonomous_behavior.md) | The behavior stack: what the runtime's brain has to give up, and the ideas the chorale and theremin work left behind. |
+| [`hd1910-commissioning.md`](ideas/hd1910-commissioning.md) | Setting each HD-1910's ID, protections and zero on a PC before it joins the co-processor's bus, and the registers not to write — what microduck-replica learned doing it. |
+| [`hd1910-policy.md`](ideas/hd1910-policy.md) | Why the XL330-trained walking policies will not carry over to HD-1910s, what the replica found, and the steps to a policy that does. |
 | [`porting.md`](ideas/porting.md) | Porting to a stronger Rockchip board (RK3576 / RK3588S) or a non-Rockchip one, to Feetech HD-1910 servos, from feet to driven wheels, and from the head to an arm: what each touches, what blocks it, and what to verify first. |
 
 ## Elsewhere

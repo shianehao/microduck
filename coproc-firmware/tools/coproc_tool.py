@@ -133,7 +133,10 @@ class Fake:
         if limp <= hold:
             return self.error(rid, -32602, "watchdog_limp_ms must exceed watchdog_hold_ms")
         self.hold_ms, self.limp_ms = hold, limp
-        self.send({"id": rid, "result": {"protocol": PROTOCOL, "firmware": "coproc_tool.py fake"}})
+        # Fake servos and a fake IMU, and it says so as the firmware's fakes do (coproc.md §3.2.1).
+        self.send({"id": rid, "result": {"protocol": PROTOCOL, "firmware": "coproc_tool.py fake",
+                                         "bus": {"driver": "fake"},
+                                         "imu": {"driver": "fake", "state": "running", "ready": True}}})
 
     def cmd(self, rid, p):
         targets = p.get("targets")
@@ -809,10 +812,11 @@ def run_stats(args) -> int:
         print("no `link` in the hello answer: a co-processor without the counters, or no answer")
         return 1
     print(json.dumps(stats))
-    # A real servo bus driver's counters (firmware 0.6 with the Feetech driver built in).
+    # The servo bus driver's counters (firmware 0.6 with the Feetech driver built in; since 0.9 the
+    # fake's too, `driver` "fake").
     if isinstance(result.get("bus"), dict):
         print("bus " + json.dumps(result["bus"]))
-    # A real IMU driver's (firmware 0.7 with the BMI270 driver built in).
+    # The IMU driver's (firmware 0.7 with the BMI270 driver built in; since 0.9 the fake's too).
     if isinstance(result.get("imu"), dict):
         print("imu " + json.dumps(result["imu"]))
     return 0

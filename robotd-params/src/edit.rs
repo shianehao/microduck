@@ -1196,7 +1196,11 @@ mod tests {
         for row in m.rows() {
             assert!(!row.overridden(), "{}", row.entry.key);
             // X, Y and the bumpers ship with no skill, and an empty binding is a button switched off.
-            if !matches!(row.entry.key, "pad.x" | "pad.y" | "pad.lb" | "pad.rb") {
+            // An empty `bus.coproc` is a robot without a co-processor, likewise.
+            if !matches!(
+                row.entry.key,
+                "pad.x" | "pad.y" | "pad.lb" | "pad.rb" | "bus.coproc"
+            ) {
                 assert!(!row.effective().is_empty(), "{}", row.entry.key);
             }
         }

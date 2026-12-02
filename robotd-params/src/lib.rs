@@ -3153,6 +3153,19 @@ pub struct Bus {
     pub impact_guard_v_fast: u8,
     /// PWM Fast, % of PWM Limit, at `impact_guard_v_fast` and above.
     pub impact_guard_pwm_fast: u8,
+    /// The serial port of a **co-processor** that owns the servo bus and the body IMU
+    /// (`docs/design/coproc.md`): a USB CDC device such as `/dev/ttyACM0`, or a UART. Empty, the
+    /// default, is no co-processor: `robotd` drives the Dynamixel bus on [`Self::port`] itself.
+    ///
+    /// Set, it replaces that bus outright — `port`, `fast_sync_read` and the impact guard are
+    /// properties of a bus `robotd` no longer drives, and are not read. `robotd --coproc` overrides
+    /// it for one run, and `--fake` or `--sim` still win over both. A device path, so it must be
+    /// absolute: a relative one would resolve against whatever directory the unit started in.
+    pub coproc: String,
+    /// Serial speed for [`Self::coproc`]. USB CDC ignores it; a UART between two 3.3 V parts
+    /// carries 1 Mbps comfortably (`duck_control::coproc::DEFAULT_BAUD`, which a test in `robotd`
+    /// keeps equal to this default). `robotd --coproc-baud` overrides it.
+    pub coproc_baud: u32,
 }
 
 impl Bus {
@@ -3170,7 +3183,23 @@ impl Bus {
                 "must be 1 to 100, a percentage of PWM Limit",
             ));
         }
+        // Checked whether or not a co-processor is set, so a file is never valid only until
+        // someone fills in the port.
+        if self.coproc_baud == 0 {
+            return Some(("coproc_baud", "must be above 0"));
+        }
+        if !self.coproc.is_empty() && !self.coproc.starts_with('/') {
+            return Some((
+                "coproc",
+                "must be an absolute device path such as /dev/ttyACM0, or empty for none",
+            ));
+        }
         None
+    }
+
+    /// The co-processor's port, when one is configured.
+    pub fn coproc_port(&self) -> Option<&str> {
+        (!self.coproc.is_empty()).then_some(self.coproc.as_str())
     }
 }
 
@@ -3277,6 +3306,8 @@ impl Default for Bus {
             impact_guard_i_hold_ma: 32767,
             impact_guard_v_fast: 7,
             impact_guard_pwm_fast: 40,
+            coproc: String::new(),
+            coproc_baud: 1_000_000,
         }
     }
 }
@@ -5549,6 +5580,40 @@ mod tests {
         );
     }
 
+    /// `bus.coproc` selects the co-processor backend, so a mistyped one must fail at load with its
+    /// key named rather than as a serial error every tick: a relative path (it would resolve
+    /// against the unit's working directory) and a zero baud are refused; empty is no
+    /// co-processor, and the default.
+    #[test]
+    fn the_coprocessor_port_is_a_device_path_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let unset = Params::load(&write(dir.path(), ""), true).unwrap().bus;
+        assert_eq!(unset.coproc_port(), None, "no co-processor by default");
+        assert_eq!(unset.coproc_baud, 1_000_000);
+
+        let path = write(
+            dir.path(),
+            "[bus]\ncoproc = \"/dev/ttyACM0\"\ncoproc_baud = 115200\n",
+        );
+        let bus = Params::load(&path, true).unwrap().bus;
+        assert_eq!(bus.coproc_port(), Some("/dev/ttyACM0"));
+        assert_eq!(bus.coproc_baud, 115_200);
+        assert_eq!(
+            bus.port, "/dev/ttyS2",
+            "the Dynamixel port is left as it was"
+        );
+
+        for (text, key) in [
+            ("[bus]\ncoproc = \"ttyACM0\"\n", "bus.coproc"),
+            ("[bus]\ncoproc = \" /dev/ttyACM0\"\n", "bus.coproc"),
+            ("[bus]\ncoproc_baud = 0\n", "bus.coproc_baud"),
+        ] {
+            let path = write(dir.path(), text);
+            let error = Params::load(&path, true).unwrap_err().to_string();
+            assert!(error.contains(key), "{text}: {error}");
+        }
+    }
+
     /// The look-around is on for walking and off for the roller unless the file says otherwise.
     /// Its head command is an observation input, and `roller.onnx` folds under one it was not
     /// trained with — seen on the robot as a collapse about three seconds after the stick was
@@ -5711,6 +5776,8 @@ mod tests {
             )
         };
         assert_eq!(guard(&from_file.bus), guard(&built_in.bus));
+        assert_eq!(from_file.bus.coproc, built_in.bus.coproc);
+        assert_eq!(from_file.bus.coproc_baud, built_in.bus.coproc_baud);
         assert_eq!(from_file.control.hz, built_in.control.hz);
         assert_eq!(from_file.control.cmd_alpha, built_in.control.cmd_alpha);
         assert_eq!(from_file.control.head_alpha, built_in.control.head_alpha);
