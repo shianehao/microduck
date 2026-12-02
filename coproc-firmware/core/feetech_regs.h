@@ -110,10 +110,12 @@ constexpr uint8_t STATUS_LOAD = 1u << 5;
 constexpr int32_t STEPS_PER_REV = 4096;  // 12-bit magnetic encoder. HD-1910 datasheet via 训练前数据清单
 constexpr int32_t CENTER_STEPS = 2048;   // 0 rad after CALIBRATE. [arch] 132, 318
 constexpr int32_t MAX_STEPS = 4095;
-// Present speed in encoder steps a second per LSB — when phase (18) bit 2 is clear. [arch] 149 says
-// the unit is 1 step/s or 50 steps/s by that bit, and [regs] 163 labels it "0.732 RPM" (= 50
-// steps/s). NOT verified on an HD-1910: the bench checks it (coproc.md §6.5).
-constexpr float SPEED_STEPS_PER_LSB = 1.0f;
+// Present speed in encoder steps a second per LSB. [arch] 149 says the unit is 1 step/s or 50
+// steps/s by phase (18) bit 2, and [regs] 163 labels it "0.732 RPM" (= 50 steps/s). MEASURED on one
+// HD-1910 on 2026-12-02 (read-only build, a hand-turned horn): real speed (from the reported
+// position) over reported speed was 50.3 with the old value 1, so this servo is on the 50 steps/s
+// setting. Register 18 itself was not read; only its effect was measured (coproc.md §6.5).
+constexpr float SPEED_STEPS_PER_LSB = 50.0f;
 // Present current, mA per LSB: the STS manual's 6.5 [regs] 171, [web] 253. NOT verified on an
 // HD-1910 (the replica's calibration still has `units_verified = false`).
 constexpr float CURRENT_MA_PER_LSB = 6.5f;
