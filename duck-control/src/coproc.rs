@@ -90,6 +90,12 @@ use crate::model::NUM_JOINTS;
 /// 2 added `torque` to `state`. A co-processor on 1 omits it, which reads as unknown.
 pub const PROTOCOL: u32 = 2;
 
+/// The longest line the reader keeps waiting for its newline. The firmware's longest is 2 KB
+/// (`MAX_OUT_LINE` in `coproc-firmware/core/coproc_config.h`); past four times that, what is
+/// pending is not a line, and it is dropped up to the next newline and counted once as unreadable,
+/// so a stream without newlines cannot grow the buffer without bound.
+const MAX_LINE: usize = 8 * 1024;
+
 /// Default serial speed. The co-processor's side of the link is its own; 1 Mbps is what a UART
 /// between two 3.3 V parts carries comfortably, and USB CDC ignores it.
 pub const DEFAULT_BAUD: u32 = 1_000_000;
@@ -712,14 +718,20 @@ impl Write for Port {
 }
 
 /// The reader thread: parse lines until the stream ends, keeping the newest of each kind.
+///
+/// A line is kept across the port's read timeouts until its newline arrives: the co-processor
+/// writes a line over as many of its loop passes as it takes, which can be longer than the
+/// timeout, and dropping the head of a line there would cost that frame and the next.
 fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
-    let mut lines = BufReader::new(rx);
-    let mut line = String::new();
+    let mut port = BufReader::new(rx);
+    // Bytes, not a `String`: a timeout may fall inside a multi-byte character.
+    let mut line: Vec<u8> = Vec::new();
+    // Past `MAX_LINE` without a newline: drop everything up to the next one.
+    let mut skipping = false;
     loop {
-        line.clear();
-        match lines.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => take(line.trim(), shared),
+        let buf = match port.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => buf,
             // The port's own timeout, with nothing to read: not an error, just a quiet link.
             Err(e)
                 if matches!(
@@ -727,12 +739,42 @@ fn listen(rx: Box<dyn Read + Send>, shared: &Shared) {
                     std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(%error, "co-processor link failed");
                 break;
             }
+        };
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let chunk = &buf[..newline.unwrap_or(buf.len())];
+        if !skipping {
+            if line.len() + chunk.len() > MAX_LINE {
+                skipping = true;
+                line = Vec::new();
+                garbled(
+                    shared,
+                    &format_args!("a line longer than {MAX_LINE} bytes without its newline"),
+                );
+            } else {
+                line.extend_from_slice(chunk);
+            }
         }
+        let used = chunk.len() + usize::from(newline.is_some());
+        port.consume(used);
+        if newline.is_some() {
+            if !skipping {
+                take_bytes(&line, shared);
+            }
+            line.clear();
+            skipping = false;
+        }
+    }
+    // The stream ended in the middle of a line: whatever came is read for what it is.
+    if !skipping {
+        take_bytes(&line, shared);
     }
     shared.dead.store(true, Ordering::Relaxed);
     // Under the lock, so a first read checking `dead` cannot miss it and wait out its time.
@@ -748,6 +790,13 @@ fn garbled(shared: &Shared, error: &dyn std::fmt::Display) {
     let n = shared.garbled.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
         tracing::warn!(%error, garbled = n, "unreadable line from the co-processor");
+    }
+}
+
+fn take_bytes(line: &[u8], shared: &Shared) {
+    match std::str::from_utf8(line) {
+        Ok(line) => take(line.trim(), shared),
+        Err(error) => garbled(shared, &error),
     }
 }
 
@@ -1358,6 +1407,84 @@ mod tests {
         mcu.write_all(state(1, 0.3).as_bytes()).unwrap();
         assert_eq!(settle(&mut io).expect("a state").positions[0], 0.3);
         assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 2);
+    }
+
+    /// Like `pair`, but the host's read half times out after 5 ms, as the serial port does.
+    fn pair_with_timeout() -> (CoprocIo, UnixStream, BufReader<UnixStream>) {
+        let (host, mcu) = UnixStream::pair().expect("a socket pair");
+        let rx = host.try_clone().expect("rx");
+        rx.set_read_timeout(Some(Duration::from_millis(5)))
+            .expect("a read timeout");
+        let io = CoprocIo::over(rx, host);
+        let heard = BufReader::new(mcu.try_clone().expect("reader"));
+        (io, mcu, heard)
+    }
+
+    /// Write `line` in `pieces` parts with `pause` between them, each longer than the read
+    /// timeout, so the reader sees the line arrive across timeouts.
+    fn write_slowly(mcu: &mut UnixStream, line: &str, pieces: usize, pause: Duration) {
+        let bytes = line.as_bytes();
+        let step = bytes.len().div_ceil(pieces);
+        for (i, piece) in bytes.chunks(step).enumerate() {
+            if i > 0 {
+                std::thread::sleep(pause);
+            }
+            mcu.write_all(piece).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_line_split_across_a_read_timeout_is_one_frame() {
+        let (mut io, mut mcu, _heard) = pair_with_timeout();
+        write_slowly(&mut mcu, &state(41, 0.25), 2, Duration::from_millis(20));
+        let sensors = settle(&mut io).expect("the split frame");
+        assert_eq!(sensors.positions[0], 0.25);
+        assert_eq!(io.last_seq, Some(41));
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_line_split_across_many_timeouts_is_one_frame() {
+        let (mut io, mut mcu, _heard) = pair_with_timeout();
+        write_slowly(&mut mcu, &state(5, 0.5), 9, Duration::from_millis(12));
+        let sensors = settle(&mut io).expect("the split frame");
+        assert_eq!(sensors.positions[0], 0.5);
+        assert_eq!(io.last_seq, Some(5));
+        // And the next, whole, line still reads.
+        mcu.write_all(state(6, 0.75).as_bytes()).unwrap();
+        assert!(eventually(|| io.read().is_ok() && io.last_seq == Some(6)));
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_overlong_line_is_dropped_and_counted_once() {
+        let (mut io, mut mcu, _heard) = pair_with_timeout();
+        // Twice the cap, in pieces across timeouts, then the newline that ends it.
+        let junk = vec![b'x'; 2 * MAX_LINE];
+        for piece in junk.chunks(MAX_LINE / 3) {
+            mcu.write_all(piece).unwrap();
+            std::thread::sleep(Duration::from_millis(7));
+        }
+        mcu.write_all(b"\n").unwrap();
+        mcu.write_all(state(9, 0.125).as_bytes()).unwrap();
+        let sensors = settle(&mut io).expect("the frame after the overlong line");
+        assert_eq!(sensors.positions[0], 0.125);
+        assert_eq!(io.last_seq, Some(9));
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_last_line_without_its_newline_is_still_read() {
+        let (host, mut mcu) = UnixStream::pair().expect("a socket pair");
+        let io = CoprocIo::over(host.try_clone().expect("rx"), host);
+        let line = state(3, 0.375);
+        mcu.write_all(line.trim_end().as_bytes()).unwrap();
+        // Shut, not dropped: closing a socket with `hello` unread in it resets the host's end.
+        mcu.shutdown(std::net::Shutdown::Write).unwrap();
+        // A closed link fails every read, so the frame is looked for where the reader keeps it.
+        assert!(eventually(|| io.lock().state.is_some()), "no frame");
+        assert_eq!(io.lock().state.map(|s| s.seq), Some(3));
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 0);
     }
 
     #[test]

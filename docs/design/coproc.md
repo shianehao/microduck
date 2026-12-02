@@ -48,7 +48,9 @@ sent at once rather than waiting for the next tick.
 
 Newline-delimited JSON shaped like a pared-down JSON-RPC 2.0: no `"jsonrpc"` member, no batches,
 one peer. A line that will not parse is counted and skipped; the newline is the resynchronisation
-point. The host flushes the port's input when it opens it, so frames buffered before it started
+point. The host's reader keeps a partial line across its port's 5 ms read timeouts, since the
+firmware can take several loop passes to get one line out; only a line past 8 KB without its
+newline is dropped, up to the next newline, and counted once. The host flushes the port's input when it opens it, so frames buffered before it started
 are never read. Units are the robot's own — radians, rad/s, mA, volts, °C — and the IMU is already in the
 trunk frame, the same shapes the simulator sends, so nothing on the host converts. Joints are in
 `duck_ipc_proto::JOINT_NAMES` order. About 1 KB a tick, 50 KB/s at 50 Hz.
