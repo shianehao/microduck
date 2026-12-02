@@ -40,7 +40,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.9";
+  const char* firmware = "microduck-coproc/0.10";
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;
@@ -135,7 +135,9 @@ class Coproc {
   };
 
   void handleLine(char* line, size_t len);
-  void handleHello(uint64_t id, ArduinoJson::JsonObjectConst params);
+  // Checks and applies a hello's settings, answering an error itself; true when the caller is to
+  // answer with sendHelloResult, once the request's document has given back the arena.
+  bool handleHello(uint64_t id, ArduinoJson::JsonObjectConst params);
   void handleCmd(uint64_t id, ArduinoJson::JsonObjectConst params);
   void handleReboot(uint64_t id, ArduinoJson::JsonObjectConst params);
   // Everything after a `cmd` has been read and its types checked, by either reader.
@@ -145,11 +147,15 @@ class Coproc {
   void streamState(uint32_t now);
   bool capturePose();
 
+  // How much of the hello answer to build; see sendHelloResult.
+  enum class HelloDetail { Full, Link, Bare };
   void sendHelloResult(uint64_t id);
+  void fillHello(ArduinoJson::JsonDocument& doc, uint64_t id, HelloDetail detail);
   void sendEmptyResult(uint64_t id);
   // `id` 0 is written as `null`: the request had no usable id (a parse error, say).
   void sendError(uint64_t id, int code, const char* message);
-  void sendDoc(ArduinoJson::JsonDocument& doc);
+  // Writes the document as one line, or nothing and counts `out_overflow`. True if it was written.
+  bool sendDoc(ArduinoJson::JsonDocument& doc);
 
   Bus& bus_;
   Imu& imu_;

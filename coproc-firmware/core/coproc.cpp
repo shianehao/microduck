@@ -190,7 +190,11 @@ void Coproc::handleLine(char* line, size_t len) {
   if (strcmp(name, "cmd") == 0) {
     handleCmd(id, params);
   } else if (strcmp(name, "hello") == 0) {
-    handleHello(id, params);
+    if (handleHello(id, params)) {
+      // The request is done with: its arena goes to the answer, the longest line the core writes.
+      doc.clear();
+      sendHelloResult(id);
+    }
   } else if (strcmp(name, "reboot") == 0) {
     handleReboot(id, params);
   } else {
@@ -198,7 +202,7 @@ void Coproc::handleLine(char* line, size_t len) {
   }
 }
 
-void Coproc::handleHello(uint64_t id, JsonObjectConst params) {
+bool Coproc::handleHello(uint64_t id, JsonObjectConst params) {
   JsonVariantConst protocol = params["protocol"];
   JsonVariantConst joints = params["joints"];
   JsonVariantConst hold = params["watchdog_hold_ms"];
@@ -210,33 +214,33 @@ void Coproc::handleHello(uint64_t id, JsonObjectConst params) {
     char msg[64];
     snprintf(msg, sizeof msg, "this firmware drives %u joints", static_cast<unsigned>(NUM_JOINTS));
     sendError(id, INVALID_PARAMS, msg);
-    return;
+    return false;
   }
   uint32_t newHold = holdMs_, newLimp = limpMs_;
   if (!hold.isNull()) {
     if (!hold.is<uint32_t>() || hold.as<uint32_t>() == 0) {
       sendError(id, INVALID_PARAMS, "watchdog_hold_ms must be a positive integer");
-      return;
+      return false;
     }
     newHold = hold.as<uint32_t>();
   }
   if (!limp.isNull()) {
     if (!limp.is<uint32_t>() || limp.as<uint32_t>() == 0) {
       sendError(id, INVALID_PARAMS, "watchdog_limp_ms must be a positive integer");
-      return;
+      return false;
     }
     newLimp = limp.as<uint32_t>();
   }
   // Limp before hold would turn torque off on what was meant to be a lost line.
   if (newLimp <= newHold) {
     sendError(id, INVALID_PARAMS, "watchdog_limp_ms must exceed watchdog_hold_ms");
-    return;
+    return false;
   }
   holdMs_ = newHold;
   limpMs_ = newLimp;
   // A different protocol is served, not refused (§3.2.1): named fields fail on their own.
   hostProtocol_ = protocol.is<uint32_t>() ? protocol.as<uint32_t>() : 0;
-  sendHelloResult(id);
+  return true;
 }
 
 void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
@@ -572,12 +576,27 @@ void Coproc::streamState(uint32_t now) {
 // ---------------------------------------------------------------------------------------------
 // Answers (§3.2)
 
+// The hello answer, in three sizes: everything; `protocol`, `firmware` and `link`; and the first
+// two alone. The full answer needs up to 3.3 KB of the 8 KB arena on the host (less on the board's
+// 32-bit slots), so on a smaller arena — or a line past MAX_OUT_LINE — it degrades instead of going
+// unanswered: a host that gets no answer to hello cannot tell a full arena from a dead link.
+// Every size that did not fit is counted in `out_overflow`, which the smaller answer then carries.
 void Coproc::sendHelloResult(uint64_t id) {
-  JsonDocument doc(&arena_);
+  // An array, not a braced list: the board's toolchain has no <initializer_list> in scope here.
+  static const HelloDetail sizes[] = {HelloDetail::Full, HelloDetail::Link, HelloDetail::Bare};
+  for (HelloDetail detail : sizes) {
+    JsonDocument doc(&arena_);
+    fillHello(doc, id, detail);
+    if (sendDoc(doc)) return;
+  }
+}
+
+void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
   doc["id"] = id;
   JsonObject result = doc["result"].to<JsonObject>();
   result["protocol"] = PROTOCOL;
   result["firmware"] = cfg_.firmware;
+  if (detail == HelloDetail::Bare) return;
   // §3.2.1 lets a result carry more than `protocol`, and the host ignores the rest: the link's
   // counters, so a person can read what the link has been through off a board with no other port.
   JsonObject link = result["link"].to<JsonObject>();
@@ -602,6 +621,7 @@ void Coproc::sendHelloResult(uint64_t id) {
   link["rx_size_fixed"] = linkStats_.rxSizeFixed;
   link["connects"] = linkStats_.connects;
   link["fast_cmds"] = counters_.fastCmds;
+  if (detail == HelloDetail::Link) return;
   // A real bus driver's counters beside the link's, for the same reader: what the servo bus has
   // been through, off a board whose only port is this one.
   BusStats bs;
@@ -649,7 +669,6 @@ void Coproc::sendHelloResult(uint64_t id) {
     JsonArray bias = m["bias"].to<JsonArray>();
     for (size_t i = 0; i < 3; ++i) bias.add(ims.bias[i]);
   }
-  sendDoc(doc);
 }
 
 void Coproc::sendEmptyResult(uint64_t id) {
@@ -673,23 +692,24 @@ void Coproc::sendError(uint64_t id, int code, const char* message) {
   sendDoc(doc);
 }
 
-void Coproc::sendDoc(JsonDocument& doc) {
+bool Coproc::sendDoc(JsonDocument& doc) {
   // Written whole or not at all: half a line would cost the host the next one too, which it would
   // read glued to this one. Serialized once, into out_, and dropped if it filled out_ — measuring
   // first would format every number twice, and number formatting is most of a frame's cost on the
   // board (README, "Finding the lost bytes").
   if (doc.overflowed()) {
     ++counters_.outOverflow;
-    return;
+    return false;
   }
   // At most sizeof out_ - 1 characters and a NUL; a line that filled that much may have been cut.
   size_t n = ArduinoJson::serializeJson(doc, out_, sizeof out_);
   if (n + 1 >= sizeof out_) {
     ++counters_.outOverflow;
-    return;
+    return false;
   }
   out_[n] = '\n';
   link_.write(out_, n + 1);
+  return true;
 }
 
 }  // namespace coproc

@@ -562,7 +562,10 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   for (auto& l : link.lines) longest = l.size() > longest ? l.size() : longest;
   std::printf("    widest hello result: %zu of %zu bytes; arena high water %zu of %zu\n", longest,
               coproc::MAX_OUT_LINE, core.arena().highWater(), core.arena().capacity());
-  // The board's 32-bit slots are half this build's, so a margin here is a larger one there.
-  CHECK(core.arena().highWater() * 4 < core.arena().capacity() * 3);
+  // The margin is the board's: its arena is coproc_config.h's default, 8 KB, whatever this build's
+  // is (the small-arena build only has to fit it, above). Its 32-bit slots are half this build's,
+  // so a margin here is a larger one there.
+  const size_t boardArena = 8 * 1024;
+  CHECK(core.arena().highWater() * 4 < boardArena * 3);
   CHECK(longest > 1000 && longest < coproc::MAX_OUT_LINE);
 }
