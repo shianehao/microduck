@@ -68,6 +68,11 @@ sub-agent a self-contained brief (files, the owning design doc, what done looks 
 to run), reviews what comes back, and reports to the owner. Docs-only edits, git housekeeping and
 answering questions stay in the main session.
 
+**Pick the sub-agent's model explicitly** rather than letting it inherit: **Opus** for hard
+debugging (a fault whose cause is not yet known, hardware/driver behaviour, timing, anything that
+needs disassembly or a hypothesis tested on the bench), **Sonnet** for simple changes (a constant,
+a doc-shaped code edit, a mechanical rename, a test for behaviour already understood).
+
 **Reply to the owner in Traditional Chinese (Taiwan, 繁體中文).** Every message to the owner — answers,
 reports, summaries — is in Traditional Chinese, whatever language the request or the tool output was
 in. What goes into the repository (code, comments, commit messages, PR descriptions, design docs)
