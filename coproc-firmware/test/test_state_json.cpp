@@ -62,6 +62,8 @@ TEST(the_member_names_are_the_hosts) {
       sawSlow = true;
       CHECK(s["params"]["slow"]["volts"].is<float>());
       CHECK(isNumbers(s["params"]["slow"]["temps_c"], 15));
+      // 0.18: torque as the servos hold it, a bit per joint; the fake's torque is off here.
+      CHECK(s["params"]["slow"]["torque_read"].is<uint16_t>());
       // `hw` is a member of params, beside `slow`, not inside it.
       CHECK(s["params"]["slow"]["hw"].isNull());
       CHECK(s["params"]["hw"].is<JsonArrayConst>());
@@ -222,6 +224,7 @@ TEST(the_worst_case_frame_fits) {
     r->bus.hw[i] = 255;
   }
   r->bus.volts = -12.3456789f;
+  r->bus.torqueReadMask = 0x7FFF;  // 0.18's `slow.torque_read`, at its widest
   r->imu.ready = true;
   // Ten-digit ages (§3.3.1 `age_us`), the widest a uint32 µs prints.
   r->bus.sampleAgeUs = 4000000000u;

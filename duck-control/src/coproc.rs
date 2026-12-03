@@ -114,9 +114,12 @@ use crate::model::NUM_JOINTS;
 /// reading's age reads as unknown — the host's own parts are still measured. 4 added the `stats`
 /// request and `bus.present` (coproc.md §3.1, §3.2.1); a firmware on 3 answers `stats` with
 /// method-not-found, which the host reads as "keep the connect-time counters", and omits `present`.
-pub const PROTOCOL: u32 = 4;
+/// 5 added `slow.torque_read` (firmware 0.18): torque as the servos hold it, read back from them
+/// rather than what the board last sent; a firmware on 4 omits it, which reads as unknown, and a
+/// host on 4 ignores it.
+pub const PROTOCOL: u32 = 5;
 
-/// The longest line the reader keeps waiting for its newline. The firmware's longest is 3 KB
+/// The longest line the reader keeps waiting for its newline. The firmware's longest is 3.5 KB
 /// (`MAX_OUT_LINE` in `coproc-firmware/core/coproc_config.h`); past four times that, what is
 /// pending is not a line, and it is dropped up to the next newline and counted once as unreadable,
 /// so a stream without newlines cannot grow the buffer without bound.
@@ -630,10 +633,15 @@ struct ImuFrame {
     quat: [f64; 4],
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct SlowFrame {
     volts: f64,
     temps_c: [f64; NUM_JOINTS],
+    /// A bit per joint whose servo reads torque on, read back from the servos (protocol 5).
+    /// Absent while the board does not know it for every joint it reads. Read leniently: one that
+    /// does not parse costs this member, never the frame.
+    #[serde(default)]
+    torque_read: Option<Value>,
 }
 
 /// The newest of everything the reader thread has heard.
@@ -650,6 +658,11 @@ struct Latest {
     watchdog: Option<String>,
     /// Torque as the last `state` reported it; `None` is unknown.
     torque: Option<bool>,
+    /// Torque as the servos hold it, a bit per joint, from the last `slow` (protocol 5); `None`
+    /// when that `slow` did not carry it.
+    torque_read: Option<u32>,
+    /// Consecutive `slow`s whose `torque_read` disagreed with `torque`.
+    torque_read_disagreements: u32,
     /// The answer to this link's `hello`, and when it arrived.
     hello: Option<(HelloReport, Instant)>,
     /// The newest answer to a `stats`, and when it arrived.
@@ -728,6 +741,8 @@ pub struct CoprocIo {
     lagging: bool,
     /// Whether the current torque disagreement has already been reported, likewise.
     torque_disagrees: bool,
+    /// Whether the servos' read-back torque disagreeing with the latch has been reported.
+    torque_read_disagrees: bool,
     /// Reported once rather than every tick a disconnected loop runs.
     complained: bool,
     /// Until when the first read on this link may wait for the first `state` — see
@@ -778,6 +793,7 @@ impl CoprocIo {
             load: false,
             lagging: false,
             torque_disagrees: false,
+            torque_read_disagrees: false,
             complained: false,
             first_state_by: None,
             stats_every: STATS_EVERY,
@@ -816,6 +832,12 @@ impl CoprocIo {
     /// Torque as the co-processor last reported it; `None` is unknown.
     pub fn reported_torque(&self) -> Option<bool> {
         self.lock().torque
+    }
+
+    /// Torque as the servos themselves hold it, a bit per joint in `JOINT_NAMES` order, from the
+    /// newest `slow` that carried it (protocol 5, firmware 0.18); `None` is unknown.
+    pub fn read_back_torque(&self) -> Option<u32> {
+        self.lock().torque_read
     }
 
     /// The co-processor and this link, for a person reading health. Reads what the reader thread
@@ -1108,6 +1130,40 @@ impl CoprocIo {
         } else if reported == want && self.torque_disagrees {
             self.torque_disagrees = false;
             tracing::info!(want, reported, "the co-processor's torque agrees again");
+        }
+    }
+}
+
+impl CoprocIo {
+    /// Say so once when the servos hold a torque other than the board's latch says — a servo that
+    /// dropped torque by itself (a protection), or one that never took it — on two `slow`s in a
+    /// row (a control write in flight can make one disagree), and once when they agree again. A
+    /// mask with any joint on reads as on: which joints, `read_back_torque` says.
+    fn check_torque_read(&mut self) {
+        let (latch, mask, runs) = {
+            let latest = self.lock();
+            (
+                latest.torque,
+                latest.torque_read,
+                latest.torque_read_disagreements,
+            )
+        };
+        let (Some(latch), Some(mask)) = (latch, mask) else {
+            return;
+        };
+        if runs >= 2 && !self.torque_read_disagrees {
+            self.torque_read_disagrees = true;
+            tracing::warn!(
+                latch,
+                read_back = format!("{mask:#06x}"),
+                "the servos do not hold the torque the co-processor reports"
+            );
+        } else if runs == 0 && self.torque_read_disagrees {
+            self.torque_read_disagrees = false;
+            tracing::info!(
+                latch,
+                "the servos' torque agrees with the co-processor again"
+            );
         }
     }
 }
@@ -1526,6 +1582,17 @@ fn take_state(state: StateFrame, shared: &Shared) {
             volts: slow.volts,
             temps_c: slow.temps_c,
         });
+        latest.torque_read = slow
+            .torque_read
+            .and_then(|v| v.as_u64())
+            .and_then(|m| u32::try_from(m).ok());
+        // Judged once per `slow`, against the latch in the same frame.
+        latest.torque_read_disagreements = match (torque, latest.torque_read) {
+            (Some(on), Some(mask)) if (mask != 0) != on => {
+                latest.torque_read_disagreements.saturating_add(1)
+            }
+            _ => 0,
+        };
     }
     if hw.is_some() {
         latest.hw = hw;
@@ -1567,6 +1634,7 @@ impl RobotIo for CoprocIo {
         self.load = state.load;
         self.check_lag();
         self.check_torque();
+        self.check_torque_read();
         Ok(state.sensors)
     }
 
@@ -2156,6 +2224,57 @@ mod tests {
         settle(&mut io).expect("a state");
         assert!(!io.measures_load());
         assert!(!io.imu_ready(), "absent reads as not converged");
+    }
+
+    /// Protocol 5's `slow.torque_read`: kept from the newest `slow`, unknown when absent, and a
+    /// disagreement with the latch on two `slow`s in a row is noticed and cleared when they agree.
+    #[test]
+    fn torque_read_back_from_the_servos_is_kept_and_compared() {
+        let (mut io, mut mcu, _heard) = pair();
+        let temps = serde_json::to_string(&[30.0; NUM_JOINTS]).unwrap();
+        let slow = |torque: &str, read: Option<u32>| {
+            let read = read.map_or(String::new(), |m| format!(r#","torque_read":{m}"#));
+            format!(r#","torque":{torque},"slow":{{"volts":7.4,"temps_c":{temps}{read}}}"#)
+        };
+        mcu.write_all(state_with(1, 0.0, &slow("true", Some(0x1000))).as_bytes())
+            .unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.read_back_torque() == Some(0x1000)));
+        assert!(!io.torque_read_disagrees);
+        // The servo dropped torque: one slow is not enough, two are.
+        for seq in 2..4 {
+            mcu.write_all(state_with(seq, 0.0, &slow("true", Some(0))).as_bytes())
+                .unwrap();
+            assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(seq)));
+            io.read().expect("a state");
+            assert_eq!(io.torque_read_disagrees, seq == 3);
+        }
+        // A frame without `slow` changes nothing; a `slow` without the member is unknown.
+        mcu.write_all(state_with(4, 0.0, r#","torque":true"#).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(4)));
+        assert_eq!(io.read_back_torque(), Some(0));
+        mcu.write_all(state_with(5, 0.0, &slow("true", None)).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(5)));
+        assert_eq!(io.read_back_torque(), None);
+        mcu.write_all(state_with(6, 0.0, &slow("true", Some(0x1000))).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(6)));
+        io.read().expect("a state");
+        assert!(!io.torque_read_disagrees);
+        // A member of another shape costs the member, not the frame.
+        mcu.write_all(
+            state_with(
+                7,
+                0.0,
+                &format!(r#","slow":{{"volts":7.4,"temps_c":{temps},"torque_read":"x"}}"#),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(7)));
+        assert_eq!(io.read_back_torque(), None);
     }
 
     #[test]

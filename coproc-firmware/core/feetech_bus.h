@@ -149,6 +149,14 @@ struct FeetechOptions {
   // The line is left alone this long after any transmission, so a late echo or a servo's answer
   // to REBOOT lands before the next request flushes the input.
   uint32_t quietUs = 100;
+  // The control block (40..52: torque enable, torque limit, the running gains) is read back from
+  // one servo at a time, round-robin, at most this often (coproc.md §6.5; firmware 0.18): one
+  // servo's state every 100 ms, every servo's in 1.5 s on fifteen. 0: never. A read of it takes
+  // about 0.3 ms of the line (1.3 ms at its deadline, a servo silent) and starts only when the line
+  // is idle and the next feedback read is not due within `controlGuardUs`; a requested (paced) read
+  // that arrives during one waits for it.
+  uint32_t controlPeriodUs = 100000;
+  uint32_t controlGuardUs = 2000;
   const char* name = "feetech";
 
   FeetechOptions();
@@ -179,6 +187,7 @@ class FeetechBus : public Bus {
   bool reading() const { return state_ == State::Reading; }
   size_t queued() const { return qLen_; }
   bool rebooting() const { return rebootJoint_ >= 0; }
+  bool controlReading() const { return state_ == State::Reading && ctlRead_; }
 
  private:
   enum class State : uint8_t { Idle, Reading };
@@ -193,6 +202,10 @@ class FeetechBus : public Bus {
     // moment every servo in the sync read had been asked (coproc.md §4). Its answer starts
     // `first_us` later (17–66 µs on the bench) and the k-th servo's about k answers later.
     uint32_t sampledUs;
+    // The control block 40..52 as last read back, and whether it was read after the last control
+    // write (torque, gain, torque limit) went out — a reading from before it is not reported.
+    uint8_t ctl[feetech::CONTROL_LEN];
+    bool haveCtl;
   };
 
   bool present(size_t j) const { return (opt_.present >> j) & 1u; }
@@ -200,7 +213,11 @@ class FeetechBus : public Bus {
   bool allFresh(uint32_t now, uint16_t* staleMask) const;
 
   void startRead(uint32_t now);
+  // The next present servo's control block; false when there is none to read.
+  bool startControlRead(uint32_t now);
   void endRead();
+  // The joints read back since the last control write, and of those the ones reading torque on.
+  void readback(uint16_t& known, uint16_t& torqueOn) const;
   void takeLate();
   void receive(uint32_t now);
   void onPacket(uint32_t now);
@@ -223,6 +240,14 @@ class FeetechBus : public Bus {
   Joint joints_[NUM_JOINTS];
 
   State state_ = State::Idle;
+  // The read in progress is a control-block read (startControlRead), not the feedback read: it
+  // counts in none of the feedback read's counters or tokens.
+  bool ctlRead_ = false;
+  size_t ctlNext_ = 0;
+  uint32_t nextCtlUs_ = 0;
+  // A control write (torque, gain, torque limit) is in the queue: when it goes out, every
+  // read-back is from before it and is forgotten.
+  bool ctlWriteQueued_ = false;
   // Reads started and finished (wrapping), for requestRead()'s tokens; whether the next read is a
   // requested one.
   uint32_t readsStarted_ = 0;
@@ -264,6 +289,7 @@ class FeetechBus : public Bus {
   uint16_t goalSteps_[NUM_JOINTS] = {};
   bool torqueSinceReboot_ = false;
   bool torqueOn_ = false;
+  bool haveTorque_ = false;  // torque has been set since boot (what ctlMismatch compares)
 
   // A reboot: sent (pending), then the servo's silence until it answers again.
   int rebootJoint_ = -1;

@@ -534,6 +534,13 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
               o.doneUsMin = o.doneUsMax = o.rxBytes = o.rxOverflow = o.uartRxBytes =
                   o.uartOverrun = o.uartFraming = o.uartBreak = 4294967295u;
       for (uint32_t& h : o.firstHist) h = 4294967295u;
+      // And the control registers read back (0.18), every value at its widest.
+      o.readback = true;
+      o.ctlReads = o.ctlReplies = 4294967295u;
+      o.ctlKnown = o.torqueRead = o.ctlMismatch = 0x7FFF;
+      o.hasCtlValues = true;
+      o.kpRead = o.kdRead = 255;
+      o.limitRead = 65535;
       return true;
     }
   };
@@ -559,7 +566,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.17 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
+  config.firmware = "microduck-coproc/0.18 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
@@ -589,6 +596,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   // digits. `cpu.passes` likewise, 9 more.
   CHECK(!rig::parse(link.lines.back())["result"]["cpu"].isNull());
   CHECK(!rig::parse(link.lines.back())["result"]["imu"]["drdy_skew_us_max"].isNull());
+  CHECK_EQ(rig::parse(link.lines.back())["result"]["bus"]["limit_read"].as<uint32_t>(), 65535u);
   // And `stats` carries the same objects without protocol and firmware, so it is the shorter line.
   {
     size_t helloLen = link.lines.back().size();
@@ -619,8 +627,8 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   CHECK(core.arena().highWater() * 4 < boardArena * 3);
   CHECK(longest > 1000 && longest < coproc::MAX_OUT_LINE);
   // Since 0.11 (the bus diagnosis) the widest answer passes 2048, the line's size before; 3072
-  // keeps it whole with room: some 450 bytes since 0.17's three `link` members (answer_us,
-  // answer_max_us, tx_frame_max_us), for a bench's ~1.6 KB.
+  // kept it whole with room through 0.17 (some 450 bytes after its three `link` members), and 3584
+  // since 0.18's control read-back (`ctl_*`, `kp_read`, …), for a bench's ~1.7 KB.
   CHECK(longest + 384 < coproc::MAX_OUT_LINE);
 }
 

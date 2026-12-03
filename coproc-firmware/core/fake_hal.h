@@ -55,6 +55,11 @@ class FakeBus : public Bus {
     memcpy(out.temps_c, temps_c, sizeof temps_c);
     out.hasHw = reportsHw;
     memcpy(out.hw, hw, sizeof hw);
+    // What the servos hold, as a real bus reads it back (0.18): here, what was last set.
+    out.hasTorqueRead = reportsTorqueRead;
+    out.torqueRead = torqueReadMask >= 0 ? static_cast<uint16_t>(torqueReadMask)
+                     : torqueOn          ? static_cast<uint16_t>((1u << NUM_JOINTS) - 1)
+                                         : 0;
     return BusStatus::Ok;
   }
 
@@ -131,6 +136,8 @@ class FakeBus : public Bus {
   bool torqueOn = false;
   bool measuresLoad = true;
   bool reportsHw = true;
+  bool reportsTorqueRead = true;
+  int32_t torqueReadMask = -1;  // what `slow.torque_read` says; -1: every joint while torque is on
   bool failReads = false;
   bool failWrites = false;
   BusStatus rebootStatus = BusStatus::Ok;

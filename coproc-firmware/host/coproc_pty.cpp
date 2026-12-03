@@ -164,10 +164,10 @@ int main(int argc, char** argv) {
   if (!noDrdy) bmiOptions.sensor.drdy = &chip.int1;
   static coproc::Bmi270Imu bmiImu(chip, bmiOptions);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  config.firmware = bmi270 ? (noDrdy ? "microduck-coproc/0.17 pty bmi270-sim nodrdy"
-                                     : "microduck-coproc/0.17 pty bmi270-sim")
-                    : (fakeImu.paced ? "microduck-coproc/0.17 pty fakeimu paced"
-                                     : "microduck-coproc/0.17 pty fakeimu");
+  config.firmware = bmi270 ? (noDrdy ? "microduck-coproc/0.18 pty bmi270-sim nodrdy"
+                                     : "microduck-coproc/0.18 pty bmi270-sim")
+                    : (fakeImu.paced ? "microduck-coproc/0.18 pty fakeimu paced"
+                                     : "microduck-coproc/0.18 pty fakeimu");
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();

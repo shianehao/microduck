@@ -107,6 +107,7 @@ void FeetechBus::poll() {
     started_ = true;
     nextReadUs_ = now;
     quietUntilUs_ = now;
+    nextCtlUs_ = now + opt_.controlPeriodUs;
   }
   if (state_ == State::Reading) {
     receive(now);
@@ -124,6 +125,11 @@ void FeetechBus::poll() {
       sendReboot(now);
     } else if (since(now, nextReadUs_) >= 0) {
       startRead(now);
+    } else if (opt_.controlPeriodUs > 0 && since(now, nextCtlUs_) >= 0 &&
+               since(nextReadUs_, now) >= static_cast<int32_t>(opt_.controlGuardUs)) {
+      // Line idle, nothing queued, the next feedback read not imminent: one servo's control
+      // block (coproc.md §6.5).
+      startControlRead(now);
     }
   }
   noteMax(stats_.pollMaxUs, port_.micros() - start);
@@ -169,6 +175,37 @@ void FeetechBus::startRead(uint32_t now) {
   stats_.deadlineUs = afterRequest(deadlineUs_);
   firstSeen_ = false;
   state_ = State::Reading;
+}
+
+bool FeetechBus::startControlRead(uint32_t now) {
+  nextCtlUs_ = now + opt_.controlPeriodUs;
+  for (size_t k = 0; k < NUM_JOINTS; ++k) {
+    size_t j = (ctlNext_ + k) % NUM_JOINTS;
+    // A servo in its reboot is silent, and its RAM is about to be the EPROM's anyway.
+    if (!present(j) || rebootJoint_ == static_cast<int>(j)) continue;
+    ctlNext_ = (j + 1) % NUM_JOINTS;
+    uint8_t id = opt_.ids[j];
+    expected_ = static_cast<uint16_t>(1u << j);
+    received_ = 0;
+    requestLen_ = buildSyncRead(request_, sizeof request_, CONTROL_ADDR, CONTROL_LEN, &id, 1);
+    takeLate();
+    parser_.reset();
+    echoAt_ = opt_.echo ? 0 : requestLen_;
+    readStartUs_ = now;
+    deadlineUs_ = now + static_cast<uint32_t>(requestLen_) * BYTE_US +
+                  (6u + CONTROL_LEN) * BYTE_US + opt_.replySlackUs + opt_.deadlineMarginUs;
+    port_.write(request_, requestLen_);
+    txEndUs_ = now + static_cast<uint32_t>(requestLen_) * BYTE_US;
+    uint32_t written = port_.micros();
+    if (since(written, txEndUs_) > 0) txEndUs_ = written;
+    // Not timed: the answer-timing diagnosis is the feedback read's.
+    firstSeen_ = true;
+    ctlRead_ = true;
+    ++stats_.ctlReads;
+    state_ = State::Reading;
+    return true;
+  }
+  return false;
 }
 
 void FeetechBus::takeLate() {
@@ -231,7 +268,7 @@ void FeetechBus::receive(uint32_t now) {
         echoAt_ = requestLen_;
       }
       if (!firstSeen_) {
-        // The first answer byte. The port's stamp is the first byte since the flush, which with
+        // The first answer byte (of a feedback read: a control read is not timed). The port's stamp is the first byte since the flush, which with
         // an echo is the echo's: then the time this pass found it.
         firstSeen_ = true;
         uint32_t first = 0, newest = 0;
@@ -270,7 +307,7 @@ void FeetechBus::onPacket(uint32_t now) {
   for (size_t j = 0; j < NUM_JOINTS; ++j) {
     uint16_t bit = static_cast<uint16_t>(1u << j);
     if (opt_.ids[j] != id || !(expected_ & bit)) continue;
-    if (parser_.paramCount() != FEEDBACK_LEN) {
+    if (parser_.paramCount() != (ctlRead_ ? CONTROL_LEN : FEEDBACK_LEN)) {
       ++stats_.badFrames;
       ++stats_.badLen;
       return;
@@ -281,6 +318,13 @@ void FeetechBus::onPacket(uint32_t now) {
       return;
     }
     Joint& jt = joints_[j];
+    if (ctlRead_) {
+      memcpy(jt.ctl, parser_.params(), CONTROL_LEN);
+      jt.haveCtl = true;
+      received_ = static_cast<uint16_t>(received_ | bit);
+      ++stats_.ctlReplies;
+      return;
+    }
     memcpy(jt.fb, parser_.params(), FEEDBACK_LEN);
     jt.err = parser_.error();
     jt.have = true;
@@ -305,6 +349,15 @@ void FeetechBus::onPacket(uint32_t now) {
 
 void FeetechBus::finishRead(uint32_t now) {
   uint16_t missing = static_cast<uint16_t>(expected_ & ~received_);
+  if (ctlRead_) {
+    // A control read: none of the feedback read's counters, and no token (readDone). An unanswered
+    // one shows as ctl_reads − ctl_replies.
+    (void)missing;
+    ctlRead_ = false;
+    state_ = State::Idle;
+    quietUntilUs_ = now + opt_.quietUs;
+    return;
+  }
   for (size_t j = 0; j < NUM_JOINTS; ++j) {
     // A servo in its reboot is expected to be silent.
     if (((missing >> j) & 1u) && rebootJoint_ != static_cast<int>(j)) ++stats_.timeouts;
@@ -321,6 +374,18 @@ void FeetechBus::finishRead(uint32_t now) {
 }
 
 void FeetechBus::endRead() { readsFinished_ = readsStarted_; }
+
+void FeetechBus::readback(uint16_t& known, uint16_t& torqueOn) const {
+  known = 0;
+  torqueOn = 0;
+  for (size_t j = 0; j < NUM_JOINTS; ++j) {
+    if (!present(j) || !joints_[j].haveCtl) continue;
+    uint16_t bit = static_cast<uint16_t>(1u << j);
+    known = static_cast<uint16_t>(known | bit);
+    // 1 on, 2 damped: either drives the motor. The firmware only ever writes 0 and 1.
+    if (joints_[j].ctl[CTL_TORQUE] != 0) torqueOn = static_cast<uint16_t>(torqueOn | bit);
+  }
+}
 
 uint32_t FeetechBus::requestRead() {
   // The next read to start serves it — one already under way began before the request. Its turn
@@ -340,6 +405,12 @@ bool FeetechBus::readDone(uint32_t token) {
 
 void FeetechBus::sendQueue(uint32_t now) {
   port_.write(q_, qLen_);
+  if (ctlWriteQueued_) {
+    // Torque, a gain or the torque limit just went out: what was read back before is not what
+    // the servos hold now, and is not reported until each servo is read again.
+    ctlWriteQueued_ = false;
+    for (Joint& jt : joints_) jt.haveCtl = false;
+  }
   // The time the bytes take on the wire too, for a port whose write returns before they are out.
   quietUntilUs_ = now + static_cast<uint32_t>(qLen_) * BYTE_US + opt_.quietUs;
   qLen_ = 0;
@@ -358,6 +429,8 @@ void FeetechBus::sendReboot(uint32_t now) {
   rebootPending_ = false;
   rebootAtUs_ = now;
   ++stats_.reboots;
+  // Its RAM comes back as the EPROM's: what was read back from it no longer holds.
+  joints_[j].haveCtl = false;
   // A servo may answer REBOOT before it resets; give that answer room before the next request.
   quietUntilUs_ = now + static_cast<uint32_t>(n + m) * BYTE_US + 2000;
   // That servo's torque, gain and torque limit are its EPROM's now; only what the core asks from
@@ -415,6 +488,8 @@ BusStatus FeetechBus::enqueue(Kind kind, uint8_t addr, uint8_t dataLen, const ui
   lastStart_ = at;
   lastKind_ = kind;
   qLen_ = at + len;
+  // Every write but goals is a control write (torque 40, torque limit 48, gains 50..52).
+  if (kind != Kind::Goals) ctlWriteQueued_ = true;
   return BusStatus::Ok;
 }
 
@@ -490,6 +565,12 @@ BusStatus FeetechBus::readSlow(SlowSample& out) {
     out.hw[j] = hwFromStatus(static_cast<uint8_t>(jt.fb[FB_STATUS] | jt.err));
   }
   out.volts = n > 0 ? sum / static_cast<float>(n) : 0.0f;
+  // Torque as the servos hold it, once every present servo has been read back since the last
+  // control write: a mask that mixed before and after would say nothing.
+  uint16_t known = 0, on = 0;
+  readback(known, on);
+  out.hasTorqueRead = known == static_cast<uint16_t>(opt_.present & ((1u << NUM_JOINTS) - 1));
+  out.torqueRead = on;
   return BusStatus::Ok;
 }
 
@@ -528,6 +609,7 @@ BusStatus FeetechBus::setTorque(bool on) {
     return BusStatus::Error;
   }
   torqueOn_ = on;
+  haveTorque_ = true;
   torqueSinceReboot_ = true;
   uint8_t data[NUM_JOINTS];
   memset(data, on ? 1 : 0, sizeof data);
@@ -564,6 +646,26 @@ bool FeetechBus::stats(BusStats& out) {
   out.junkBytes = parser_.skipped() - lateSkipped_;
   port_.stats(out);
   allFresh(port_.micros(), &out.stale);
+  out.readback = true;
+  readback(out.ctlKnown, out.torqueRead);
+  out.ctlMismatch = 0;
+  out.hasCtlValues = false;
+  for (size_t j = 0; j < NUM_JOINTS; ++j) {
+    const Joint& jt = joints_[j];
+    if (!present(j) || !jt.haveCtl) continue;
+    uint16_t limit = le16(jt.ctl + CTL_TORQUE_LIMIT);
+    if (!out.hasCtlValues) {
+      out.hasCtlValues = true;
+      out.kpRead = jt.ctl[CTL_KP];
+      out.kdRead = jt.ctl[CTL_KD];
+      out.limitRead = limit;
+    }
+    bool differs = (haveGain_ && (jt.ctl[CTL_KP] != gain_[0] || jt.ctl[CTL_KD] != gain_[1] ||
+                                  jt.ctl[CTL_KI] != gain_[2])) ||
+                   (havePwm_ && limit != torqueLimit_) ||
+                   (haveTorque_ && (jt.ctl[CTL_TORQUE] != 0) != torqueOn_);
+    if (differs) out.ctlMismatch = static_cast<uint16_t>(out.ctlMismatch | (1u << j));
+  }
   return true;
 }
 
