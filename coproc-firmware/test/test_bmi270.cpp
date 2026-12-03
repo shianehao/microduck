@@ -554,13 +554,23 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.12 usbfix feetech-ro mbedrx";  // the longest the sketch builds
+  config.firmware = "microduck-coproc/0.13 usbfix feetech-ro mbedrx";  // the longest the sketch builds
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
   ls.rxPeak = ls.rxRingPeak = ls.rxRingFull = ls.txDropped = ls.loopMaxUs = ls.drainMaxUs =
       ls.tickMaxUs = ls.pumpMaxUs = ls.gapMaxUs = ls.rxIsrMaxUs = ls.rxSizeFixed = ls.connects =
           4294967295u;
+  // And the CPU meter (0.13) at its widest: a clock name as long as any, every total and minimum
+  // ten digits, the interrupt's and the RTOS's figures too.
+  coproc::CpuMeter& cpu = core.cpuMeter();
+  cpu.begin("monotonic", 1000000u, 0);
+  cpu.startPass(0);
+  uint32_t now = 0;
+  for (uint8_t s = 0; s < coproc::CpuMeter::STAGES; ++s)
+    cpu.mark(static_cast<coproc::CpuMeter::Stage>(s), now -= 2);  // 2^32 − 2 ticks each
+  cpu.hasIsr = cpu.hasOs = true;
+  cpu.isrUs = cpu.isrs = cpu.osUptimeUs = cpu.osIdleUs = 4294967295u;
   link.lines.clear();
   std::string req = R"({"id":18446744073709551615,"method":"hello","params":{"protocol":2}})";
   req += "\n";
@@ -570,8 +580,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   size_t longest = 0;
   for (auto& l : link.lines) longest = l.size() > longest ? l.size() : longest;
   // `link`'s own counts (rx_bytes, lines, …: nine of them) are the core's and start at 0 here;
-  // at their widest they would add at most 9 × 9 digits.
-  longest += 81;
+  // at their widest they would add at most 9 × 9 digits. `cpu.passes` likewise, 9 more.
+  CHECK(!rig::parse(link.lines.back())["result"]["cpu"].isNull());
+  longest += 81 + 9;
   std::printf("    widest hello result: %zu of %zu bytes; arena high water %zu of %zu\n", longest,
               coproc::MAX_OUT_LINE, core.arena().highWater(), core.arena().capacity());
   // The margin is the board's: its arena is coproc_config.h's default, 8 KB, whatever this build's

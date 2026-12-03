@@ -11,6 +11,11 @@
 // run against the pty is the host (`robotd`, the checker), and a fake that is ready at once keeps
 // that check about the link rather than about a simulated chip's 1.4 s start-up. Its `firmware`
 // says which it is ("pty fakeimu" or "pty bmi270-sim"), as the board's markers do.
+//
+// The CPU meter (core/cpu_meter.h, coproc.md §6.7) runs on the monotonic clock in ns, with the
+// loop's poll() for input as its `wait` stage, so `coproc_tool.py stats` reads this process's loop
+// as it reads the board's. It measures wall time on a host shared with everything else: a figure
+// for the tool's sake, not the board's.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -36,6 +41,14 @@ uint64_t monotonicUs() {
   timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000u + static_cast<uint64_t>(ts.tv_nsec) / 1000u;
+}
+
+// The meter's clock: CLOCK_MONOTONIC in ns, cut to 32 bits (wraps every 4.3 s; a pass is ~1 ms).
+uint32_t meterNow() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint32_t>(static_cast<uint64_t>(ts.tv_sec) * 1000000000u +
+                               static_cast<uint64_t>(ts.tv_nsec));
 }
 
 class SteadyClock : public coproc::Clock {
@@ -128,18 +141,22 @@ int main(int argc, char** argv) {
   chip.t_us = 1000000;
   static coproc::Bmi270Imu bmiImu(chip);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  config.firmware = bmi270 ? "microduck-coproc/0.12 pty bmi270-sim" : "microduck-coproc/0.12 pty fakeimu";
+  config.firmware = bmi270 ? "microduck-coproc/0.13 pty bmi270-sim" : "microduck-coproc/0.13 pty fakeimu";
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();
+  coproc::CpuMeter& meter = core.cpuMeter();
+  meter.begin("monotonic", 1000000000u, meterNow());
 
   coproc::Watchdog wd = core.watchdog();
   uint64_t lines = 0, cmds = 0, hellos = 0;
   uint32_t errors = 0, lastReport = clock.nowMs();
   uint8_t buf[512];
   while (!stop) {
+    meter.startPass(meterNow());
     pollfd p{master, POLLIN, 0};
     poll(&p, 1, 1);
+    meter.mark(coproc::CpuMeter::Wait, meterNow());
     ssize_t n = read(master, buf, sizeof buf);
     if (n > 0) {
       for (ssize_t i = 0; i < n; ++i) lines += buf[i] == '\n';
@@ -152,11 +169,14 @@ int main(int argc, char** argv) {
       }
       core.receive(buf, static_cast<size_t>(n));
     }
+    meter.mark(coproc::CpuMeter::Drain, meterNow());
     if (bmi270) {
       chip.t_us = 1000000 + (monotonicUs() - startUs);
       bmiImu.poll();
     }
+    meter.mark(coproc::CpuMeter::Imu, meterNow());
     core.tick();
+    meter.mark(coproc::CpuMeter::Tick, meterNow());
     if (core.watchdog() != wd) {
       wd = core.watchdog();
       fprintf(stderr, "coproc_pty: watchdog %s (torque %s)\n", name(wd), bus.torqueOn ? "on" : "off");

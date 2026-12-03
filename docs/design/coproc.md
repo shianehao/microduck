@@ -3,7 +3,8 @@
 Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
 `bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1;
 firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: the bus driver's
-diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5)
+diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5;
+firmware 0.13: the CPU meter, §6.7)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -197,7 +198,12 @@ string's markers are for a person, and a plain build names none — so it is the
 more than a counter: a `bus.driver` of `"fake"` says the voltage, temperatures and joint readings
 in `state` are made up (7.6 V and 30 °C), an `imu.driver` of `"fake"` that the trunk is. A
 firmware before 0.9 sends neither member from its fakes, and the host then reads the driver as
-unknown, not as fake. `coproc_tool.py stats` prints `link`, `bus` and `imu`.
+unknown, not as fake. Since firmware 0.13 a build that runs the CPU meter adds `cpu`, where the
+loop's time goes, whose meaning §6.7 owns: `clock`, `passes`, `us` and `min_ns` (an array each,
+one entry per loop stage), and where the platform has them `rx_isr_us`, `rx_isrs`, `os_uptime_us`
+and `os_idle_us`; a build that does not measure sends no `cpu`. `coproc_tool.py stats` prints
+`link`, `bus`, `imu` and, over a run, `cpu` as percentages. The host neither keeps nor shows `cpu`,
+and `PROTOCOL` stays 2: an added member of this result is ignored by every host (above).
 
 **What the host does with them: shows them, nothing else.** It acts on none of the four. It keeps
 `firmware` and a subset of the counters — `link`'s `garbled`, `errors`, `overlong`,
@@ -400,11 +406,12 @@ The first firmware had to choose in places the list above leaves open. These are
   it is dropped and counted in `out_overflow`. For hello the firmware then tries again smaller:
   without `bus` and `imu`, then `protocol` and `firmware` alone; the answer that fits carries the
   `out_overflow` that the larger ones cost. The request's own document gives the arena back before
-  the answer is built. On the board's 8 KB arena the full answer fits with room (3.3 KB on the
-  host's 64-bit build, the widest counters); the host build with a 4 KB arena runs the whole test
+  the answer is built. On the board's 8 KB arena the full answer fits with room (3.7 KB on the
+  host's 64-bit build, the widest counters, since 0.13); the host build with a 4 KB arena runs the whole test
   suite to keep it so. `MAX_OUT_LINE` is 3072 since 0.11 (2048 before): the bus diagnosis (§6.5)
   takes the full answer to about 2.05 KB with every counter at its widest, about 1.5 KB on a bench;
-  robotd reads lines up to 8 KB.
+  the CPU meter's `cpu` (0.13, §6.7) to about 2.4 KB at its widest (3.7 KB of the host's arena).
+  `cpu` goes with `bus` and `imu` when the answer degrades. robotd reads lines up to 8 KB.
 - **A parse error is answered with `"id":null`**, the JSON-RPC convention, since there is no `id` to
   echo; the host logs and counts it like any error.
 - The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's
@@ -817,6 +824,56 @@ yaw drifts ~0.01° a minute at rest, and heavy USB traffic costs it 0.3 % of sam
 open**: the rest thresholds against a robot whose servos hold (one that buzzes may never look
 still), and `missed` while the loop also carries the servo bus. The `imu` counters reach
 `robotctl health` (§3.2.1), so a board on the robot can be checked there without the checker.
+
+### 6.7 How busy the CPU is: the loop's stages
+
+Firmware 0.13. The question it answers: how much of the board's CPU the loop uses, and so how much
+is left for fifteen servos. The loop never sleeps or yields — it spins — so "time inside the loop"
+is always 100 % and says nothing; and mbed's own CPU statistics (`mbed_stats_cpu_get`, built into
+core 4.6.0's `libmbed.a`) count only the RTOS idle thread, which a spinning loop never lets run.
+
+**What is measured.** Each loop pass is cut into stages that tile it with no hole, each mark
+closing the stage that ran since the last: `other` (the host-connected check, the status LEDs),
+`drain` (requests read and answered), `bus` (the servo bus driver's poll), `imu` (the IMU driver's
+poll: a BMI270 read and the fusion), `tick` (the watchdog and a `state` frame), `pump` (output
+handed to USB), `gap` (from the last mark to the next pass: the sketch's bookkeeping and anything
+between passes), and `wait` (the loop blocked waiting for input on purpose: only the pty simulator
+has it). For each stage the meter keeps its total time and its **cheapest single pass** since boot
+(`core/cpu_meter.h`). The board's clock is the Cortex-M4's DWT cycle counter (64 MHz; `cpu.clock`
+`"dwt"`, or `"micros"` if the counter would not start); the pty's is the monotonic clock in ns
+(`"monotonic"`). The hello answer's `cpu` (§3.2.1) carries `passes`, `us` (each stage's total in
+µs) and `min_ns` (each stage's cheapest pass in ns), the arrays in the order above, plus on the
+board `rx_isr_us` / `rx_isrs` (the sketch's USB receive callback, time and count) and
+`os_uptime_us` / `os_idle_us` (mbed's uptime and its idle thread's time). Counts and totals are
+32 bits and wrap (a stage's µs after 71 minutes of it); a reader takes differences modulo 2^32
+between two answers, over runs shorter than that.
+
+**What a reader computes** (`coproc_tool.py stats --seconds N`, between the hello before the run
+and the one after):
+
+- *wall* = the sum of every stage's difference. Measured; the stages leave no hole.
+- a stage's *share* = its difference / wall. Measured.
+- a stage's *work* = its difference − passes × its cheapest pass. An **estimate**: a stage's
+  cheapest pass is what it costs with nothing to do (an empty ring, no read due), so what is above
+  it is time spent doing something.
+- **busy** = the sum of the stages' work, `wait` excluded, / wall; *spinning* = wall − busy −
+  `wait`: the loop going round with nothing to do, which more work would replace. Headroom is
+  roughly 100 % − busy.
+
+**Its limits.** Busy counts all the CPU did while it was awake, not only the loop's own code: an
+interrupt (USB, the I2C and UART drivers) or another mbed thread that runs during a stage is that
+stage's time — `rx_isr_us` says how much of it was the USB receive callback, and the USB driver's
+own interrupt work around that callback is not counted anywhere separately. A wait that spins
+counts as busy, which is right for headroom (the CPU can do nothing else then): the Feetech
+driver's transmit blocks 10 µs a byte inside `bus`, and Wire1's BMI270 read (~1.3 ms every 4 ms,
+§6.6) blocks inside `imu`. Time the CPU slept is not in wall at all — the cycle counter stops in
+WFI — and only the loop blocking in an RTOS wait (a Wire transfer that waits on a semaphore rather
+than spinning, say) would let mbed's idle thread run; `os_idle_us` over the run says whether that
+happened and how much, and the tool sets the meter's wall beside mbed's uptime. The cheapest
+pass is since boot, so a stage whose idle cost has risen since is credited with a little work it
+did not do; it also counts the meter's own marks (about 100 cycles a pass, ~1.5 µs, on the board)
+as spinning, not work. The hello answered before the run is inside the run (its `drain` pass);
+the one after is not.
 
 ## 7. Not covered yet
 

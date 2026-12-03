@@ -47,6 +47,25 @@
 // per-phase maxima.
 //
 // ---------------------------------------------------------------------------------------------
+// The CPU meter (coproc.md §6.7 owns what it measures and how to read it; core/cpu_meter.h keeps
+// the books, tested on the host). The loop never sleeps, so the meter splits each pass into stages
+// and keeps each stage's total time and cheapest pass; `coproc_tool.py stats --seconds N` turns
+// two reads into shares of wall time and a busy estimate.
+//
+// The clock is the Cortex-M4's DWT cycle counter (CYCCNT, 64 MHz, one load from the core's private
+// bus): enabled here with DEMCR.TRCENA and DWT_CTRL.CYCCNTENA, which nothing in core 4.6.0 touches
+// (only the MRI debugger library does). The sketch runs privileged (RTX's OS_PRIVILEGE_MODE 1), as
+// those registers need. Should the counter not advance, the meter falls back to micros() and says
+// "micros" in `cpu.clock`. CYCCNT stops while the CPU sleeps (WFI in mbed's idle thread), so time
+// asleep is missing from the meter's wall time; that is what `os_idle_us` is for: mbed's own
+// account of its idle thread (mbed_stats_cpu_get — MBED_ALL_STATS_ENABLED is 1 in the variant's
+// mbed_config.h and libmbed.a carries mbed_time_idle), read when hello is answered.
+//
+// Cost: seven marks a pass (a CYCCNT load, a subtraction, a 64-bit add, a comparison each), some
+// 100 cycles, ~1.5 µs at 64 MHz, all of it in the stages' cheapest passes (the idle floor), none in
+// the work estimate.
+//
+// ---------------------------------------------------------------------------------------------
 // The status LEDs (coproc.md §6.3 owns what they mean; core/status_led.h decides, tested on the
 // host). From the core 4.6.0 variant (variants/ARDUINO_NANO33BLE/pins_arduino.h, variant.cpp):
 // LEDR 22 = P0.24, LEDG 23 = P0.16, LEDB 24 = P0.06, the RGB LED, lit by driving a pin LOW (its
@@ -152,6 +171,8 @@
 #include <USB/PluggableUSBSerial.h>
 #include <byte_ring.h>
 #include <coproc.h>
+#include <cpu_meter.h>
+#include <platform/mbed_stats.h>
 #include <fake_hal.h>
 #include <status_led.h>
 #include <string.h>
@@ -175,7 +196,7 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.12 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.13 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
 // which 0.7 marked "bmi270" while it was the switch). They are for a person: what a program needs
@@ -199,7 +220,7 @@ extern "C" {
 #define COPROC_IMU_NAME " fakeimu"
 #endif
 #define COPROC_FIRMWARE \
-  "microduck-coproc/0.12 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
+  "microduck-coproc/0.13 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
 
 namespace {
 
@@ -791,6 +812,10 @@ bool hostOpen = false;
 
 // Packets whose length the driver misreported (coproc.md §6.2). Written in the interrupt.
 volatile uint32_t usbdSizeFixed = 0;
+// The receive interrupt's time in µs and its count, for the CPU meter (both wrap). Written in the
+// interrupt, read when hello is answered.
+volatile uint32_t usbIsrUs = 0;
+volatile uint32_t usbIsrs = 0;
 
 // Step 1 of the receive path: make the length of the packet USBCDC has just completed the byte
 // count the driver's DMA moved, not the SIZE.EPOUT register's. Runs first in the receive interrupt,
@@ -860,7 +885,10 @@ void onUsbReceive() {
   uint32_t start = micros();
   fixReceivedSize();
   pullPacket();
-  coproc::LinkStats::noteMax(core.linkStats().rxIsrMaxUs, micros() - start);
+  uint32_t took = micros() - start;
+  coproc::LinkStats::noteMax(core.linkStats().rxIsrMaxUs, took);
+  usbIsrUs = usbIsrUs + took;
+  usbIsrs = usbIsrs + 1;
 }
 
 // Puts onUsbReceive at the head of USBSerial's receive callbacks, ahead of the core's, which
@@ -934,6 +962,38 @@ void drainInput() {
   }
 }
 
+// The CPU meter's clock: CYCCNT if it runs, else micros().
+bool cycleClock = false;
+inline uint32_t meterNow() { return cycleClock ? DWT->CYCCNT : static_cast<uint32_t>(micros()); }
+
+// Just before hello is answered: what only the interrupt and mbed know.
+void refreshMeter(coproc::CpuMeter& m) {
+  m.isrUs = usbIsrUs;
+  m.isrs = usbIsrs;
+  mbed_stats_cpu_t s;
+  mbed_stats_cpu_get(&s);
+  m.hasOs = true;
+  m.osUptimeUs = static_cast<uint32_t>(s.uptime);
+  m.osIdleUs = static_cast<uint32_t>(s.idle_time);
+}
+
+void startMeter() {
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  uint32_t a = DWT->CYCCNT;
+  for (volatile int i = 0; i < 8; ++i) {
+  }
+  cycleClock = DWT->CYCCNT != a;
+  coproc::CpuMeter& m = core.cpuMeter();
+  if (cycleClock) {
+    m.begin("dwt", SystemCoreClock, meterNow());
+  } else {
+    m.begin("micros", 1000000u, meterNow());
+  }
+  m.hasIsr = true;
+  m.refresh = refreshMeter;
+}
+
 }  // namespace
 
 void setup() {
@@ -955,6 +1015,7 @@ void setup() {
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on
   // whether one is there or not.
   core.begin();
+  startMeter();
 }
 
 uint32_t lastPassEnd = 0;
@@ -962,6 +1023,8 @@ bool passed = false;
 
 void loop() {
   coproc::LinkStats& stats = core.linkStats();
+  coproc::CpuMeter& meter = core.cpuMeter();
+  meter.startPass(meterNow());  // closes the last pass's `gap`
   uint32_t start = micros();
   if (passed) coproc::LinkStats::noteMax(stats.gapMaxUs, start - lastPassEnd);
   // `connected()` (DTR), not `if (Serial)`, which sleeps a millisecond every time it is asked.
@@ -981,21 +1044,27 @@ void loop() {
   }
   // Outside the timed phases (the loop's maximum still counts it): a few comparisons a pass.
   leds.update(millis());
+  meter.mark(coproc::CpuMeter::Other, meterNow());
   uint32_t t0 = micros();
   drainInput();
+  meter.mark(coproc::CpuMeter::Drain, meterNow());
   uint32_t t1 = micros();
 #if COPROC_BUS_FEETECH
   // The servo bus's state machine: never waits for a servo (coproc.md §6.5). Timed inside `tick`.
   bus.poll();
 #endif
+  meter.mark(coproc::CpuMeter::Bus, meterNow());
 #if COPROC_IMU_BMI270
   // The IMU's: a start-up step, or a data read every 4 ms and the fusion (coproc.md §6.6). Timed
   // inside `tick` too; its own longest step is `imu.step_max_us`.
   imu.poll();
 #endif
+  meter.mark(coproc::CpuMeter::Imu, meterNow());
   core.tick();
+  meter.mark(coproc::CpuMeter::Tick, meterNow());
   uint32_t t2 = micros();
   link.pump();
+  meter.mark(coproc::CpuMeter::Pump, meterNow());
   uint32_t end = micros();
   stats.txDropped = link.dropped();
   stats.rxSizeFixed = usbdSizeFixed;
