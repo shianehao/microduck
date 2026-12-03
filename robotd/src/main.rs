@@ -150,6 +150,14 @@ const BATTERY_EMA_ALPHA: f64 = 0.1;
 /// nothing; powering the machine off on a first sample cannot be taken back.
 const BATTERY_EMPTY_WARMUP_SAMPLES: u32 = (1.0 / BATTERY_EMA_ALPHA + 0.5) as u32;
 
+/// How far above [`duck_control::model::BATTERY_EMPTY_V`] the battery reading has to rise before an
+/// operator's `robot.init` / `robot.enable` over a suppressed battery-empty power-off stops being
+/// remembered, and an empty pack may shut the robot down again.
+///
+/// Without it a bench supply sitting just under the floor would re-trigger the shutdown on the
+/// tick after the takeover; with it, only a recovery clear of the EMA's wobble re-arms the check.
+const BATTERY_EMPTY_REARM_HYSTERESIS_V: f64 = 0.3;
+
 /// How often Goal PWM follows the battery ([`duck_control::goal_pwm_for`]). The EMA it reads
 /// already moves over ~10 s, and a pack drains over an hour: anything faster rewrites fifteen
 /// servos to learn nothing, anything much slower leaves a fresh pack's first minutes uncapped.
@@ -815,8 +823,10 @@ struct RobotState {
     /// false everywhere but a robot's unit.
     allow_poweroff: AtomicBool,
     /// Why a power-off was asked for and not done, once one has been: `robot.shutdown` or the
-    /// empty pack, because [`Self::allow_poweroff`] is off. Stays until `robotd` restarts, like the
-    /// `powered_off` it goes with. Reported in `robot.health`, never judged.
+    /// empty pack, because [`Self::allow_poweroff`] is off. Stays for as long as the robot is in
+    /// that state: it clears when the operator takes the robot back with `robot.init` or
+    /// `robot.enable` (the report would otherwise say a robot that is standing is powered off), and
+    /// is set again by the next suppressed power-off. Reported in `robot.health`, never judged.
     poweroff_suppressed: ArcSwapOption<String>,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
     /// joint it was. Zero means *not read yet*, same as the battery.
@@ -2926,6 +2936,10 @@ async fn control_loop<T: RobotIo>(
     // What the previous tick commanded, which is where the rest ramp starts.
     let mut last_targets = DEFAULT_POSITION;
     let mut powered_off = false;
+    // Set when the operator took over a robot that a suppressed battery-empty power-off had left
+    // limp: the empty check stays quiet until the reading has risen past
+    // `BATTERY_EMPTY_REARM_HYSTERESIS_V` above the floor.
+    let mut battery_empty_acked = false;
     let mut warned_imu_warming = false;
 
     // Limp-fall (`[safety] limp_fall`): the predictor that sees a fall start, and where the
@@ -3322,7 +3336,30 @@ async fn control_loop<T: RobotIo>(
         // Before the enable-driven bring-up below, so a `relax` that arrives in the same tick as a
         // still-set `enabled` flag wins — `request_relax` clears that flag, and reading the request
         // first means the order cannot invert.
-        match intents.take_power_request() {
+        let power_request = intents.take_power_request();
+        // A power-off that was suppressed (no `--allow-poweroff`) leaves the machine on, so the
+        // operator asking for the robot back with `robot.init` or `robot.enable` is a takeover,
+        // not a race against a poweroff: clear the shutdown and let the request through. With the
+        // flag the machine is going down, and the request is ignored below as before.
+        if powered_off
+            && !state.allow_poweroff.load(Ordering::Relaxed)
+            && (matches!(power_request, Some(intents::PowerRequest::Init)) || snapshot.enabled)
+        {
+            tracing::warn!(
+                overridden = shutdown_why,
+                "operator takeover: the suppressed power-off ({shutdown_why}) is overridden, \
+                 the robot is brought up"
+            );
+            if shutdown_why == "battery empty" {
+                battery_empty_acked = true;
+            }
+            powered_off = false;
+            shutdown_sit = None;
+            shutdown_rest = None;
+            shutdown_power_off = true;
+            state.poweroff_suppressed.store(None);
+        }
+        match power_request {
             // The power-off has been asked for and torque is off. Standing the robot up now would
             // hand the poweroff a robot mid-ramp, stiff, which is the outcome the sit exists to
             // avoid.
@@ -3809,7 +3846,13 @@ async fn control_loop<T: RobotIo>(
         // `BATTERY_EMPTY_WARMUP_SAMPLES` of readings from being believed. The final step is
         // `power_off_if_allowed`, which does nothing to the machine without `--allow-poweroff`.
         let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+        if battery_empty_acked
+            && battery_v > duck_control::model::BATTERY_EMPTY_V + BATTERY_EMPTY_REARM_HYSTERESIS_V
+        {
+            battery_empty_acked = false;
+        }
         let battery_empty = params.safety.battery_empty_shutdown
+            && !battery_empty_acked
             && state.battery_samples.load(Ordering::Relaxed) >= BATTERY_EMPTY_WARMUP_SAMPLES
             && battery_v > 0.0
             && battery_v <= duck_control::model::BATTERY_EMPTY_V;
@@ -9005,6 +9048,142 @@ mod tests {
             writes, 1,
             "one write: the cut. Anything more powered the joints again"
         );
+    }
+
+    /// Waits (in the paused clock) until `robot.health` reports a suppressed power-off, or the
+    /// deadline passes; returns what it reports.
+    async fn wait_poweroff_suppressed(s: &RobotState) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.health().poweroff_suppressed.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.health().poweroff_suppressed.as_deref().map(str::to_owned)
+    }
+
+    /// A state whose empty pack has already been believed: 5 V, warm-up done, no
+    /// `--allow-poweroff`.
+    fn bench_state_on_5v() -> Arc<RobotState> {
+        let s = fresh_state();
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        s.battery_samples
+            .store(BATTERY_EMPTY_WARMUP_SAMPLES, Ordering::Relaxed);
+        s
+    }
+
+    /// **Without `--allow-poweroff`, `robot.init` takes a suppressed power-off back.** The bench
+    /// report: a 5 V supply reads as an empty pack, the robot goes limp, and `robot.init` was
+    /// ignored for good because `powered_off` was never cleared. The takeover stands it up and
+    /// the empty check stays quiet while the reading stays low.
+    #[tokio::test(start_paused = true)]
+    async fn init_overrides_a_suppressed_battery_empty_shutdown_and_it_stays_quiet() {
+        let s = bench_state_on_5v();
+        let intents = Arc::new(Intents::new());
+        let (handle, powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("battery empty")
+        );
+        intents.request_init();
+        tick_more(&s, 5).await;
+        assert_eq!(
+            s.health().poweroff_suppressed,
+            None,
+            "the takeover clears the report"
+        );
+        // Plenty of ticks at the same low voltage: no second shutdown.
+        tick_more(&s, 200).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert!(!powered.load(Ordering::Relaxed));
+        assert_eq!(rx.recv().unwrap(), Some(true), "torque is on after init");
+    }
+
+    /// The acknowledgement is not forever: once the reading has recovered past the hysteresis, a
+    /// later drop is a new empty pack and shuts the robot down again.
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_past_the_hysteresis_rearms_the_battery_empty_check() {
+        let s = bench_state_on_5v();
+        let intents = Arc::new(Intents::new());
+        let (handle, _powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert!(wait_poweroff_suppressed(&s).await.is_some());
+        intents.request_init();
+        tick_more(&s, 20).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+
+        // Inside the hysteresis band: still acknowledged.
+        let band = duck_control::model::BATTERY_EMPTY_V + BATTERY_EMPTY_REARM_HYSTERESIS_V / 2.0;
+        s.battery_v.store(band.to_bits(), Ordering::Relaxed);
+        tick_more(&s, 10).await;
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        tick_more(&s, 50).await;
+        assert_eq!(
+            s.health().poweroff_suppressed,
+            None,
+            "a dip back from inside the band is not a new drop"
+        );
+
+        // Recovered clear of it, then a genuine drop.
+        let recovered =
+            duck_control::model::BATTERY_EMPTY_V + BATTERY_EMPTY_REARM_HYSTERESIS_V + 0.1;
+        s.battery_v.store(recovered.to_bits(), Ordering::Relaxed);
+        tick_more(&s, 10).await;
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("battery empty")
+        );
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        assert_eq!(rx.recv().unwrap(), Some(false));
+    }
+
+    /// `robot.enable` on a robot left limp by a suppressed power-off is the same takeover: it
+    /// was the same trap, the bring-up being guarded on `powered_off`.
+    #[tokio::test(start_paused = true)]
+    async fn enable_overrides_a_suppressed_shutdown_too() {
+        let s = fresh_state();
+        let intents = Arc::new(Intents::new());
+        intents.request_shutdown();
+        let (handle, _powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("robot.shutdown")
+        );
+        intents.set_enabled(true);
+        tick_more(&s, 5).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        // No controller in this harness, so nothing stood the robot up; the state is cleared.
+        assert_eq!(rx.recv().unwrap(), Some(false));
+    }
+
+    /// An explicit `robot.shutdown` after a takeover still shuts the robot down, battery
+    /// acknowledgement or not.
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_shutdown_after_an_override_still_shuts_down() {
+        let s = bench_state_on_5v();
+        let intents = Arc::new(Intents::new());
+        let (handle, _powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert!(wait_poweroff_suppressed(&s).await.is_some());
+        intents.request_init();
+        tick_more(&s, 20).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+
+        intents.request_shutdown();
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("robot.shutdown")
+        );
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        assert_eq!(rx.recv().unwrap(), Some(false));
     }
 
     /// Run the loop on a `FakeIo` until the first battery sample lands, and a few ticks more;

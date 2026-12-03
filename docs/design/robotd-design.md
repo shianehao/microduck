@@ -760,7 +760,10 @@ a simulator container (`scripts/duck-sim`) and a robotd run from a terminal on a
 cannot switch off the machine they run on. Without it the last step is an ERROR in the log ("would
 power off now … not started with --allow-poweroff"), the robot stays limp and `powered_off`, and
 `robot.health` carries `poweroff_suppressed` (the trigger: `robot.shutdown` or `battery empty`),
-which `robotctl health` prints as a `power` line. Reported, never judged. This exists because on a
+which `robotctl health` prints as a `power` line. Reported, never judged. Without the flag `robot.init` and `robot.enable` are the operator taking the robot back: they
+clear `powered_off` and `poweroff_suppressed`, log a WARN naming the overridden trigger, and, for `battery empty`, hold the
+empty check off until the reading has risen `BATTERY_EMPTY_REARM_HYSTERESIS_V` (0.3 V) above the floor; `robot.shutdown`
+still works, and with the flag both are ignored as before. This exists because on a
 bench the co-processor reports the servo's own supply as the battery, so one servo on 5 V looked
 like an empty pack and a terminal `robotd` powered the desktop off within a second
 ([`coproc-firmware/README.md`](../../coproc-firmware/README.md)). A dev push installs the same
