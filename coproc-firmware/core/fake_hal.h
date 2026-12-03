@@ -19,7 +19,10 @@ namespace coproc {
 class FakeClock : public Clock {
  public:
   uint32_t nowMs() override { return now; }
+  // `now` in µs, plus `us` for a test that needs the sub-millisecond part.
+  uint32_t nowUs() override { return now * 1000u + us; }
   uint32_t now = 0;
+  uint32_t us = 0;
 };
 
 // Servos that are where they were told, instantly, while torque is on; that stay put while it is
@@ -40,6 +43,9 @@ class FakeBus : public Bus {
     memset(out.velocities, 0, sizeof out.velocities);
     out.hasCurrents = measuresLoad;
     for (size_t i = 0; i < NUM_JOINTS; ++i) out.currents_ma[i] = torqueOn ? 40.0f : 0.0f;
+    // Made up as it is read: its age is its synthesis time, `sampleAgeUs` (0) ago.
+    out.hasAge = true;
+    out.ageUs = sampleAgeUs;
     return BusStatus::Ok;
   }
 
@@ -126,6 +132,7 @@ class FakeBus : public Bus {
   bool failReads = false;
   bool failWrites = false;
   BusStatus rebootStatus = BusStatus::Ok;
+  uint32_t sampleAgeUs = 0;  // what readJoints says its reading's age is
   uint16_t kp = 0;
   uint16_t pwm = 0;
   int lastReboot = -1;
@@ -159,6 +166,9 @@ class FakeImu : public Imu {
     out.quat[2] = 0.0f;
     out.quat[3] = 0.0f;
     out.ready = ready;
+    // Made up as it is read, like the fake servos.
+    out.hasAge = true;
+    out.ageUs = sampleAgeUs;
     return true;
   }
   // Names itself, for the same reason as FakeBus: its upright trunk is not a measurement.
@@ -173,6 +183,7 @@ class FakeImu : public Imu {
   }
   bool ready = true;
   bool fail = false;
+  uint32_t sampleAgeUs = 0;  // what read says its sample's age is
   uint32_t n = 0;
 };
 

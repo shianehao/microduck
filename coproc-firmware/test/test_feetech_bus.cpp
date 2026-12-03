@@ -770,3 +770,60 @@ TEST(fake_body_hello_names_its_drivers_fake) {
   CHECK(imu["samples"].as<uint32_t>() > 0);
   CHECK_EQ(r->core.counters().outOverflow, uint32_t(0));
 }
+
+// §4: a reading's age runs from the end of the request it answers — the moment the servo was
+// asked — not from when the loop took its answer. The one-servo bench (ID 12, joint 12).
+TEST(feetech_a_readings_age_runs_from_the_end_of_its_request) {
+  coproc::FeetechOptions o;
+  o.present = 1u << 12;
+  BusRig r(o);
+  r.run(20000);  // a read or two, then wait for the next to start
+  while (!r.bus->reading()) {
+    r.line.advance(100);
+    r.bus->poll();
+  }
+  uint32_t asked = r.line.now;
+  size_t requestLen = r.line.packets.back().size();
+  uint32_t txEnd = asked + static_cast<uint32_t>(requestLen) * ft::BYTE_US;
+  r.run(3000);  // answered, retired, and no new read due yet
+  CHECK(!r.bus->reading());
+  coproc::JointSample js;
+  CHECK(r.bus->readJoints(js) == BusStatus::Ok);
+  CHECK(js.hasAge);
+  CHECK_EQ(js.ageUs, r.line.now - txEnd);
+}
+
+// Fifteen servos: the oldest joint's age, and every joint of one read shares its request.
+TEST(feetech_the_age_is_the_oldest_joints) {
+  BusRig r;
+  r.run(25000);
+  coproc::JointSample js;
+  CHECK(r.bus->readJoints(js) == BusStatus::Ok);
+  CHECK(js.hasAge);
+  // At most a read period plus a full read (~4 ms) old, never older than the freshness limit.
+  CHECK(js.ageUs <= 15000);
+  CHECK(js.ageUs < coproc::FeetechOptions().maxSampleAgeUs);
+}
+
+// Under the core, on the bench's one servo: every frame says how old its servo reading is, within
+// a read period plus the read, and the fake IMU's synthesis is now.
+TEST(feetech_under_the_core_frames_carry_the_servos_age) {
+  coproc::FeetechOptions o;
+  o.present = 1u << 12;
+  CoreRig r(o);
+  r.advance(100);
+  r.link.lines.clear();
+  r.advance(500);
+  auto st = r.states();
+  CHECK(st.size() >= 45);
+  uint32_t lo = UINT32_MAX, hi = 0;
+  for (auto& s : st) {
+    CHECK(s["params"]["age_us"]["servo"].is<uint32_t>());
+    uint32_t a = s["params"]["age_us"]["servo"].as<uint32_t>();
+    lo = a < lo ? a : lo;
+    hi = a > hi ? a : hi;
+    CHECK_EQ(s["params"]["age_us"]["imu"].as<uint32_t>(), uint32_t(0));
+  }
+  std::printf("    servo age at emission: %u..%u µs\n", unsigned(lo), unsigned(hi));
+  CHECK(hi <= 12000);
+}

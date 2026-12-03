@@ -1661,6 +1661,34 @@ fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHe
                 restarts: m.restarts,
                 saturated: m.saturated,
             }),
+        // Live, unlike the counters above: sampled with the rest of the slow sensors, once a
+        // second, so at most that much behind when health is asked.
+        ages: status.ages.as_ref().map(|a| {
+            let dist = |d: Option<duck_control::coproc::AgeDist>| {
+                d.map(|d| proto::CoprocAgeDist {
+                    n: d.n,
+                    min_us: d.min_us,
+                    mean_us: d.mean_us,
+                    p50_us: d.p50_us,
+                    p95_us: d.p95_us,
+                    p99_us: d.p99_us,
+                    max_us: d.max_us,
+                })
+            };
+            proto::CoprocAges {
+                window_ms: a.window.as_millis() as u64,
+                used: a.used,
+                repeats: a.repeats,
+                servo: dist(a.servo),
+                imu: dist(a.imu),
+                instant: dist(a.instant),
+                wait: dist(a.wait),
+                servo_used: dist(a.servo_used),
+                imu_used: dist(a.imu_used),
+                round_trip: dist(a.round_trip),
+                arrival: dist(a.arrival),
+            }
+        }),
     }
 }
 
@@ -10099,7 +10127,7 @@ mod tests {
             heard.read_line(&mut hello).unwrap();
             let mut mcu = mcu;
             mcu.write_all(
-                br#"{"id":1,"result":{"protocol":2,"firmware":"microduck-coproc/0.8 usbfix","link":{"garbled":0,"rx_size_fixed":12},"imu":{"driver":"bmi270","state":"running","ready":true}}}"#,
+                br#"{"id":1,"result":{"protocol":3,"firmware":"microduck-coproc/0.8 usbfix","link":{"garbled":0,"rx_size_fixed":12},"imu":{"driver":"bmi270","state":"running","ready":true}}}"#,
             )
             .unwrap();
             mcu.write_all(b"\n").unwrap();
@@ -10107,7 +10135,7 @@ mod tests {
             for seq in 1..=20 {
                 std::thread::sleep(Duration::from_millis(5));
                 let line = format!(
-                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok"}}}}"#
+                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok","age_us":{{"servo":6000,"imu":1500}}}}}}"#
                 ) + "\n";
                 if mcu.write_all(line.as_bytes()).is_err() {
                     break;
@@ -10126,11 +10154,17 @@ mod tests {
         assert!(health.connected);
         assert_eq!(health.links, 1);
         assert_eq!(health.host_protocol, Some(duck_control::coproc::PROTOCOL));
-        assert_eq!(health.protocol, Some(2));
+        assert_eq!(health.protocol, Some(3));
         assert_eq!(
             health.firmware.as_deref(),
             Some("microduck-coproc/0.8 usbfix")
         );
+        // §4's measurement, live: the frame the pose was read from, with the board's ages.
+        let ages = health.ages.as_ref().expect("ages since the link opened");
+        assert!(ages.used >= 1, "{ages:?}");
+        assert_eq!(ages.servo.map(|d| d.max_us), Some(6000));
+        assert_eq!(ages.instant.map(|d| d.max_us), Some(4500));
+        assert!(ages.wait.is_some() && ages.servo_used.is_some());
         assert_eq!(health.link.and_then(|l| l.rx_size_fixed), Some(12));
         assert_eq!(
             health.imu.as_ref().and_then(|m| m.state.as_deref()),

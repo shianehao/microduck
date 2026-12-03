@@ -79,6 +79,11 @@ struct Bmi270Sample {
   float gyro[3];     // rad/s, cross-axis compensated
   uint32_t periods;  // sample periods since the previous sample: 1, or more if reads missed some
   bool saturated;    // an axis at full scale
+  // When the chip produced it, on the port's micros(): the read's end less the sensor time's
+  // phase within the 5 ms sample period (the data registers update as bit 7 of the 25.6 kHz count
+  // toggles, coproc.md §6.6), never earlier than the previous data read began (that read took the
+  // sample before, so this one came after it). coproc.md §4.
+  uint32_t atUs;
 };
 
 class Bmi270 {
@@ -137,6 +142,8 @@ class Bmi270 {
   bool haveIndex_ = false;
   uint32_t lastIndex_ = 0;  // sensor time >> 7 of the last new sample
   uint32_t lastNewUs_ = 0;
+  bool haveDataRead_ = false;
+  uint32_t lastDataReadUs_ = 0;  // when the last successful data read began
 
   // Stats.
   const char* lastError_ = "";
@@ -178,7 +185,8 @@ class Bmi270Imu : public Imu {
   ImuFusion fusion_;
   bool wasRunning_ = false;
   bool haveSample_ = false;  // a sample since the chip last started running
-  uint32_t lastSampleUs_ = 0;
+  uint32_t lastSampleUs_ = 0;    // when the newest sample was fused
+  uint32_t lastSampledAtUs_ = 0;  // when the chip produced it (Bmi270Sample::atUs)
   bool begun_ = false;
   uint32_t firstPollUs_ = 0;
   uint32_t readyMs_ = 0;

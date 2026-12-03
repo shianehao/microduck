@@ -333,6 +333,7 @@ void Coproc::applyCmd(uint64_t id, const CmdParams& p) {
   wd_ = Watchdog::Ok;
   haveApplied_ = true;
   applied_ = id;
+  appliedUs_ = clock_.nowUs();
   ++cmdsApplied_;
   bool busFailed = false;
 
@@ -502,15 +503,19 @@ bool Coproc::capturePose() {
 void Coproc::streamState(uint32_t now) {
   // Servos then IMU, back to back: one instant, as near as one pass over the bus allows.
   JointSample js;
+  js.hasAge = false;
   if (bus_.readJoints(js) != BusStatus::Ok) {
     ++counters_.framesSkipped;
     return;
   }
+  uint32_t busUs = clock_.nowUs();
   ImuSample is;
+  is.hasAge = false;
   if (!imu_.read(is)) {
     ++counters_.framesSkipped;
     return;
   }
+  uint32_t imuUs = clock_.nowUs();
   SlowSample ss;
   bool haveSlow = false;
   if (since(now, nextSlowMs_) >= 0) {
@@ -569,8 +574,59 @@ void Coproc::streamState(uint32_t now) {
     return;
   }
   ++seq_;
-  sendDoc(doc);
+  sendState(doc, js, busUs, is, imuUs);
   ++counters_.framesSent;
+}
+
+bool Coproc::sendState(JsonDocument& doc, const JointSample& js, uint32_t busUs,
+                       const ImuSample& is, uint32_t imuUs) {
+  if (doc.overflowed()) {
+    ++counters_.outOverflow;
+    return false;
+  }
+  size_t n = ArduinoJson::serializeJson(doc, out_, sizeof out_);
+  // The document is {"method":"state","params":{…}}: it ends in the two braces `age_us` goes
+  // before.
+  if (n + 1 >= sizeof out_ || n < 2 || out_[n - 2] != '}' || out_[n - 1] != '}') {
+    ++counters_.outOverflow;
+    return false;
+  }
+  // §3.3.1 `age_us`: each part's age as of now, the line about to go to the link — what a
+  // reading was when it was taken (the driver's account, on its own clock) plus the core's time
+  // since it took it. `cmd` is the time since the `cmd` named in `applied` was applied, which
+  // lets the host take the link's own transit out of a round trip (§4).
+  uint32_t now = clock_.nowUs();
+  auto after = [now](uint32_t at) -> uint32_t {
+    int32_t d = since(now, at);
+    return d > 0 ? static_cast<uint32_t>(d) : 0;
+  };
+  char ages[80];
+  size_t m = 0;
+  bool any = false;
+  auto add = [&](const char* name, uint32_t us) {
+    int k = snprintf(ages + m, sizeof ages - m, "%s\"%s\":%lu", any ? "," : ",\"age_us\":{",
+                     name, static_cast<unsigned long>(us));
+    if (k > 0) m += static_cast<size_t>(k);
+    any = true;
+  };
+  if (js.hasAge) add("servo", js.ageUs + after(busUs));
+  if (is.hasAge) add("imu", is.ageUs + after(imuUs));
+  if (haveApplied_) add("cmd", after(appliedUs_));
+  if (any) {
+    // n - 2 bytes kept, the ages, "}" closing them, "}}" and the newline.
+    if (m + 1 >= sizeof ages || n - 2 + m + 4 > sizeof out_) {
+      ++counters_.outOverflow;
+      return false;
+    }
+    n -= 2;
+    memcpy(out_ + n, ages, m);
+    n += m;
+    memcpy(out_ + n, "}}}", 3);
+    n += 3;
+  }
+  out_[n] = '\n';
+  link_.write(out_, n + 1);
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------

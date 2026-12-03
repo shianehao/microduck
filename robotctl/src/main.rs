@@ -3135,11 +3135,106 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
             ),
         );
     }
+    if let Some(a) = c.ages.as_ref().filter(|a| a.used > 0) {
+        render_coproc_ages(&mut out, c, a);
+    }
     let concerns = c.concerns();
     if !concerns.is_empty() {
         more(&mut out, format!("check: {}", concerns.join("; ")));
     }
     out
+}
+
+/// The co-processor's ages lines (`coproc.md` §4): how old the servo and IMU readings were when
+/// `robotd`'s ticks used them, as p50 / p95 / p99 / max in ms, each split into the board's part
+/// and the wait in `robotd`, plus the link's transit — estimated as half its round trip, and at
+/// most all of it. Live since the link opened, unlike the counters above.
+fn render_coproc_ages(out: &mut String, c: &proto::CoprocHealth, a: &proto::CoprocAges) {
+    use std::fmt::Write;
+    let more = |out: &mut String, line: String| {
+        let _ = writeln!(out, "  {:<9} {line}", "");
+    };
+    let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
+    let four = |d: &proto::CoprocAgeDist, plus: u64| {
+        format!(
+            "{} / {} / {} / {}",
+            ms(d.p50_us + plus),
+            ms(d.p95_us + plus),
+            ms(d.p99_us + plus),
+            ms(d.max_us + plus)
+        )
+    };
+    let secs = a.window_ms / 1000;
+    let window = if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs / 60)
+    };
+    more(
+        out,
+        format!(
+            "ages, ms p50 / p95 / p99 / max, of what robotd's ticks used over this link's {window} \
+             ({} reads, {} repeated):",
+            a.used, a.repeats
+        ),
+    );
+    // Half the median round trip: the transit estimate added to each age at use.
+    let transit = a.round_trip.map_or(0, |rt| rt.p50_us / 2);
+    let link = match a.round_trip {
+        Some(rt) => format!(" + link ~{} (≤ {})", ms(transit), ms(rt.p50_us)),
+        None => " + link (not measured yet)".to_owned(),
+    };
+    let wait = a
+        .wait
+        .as_ref()
+        .map_or_else(|| "?".to_owned(), |w| four(w, 0));
+    for (name, used, board, fake) in [
+        ("servo", &a.servo_used, &a.servo, c.bus_is_fake()),
+        ("imu", &a.imu_used, &a.imu, c.imu_is_fake()),
+    ] {
+        let mark = if fake { " (fake: made as read)" } else { "" };
+        match (used, board) {
+            (Some(used), Some(board)) => more(
+                out,
+                format!(
+                    "{name:<6} at use {} = board {}{mark} + wait {wait}{link}",
+                    four(used, transit),
+                    four(board, 0)
+                ),
+            ),
+            _ => more(
+                out,
+                format!(
+                    "{name:<6} board age not reported (a firmware before 0.14) · wait {wait}{link}"
+                ),
+            ),
+        }
+    }
+    if let Some(i) = &a.instant {
+        more(
+            out,
+            format!(
+                "{:<6} |servo − imu| {} (0: one sampling instant)",
+                "",
+                four(i, 0)
+            ),
+        );
+    }
+    if let Some(rt) = &a.round_trip {
+        more(
+            out,
+            format!(
+                "link   round trip {} (one way is at most this)",
+                four(rt, 0)
+            ),
+        );
+    }
+    if let Some(f) = &a.arrival {
+        more(
+            out,
+            format!("frames every {} (mean {})", four(f, 0), ms(f.mean_us)),
+        );
+    }
 }
 
 /// How old the co-processor's `hello` snapshot is. Finer than [`describe_age`] under a minute,
@@ -8139,6 +8234,98 @@ mod tests {
             "fake servos report no bus counters: {out}"
         );
         assert!(!out.contains("check:"), "{out}");
+    }
+
+    fn dist(p50: u64, p95: u64, p99: u64, max: u64) -> proto::CoprocAgeDist {
+        proto::CoprocAgeDist {
+            n: 15_000,
+            min_us: 100,
+            mean_us: p50,
+            p50_us: p50,
+            p95_us: p95,
+            p99_us: p99,
+            max_us: max,
+        }
+    }
+
+    /// §4's measurement: each age at use split into the board, the wait and the link, with the
+    /// link's estimate added to the total and its bound said; live, below the snapshot.
+    #[test]
+    fn health_renders_the_ages_of_what_the_loop_used() {
+        let mut c = a_coproc();
+        c.ages = Some(proto::CoprocAges {
+            window_ms: 300_000,
+            used: 15_000,
+            repeats: 3,
+            servo: Some(dist(7_800, 9_900, 10_000, 10_200)),
+            imu: Some(dist(2_300, 4_100, 4_500, 5_000)),
+            instant: Some(dist(5_500, 7_000, 8_000, 9_000)),
+            wait: Some(dist(4_100, 9_000, 9_800, 12_000)),
+            servo_used: Some(dist(11_900, 18_000, 19_000, 21_000)),
+            imu_used: Some(dist(6_400, 12_000, 13_000, 15_000)),
+            round_trip: Some(dist(1_000, 2_100, 3_000, 4_200)),
+            arrival: Some(dist(10_000, 11_200, 12_000, 21_000)),
+        });
+        let out = with_coproc(c);
+        assert!(
+            out.contains(
+                "ages, ms p50 / p95 / p99 / max, of what robotd's ticks used over this link's 5 min \
+                 (15000 reads, 3 repeated):"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "servo  at use 12.4 / 18.5 / 19.5 / 21.5 = board 7.8 / 9.9 / 10.0 / 10.2 + wait \
+                 4.1 / 9.0 / 9.8 / 12.0 + link ~0.5 (≤ 1.0)"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("imu    at use 6.9 / 12.5"), "{out}");
+        assert!(out.contains("|servo − imu| 5.5 / 7.0"), "{out}");
+        assert!(
+            out.contains("link   round trip 1.0 / 2.1 / 3.0 / 4.2"),
+            "{out}"
+        );
+        assert!(
+            out.contains("frames every 10.0 / 11.2 / 12.0 / 21.0"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("check:"),
+            "ages are reported, never judged: {out}"
+        );
+    }
+
+    /// An older firmware sends no `age_us`: the host's part is still shown, and the board's says
+    /// why it is missing. A fake bus's servo age is marked as made up.
+    #[test]
+    fn health_renders_ages_without_the_boards_part_and_marks_fakes() {
+        let mut c = a_coproc();
+        c.ages = Some(proto::CoprocAges {
+            window_ms: 20_000,
+            used: 1000,
+            wait: Some(dist(4_000, 9_000, 9_500, 10_000)),
+            arrival: Some(dist(10_000, 11_000, 12_000, 13_000)),
+            ..Default::default()
+        });
+        let out = with_coproc(c.clone());
+        assert!(
+            out.contains("servo  board age not reported (a firmware before 0.14) · wait 4.0"),
+            "{out}"
+        );
+        assert!(out.contains("+ link (not measured yet)"), "{out}");
+        assert!(out.contains("this link's 20 s"), "{out}");
+
+        c.bus = Some(fake_bus());
+        let ages = c.ages.as_mut().unwrap();
+        ages.servo = Some(dist(100, 200, 300, 400));
+        ages.servo_used = Some(dist(4_100, 9_200, 9_800, 10_400));
+        let out = with_coproc(c);
+        assert!(
+            out.contains("board 0.1 / 0.2 / 0.3 / 0.4 (fake: made as read)"),
+            "{out}"
+        );
     }
 
     /// What is worth a look is said in words on one line: a failed IMU with its reason, garbage

@@ -71,6 +71,24 @@
 //! not where that should land. So the counters are the co-processor's at the moment this link
 //! opened, counted from its own boot, and are reported with their age; what has happened since is
 //! this host's counts (lines it could not read, refusals, restarts the co-processor announced).
+//!
+//! ## How old the readings are that the loop uses
+//!
+//! `docs/design/coproc.md` §4 asks for it to be measured before a gait is trusted, and this host
+//! measures its half on every read since the link opened ([`AgeReport`], in health). A reading's
+//! age when a tick uses it is the sum of three parts:
+//!
+//! * **on the board**, from the sampling instant to the frame leaving: `state`'s `age_us` (protocol
+//!   3, firmware 0.14), per part — the oldest servo's and the IMU sample's;
+//! * **the link**, frame leaving to frame parsed here: not measurable without a shared clock, so it
+//!   is bounded by the round trip — a `cmd`'s send to the first frame that reports it applied, less
+//!   that frame's `age_us.cmd` (the board's own time between applying and emitting). That is both
+//!   directions of the link, so one direction is at most it, and half of it is the estimate;
+//! * **waiting here**, frame parsed to the tick's `read` — `state.at`'s age, which `max_age` already
+//!   bounds.
+//!
+//! Plus how regular it is: the frames' inter-arrival times. All of it in fixed histograms, a few
+//! additions a read, so it costs the 50 Hz loop nothing.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,10 +105,12 @@ use crate::model::NUM_JOINTS;
 /// The wire version. Sent in `hello` both ways; a mismatch is logged, not refused — the frames are
 /// named JSON, so a field that really changed fails to parse on its own and says which.
 ///
-/// 2 added `torque` to `state`. A co-processor on 1 omits it, which reads as unknown.
-pub const PROTOCOL: u32 = 2;
+/// 2 added `torque` to `state`. A co-processor on 1 omits it, which reads as unknown. 3 added
+/// `age_us` to `state` (coproc.md §3.3.1, §4); on 2 or 1 it is absent and the board's part of a
+/// reading's age reads as unknown — the host's own parts are still measured.
+pub const PROTOCOL: u32 = 3;
 
-/// The longest line the reader keeps waiting for its newline. The firmware's longest is 2 KB
+/// The longest line the reader keeps waiting for its newline. The firmware's longest is 3 KB
 /// (`MAX_OUT_LINE` in `coproc-firmware/core/coproc_config.h`); past four times that, what is
 /// pending is not a line, and it is dropped up to the next newline and counted once as unreadable,
 /// so a stream without newlines cannot grow the buffer without bound.
@@ -281,6 +301,223 @@ pub struct CoprocStatus {
     pub garbled: u64,
     /// Requests the co-processor refused, on this link.
     pub refused: u64,
+    /// How old the readings the loop used were, on this link (coproc.md §4). `None` before the
+    /// link has opened.
+    pub ages: Option<AgeReport>,
+}
+
+/// One distribution of durations, µs: what [`AgeReport`] holds. Percentiles come from a histogram
+/// with 0.1 ms buckets below 10 ms and 1 ms buckets to 100 ms (each reported as its bucket's upper
+/// edge, within `min..=max`); `min`, `mean` and `max` are exact.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgeDist {
+    pub n: u64,
+    pub min_us: u64,
+    pub mean_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// The ages of what the loop read, since this link opened (coproc.md §4). Each distribution is
+/// `None` until it has a sample; the board's (`servo`, `imu`, `instant`) stay `None` on a
+/// co-processor before protocol 3, which sends no `age_us`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgeReport {
+    /// How long ago the link opened: the window all of this covers.
+    pub window: Duration,
+    /// Reads that returned a state, and those of them that returned the same frame as the read
+    /// before (a repeated `seq`).
+    pub used: u64,
+    pub repeats: u64,
+    /// On the board: the oldest servo reading's age, and the IMU sample's, when the frame used
+    /// left it (`age_us.servo`, `age_us.imu`).
+    pub servo: Option<AgeDist>,
+    pub imu: Option<AgeDist>,
+    /// `|servo − imu|` of each frame used: 0 is one sampling instant (§4's last paragraph).
+    pub instant: Option<AgeDist>,
+    /// Here: from the frame being parsed to the tick's read that used it.
+    pub wait: Option<AgeDist>,
+    /// The board's age plus the wait — everything but the link's transit — per read.
+    pub servo_used: Option<AgeDist>,
+    pub imu_used: Option<AgeDist>,
+    /// The link's round trip: a `cmd`'s send to the first frame reporting it applied, less that
+    /// frame's `age_us.cmd`. One direction of the link is at most this; half is the estimate.
+    pub round_trip: Option<AgeDist>,
+    /// Between frames arriving here, every frame (used or not).
+    pub arrival: Option<AgeDist>,
+}
+
+/// How many `cmd` send times are kept to pair with `applied`: a second of ticks at 50 Hz.
+const SENT_KEPT: usize = 64;
+
+/// The histogram behind an [`AgeDist`]: fixed buckets, so a record is a few additions.
+#[derive(Clone)]
+struct AgeHist {
+    n: u64,
+    sum: u64,
+    min: u64,
+    max: u64,
+    buckets: [u32; AgeHist::BUCKETS],
+}
+
+impl Default for AgeHist {
+    fn default() -> Self {
+        Self {
+            n: 0,
+            sum: 0,
+            min: 0,
+            max: 0,
+            buckets: [0; AgeHist::BUCKETS],
+        }
+    }
+}
+
+impl AgeHist {
+    /// 0.1 ms buckets to 10 ms, 1 ms buckets to 100 ms, then one for the rest.
+    const FINE_US: u64 = 100;
+    const FINE: usize = 100;
+    const COARSE_US: u64 = 1000;
+    const COARSE: usize = 90;
+    const BUCKETS: usize = Self::FINE + Self::COARSE + 1;
+
+    fn bucket(us: u64) -> usize {
+        let fine_end = Self::FINE_US * Self::FINE as u64;
+        if us < fine_end {
+            (us / Self::FINE_US) as usize
+        } else {
+            (Self::FINE + ((us - fine_end) / Self::COARSE_US) as usize).min(Self::BUCKETS - 1)
+        }
+    }
+
+    /// The bucket's upper edge; the last bucket's is unbounded, so `max` stands in for it.
+    fn upper(i: usize) -> u64 {
+        if i < Self::FINE {
+            (i as u64 + 1) * Self::FINE_US
+        } else {
+            Self::FINE_US * Self::FINE as u64 + (i - Self::FINE + 1) as u64 * Self::COARSE_US
+        }
+    }
+
+    fn record(&mut self, us: u64) {
+        if self.n == 0 || us < self.min {
+            self.min = us;
+        }
+        self.max = self.max.max(us);
+        self.n += 1;
+        self.sum = self.sum.saturating_add(us);
+        let b = &mut self.buckets[Self::bucket(us)];
+        *b = b.saturating_add(1);
+    }
+
+    fn record_duration(&mut self, d: Duration) {
+        self.record(u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+    }
+
+    fn quantile(&self, q: f64) -> u64 {
+        let rank = ((q * self.n as f64).ceil() as u64).clamp(1, self.n);
+        let mut seen = 0u64;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            seen += u64::from(c);
+            if seen >= rank {
+                let edge = if i == Self::BUCKETS - 1 {
+                    self.max
+                } else {
+                    Self::upper(i)
+                };
+                return edge.clamp(self.min, self.max);
+            }
+        }
+        self.max
+    }
+
+    fn dist(&self) -> Option<AgeDist> {
+        (self.n > 0).then(|| AgeDist {
+            n: self.n,
+            min_us: self.min,
+            mean_us: self.sum / self.n,
+            p50_us: self.quantile(0.50),
+            p95_us: self.quantile(0.95),
+            p99_us: self.quantile(0.99),
+            max_us: self.max,
+        })
+    }
+}
+
+/// What both threads add to: the reader the per-frame parts, the loop the per-read ones.
+#[derive(Default)]
+struct AgeStats {
+    used: u64,
+    repeats: u64,
+    servo: AgeHist,
+    imu: AgeHist,
+    instant: AgeHist,
+    wait: AgeHist,
+    servo_used: AgeHist,
+    imu_used: AgeHist,
+    round_trip: AgeHist,
+    arrival: AgeHist,
+    last_arrival: Option<Instant>,
+    /// `cmd` ids and when each was sent, oldest first, to pair with `applied`.
+    sent: std::collections::VecDeque<(u64, Instant)>,
+    /// The highest `applied` already paired: each `cmd` gives one round trip, its first frame's.
+    paired: u64,
+}
+
+impl AgeStats {
+    fn report(&self, window: Duration) -> AgeReport {
+        AgeReport {
+            window,
+            used: self.used,
+            repeats: self.repeats,
+            servo: self.servo.dist(),
+            imu: self.imu.dist(),
+            instant: self.instant.dist(),
+            wait: self.wait.dist(),
+            servo_used: self.servo_used.dist(),
+            imu_used: self.imu_used.dist(),
+            round_trip: self.round_trip.dist(),
+            arrival: self.arrival.dist(),
+        }
+    }
+
+    /// A frame arrived at `at`: its spacing from the last, and the link's round trip if it is the
+    /// first to report a `cmd` this host still has the send time of.
+    fn arrived(&mut self, at: Instant, applied: Option<u64>, cmd_age_us: Option<u64>) {
+        if let Some(last) = self.last_arrival {
+            self.arrival
+                .record_duration(at.saturating_duration_since(last));
+        }
+        self.last_arrival = Some(at);
+        let (Some(id), Some(cmd_us)) = (applied, cmd_age_us) else {
+            return;
+        };
+        if id <= self.paired {
+            return;
+        }
+        self.paired = id;
+        while self.sent.front().is_some_and(|&(sent, _)| sent < id) {
+            self.sent.pop_front();
+        }
+        if let Some(&(sent, when)) = self.sent.front()
+            && sent == id
+        {
+            let both = at.saturating_duration_since(when);
+            self.round_trip
+                .record_duration(both.saturating_sub(Duration::from_micros(cmd_us)));
+            self.sent.pop_front();
+        }
+    }
+}
+
+/// `state`'s `age_us` (protocol 3): each part's age, µs, when the frame left the board.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+struct AgeFrame {
+    servo: Option<u64>,
+    imu: Option<u64>,
+    cmd: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +550,10 @@ struct StateFrame {
     /// is a protocol 1 co-processor that does not say: both read as unknown.
     #[serde(default)]
     torque: Option<bool>,
+    /// How old each part was when the frame left the board (protocol 3). Read leniently: one that
+    /// does not parse costs the ages, never the frame.
+    #[serde(default)]
+    age_us: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,6 +596,8 @@ struct Stamped {
     at: Instant,
     imu_ready: bool,
     load: bool,
+    /// The board's account of its age, when it gives one.
+    board: Option<AgeFrame>,
 }
 
 /// What the reader thread and the loop share.
@@ -369,6 +612,8 @@ struct Shared {
     garbled: AtomicU64,
     /// `error` answers, since startup.
     refused: AtomicU64,
+    /// How old what the loop reads is (coproc.md §4), on this link.
+    ages: Mutex<AgeStats>,
 }
 
 /// The desired state a `cmd` carries, cached so every request can carry all of it.
@@ -416,6 +661,8 @@ pub struct CoprocIo {
     first_state_by: Option<Instant>,
     /// Links opened, for [`CoprocStatus::links`].
     links: u64,
+    /// When this link opened: the window [`AgeReport`] covers.
+    opened: Option<Instant>,
 }
 
 impl CoprocIo {
@@ -457,6 +704,7 @@ impl CoprocIo {
             complained: false,
             first_state_by: None,
             links: 0,
+            opened: None,
         }
     }
 
@@ -494,6 +742,37 @@ impl CoprocIo {
             restarts: latest.restarts,
             garbled: self.shared.garbled.load(Ordering::Relaxed),
             refused: self.shared.refused.load(Ordering::Relaxed),
+            ages: self
+                .opened
+                .map(|opened| self.ages().report(opened.elapsed())),
+        }
+    }
+
+    fn ages(&self) -> std::sync::MutexGuard<'_, AgeStats> {
+        self.shared
+            .ages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A read used `state`, which arrived `wait` ago: what the tick's data is made of (§4).
+    fn record_use(&self, state: &Stamped, wait: Duration, repeat: bool) {
+        let wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
+        let mut ages = self.ages();
+        ages.used += 1;
+        ages.repeats += u64::from(repeat);
+        ages.wait.record(wait_us);
+        let board = state.board.unwrap_or_default();
+        if let Some(servo) = board.servo {
+            ages.servo.record(servo);
+            ages.servo_used.record(servo.saturating_add(wait_us));
+        }
+        if let Some(imu) = board.imu {
+            ages.imu.record(imu);
+            ages.imu_used.record(imu.saturating_add(wait_us));
+        }
+        if let (Some(servo), Some(imu)) = (board.servo, board.imu) {
+            ages.instant.record(servo.abs_diff(imu));
         }
     }
 
@@ -520,6 +799,7 @@ impl CoprocIo {
         self.shared = shared;
         self.tx = Some(tx);
         self.links += 1;
+        self.opened = Some(Instant::now());
         self.last_seq = None;
         self.last_cmd = None;
         self.first_state_by = Some(Instant::now() + FIRST_STATE_WAIT);
@@ -609,6 +889,9 @@ impl CoprocIo {
         }))
         .map_err(|e| IoError::Bus(e.to_string()))?;
         line.push('\n');
+        // Before the write: a co-processor can apply a `cmd` before the write returns, and the
+        // round trip (§4) must not come out shorter than the link.
+        let at = Instant::now();
         let sent = tx.write_all(line.as_bytes()).and_then(|()| tx.flush());
         if let Err(e) = sent {
             // A write that fails means the link is gone; the next call reopens it.
@@ -616,6 +899,13 @@ impl CoprocIo {
             return Err(IoError::Bus(format!(
                 "sending {method} to the co-processor: {e}"
             )));
+        }
+        if method == "cmd" {
+            let mut ages = self.ages();
+            if ages.sent.len() >= SENT_KEPT {
+                ages.sent.pop_front();
+            }
+            ages.sent.push_back((id, at));
         }
         Ok(id)
     }
@@ -1018,7 +1308,21 @@ fn take_state(state: StateFrame, shared: &Shared) {
         slow,
         hw,
         torque,
+        age_us,
     } = state;
+    let at = Instant::now();
+    let board = age_us.and_then(|v| match serde_json::from_value::<AgeFrame>(v) {
+        Ok(ages) => Some(ages),
+        Err(error) => {
+            tracing::debug!(%error, "an age_us this host cannot read; the frame is kept");
+            None
+        }
+    });
+    shared
+        .ages
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .arrived(at, applied, board.and_then(|b| b.cmd));
     let mut latest = shared
         .latest
         .lock()
@@ -1035,9 +1339,10 @@ fn take_state(state: StateFrame, shared: &Shared) {
             },
         },
         seq,
-        at: Instant::now(),
+        at,
         imu_ready,
         load: currents_ma.is_some(),
+        board,
     });
     if applied.is_some() {
         latest.applied = applied;
@@ -1081,7 +1386,9 @@ impl RobotIo for CoprocIo {
         }
         // A repeated sequence number is the co-processor not having produced a new frame
         // since the last tick: counted like a repeated IMU block on the bus.
-        if self.last_seq == Some(state.seq) {
+        let repeat = self.last_seq == Some(state.seq);
+        self.record_use(&state, age, repeat);
+        if repeat {
             self.stale.total += 1;
             self.stale.run += 1;
         } else {
@@ -1843,6 +2150,113 @@ mod tests {
         let _ = io.status();
         io.set_torque(false).expect("sent");
         assert_eq!(next_line(&mut heard)["method"], "cmd");
+    }
+
+    /// §4: the board's ages of the frame each read used, the wait here, and their sum — per read,
+    /// so a frame used twice counts twice (it is what the tick used) and says it was a repeat.
+    #[test]
+    fn the_ages_of_what_each_read_used_are_measured() {
+        let (mut io, mut mcu, _heard) = pair();
+        assert_eq!(
+            io.status().ages.map(|a| a.used),
+            Some(0),
+            "an open link reports an empty window, not none"
+        );
+        mcu.write_all(state_with(1, 0.0, r#","age_us":{"servo":7000,"imu":2000}"#).as_bytes())
+            .unwrap();
+        settle(&mut io).expect("a state");
+        std::thread::sleep(Duration::from_millis(3));
+        io.read().expect("the same frame, used again");
+        let ages = io.status().ages.expect("ages");
+        assert_eq!(ages.used, 2);
+        assert_eq!(ages.repeats, 1);
+        let servo = ages.servo.expect("servo");
+        assert_eq!((servo.n, servo.min_us, servo.max_us), (2, 7000, 7000));
+        assert_eq!(servo.p50_us, 7000, "a bucket's edge, within min..=max");
+        assert_eq!(ages.imu.expect("imu").max_us, 2000);
+        assert_eq!(ages.instant.expect("instant").max_us, 5000);
+        let wait = ages.wait.expect("wait");
+        assert!(wait.max_us >= 3000, "{wait:?}");
+        let used = ages.servo_used.expect("servo used");
+        assert_eq!(used.max_us, 7000 + wait.max_us);
+        assert!(ages.round_trip.is_none(), "no cmd sent, no round trip");
+    }
+
+    /// The link's round trip: a `cmd` sent, the first frame reporting it applied, less the board's
+    /// own time between applying and emitting (`age_us.cmd`). Once per `cmd`.
+    #[test]
+    fn the_link_round_trip_takes_out_the_boards_own_time() {
+        let (mut io, mut mcu, mut heard) = pair();
+        next_line(&mut heard); // hello
+        let started = Instant::now();
+        io.set_torque(false).expect("sent");
+        let id = next_line(&mut heard)["id"].as_u64().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let extra = format!(r#","applied":{id},"age_us":{{"servo":1,"imu":1,"cmd":2000}}"#);
+        mcu.write_all(state_with(1, 0.0, &extra).as_bytes())
+            .unwrap();
+        mcu.write_all(state_with(2, 0.0, &extra).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io
+            .status()
+            .ages
+            .is_some_and(|a| a.arrival.is_some())));
+        let bound = started.elapsed();
+        let rt = io.status().ages.unwrap().round_trip.expect("a round trip");
+        assert_eq!(rt.n, 1, "one per cmd, from its first frame");
+        assert!(rt.min_us >= 3000, "5 ms here less 2 ms there: {rt:?}");
+        assert!(
+            u128::from(rt.max_us) <= bound.as_micros(),
+            "{rt:?} within {bound:?}"
+        );
+    }
+
+    /// A protocol 2 co-processor sends no `age_us`: the board's part is unknown, the host's still
+    /// measured. One whose `age_us` does not parse costs the ages, not the frame.
+    #[test]
+    fn a_frame_without_readable_ages_is_still_used_and_timed() {
+        let (mut io, mut mcu, _heard) = pair();
+        mcu.write_all(state(1, 0.25).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        mcu.write_all(state_with(2, 0.5, r#","age_us":"soon""#).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io
+            .read()
+            .is_ok_and(|s| s.positions[0] == 0.5)));
+        assert_eq!(io.shared.garbled.load(Ordering::Relaxed), 0);
+        let ages = io.status().ages.expect("ages");
+        assert!(ages.servo.is_none() && ages.imu.is_none() && ages.servo_used.is_none());
+        assert!(ages.wait.is_some());
+        assert!(ages.arrival.is_some());
+    }
+
+    #[test]
+    fn the_age_histogram_has_fine_buckets_then_coarse_ones() {
+        let mut h = AgeHist::default();
+        assert!(h.dist().is_none());
+        for us in [150, 250, 9_950, 10_000, 15_500, 99_999, 250_000] {
+            h.record(us);
+        }
+        assert_eq!(AgeHist::bucket(150), 1);
+        assert_eq!(AgeHist::upper(1), 200);
+        assert_eq!(AgeHist::bucket(10_000), AgeHist::FINE);
+        assert_eq!(AgeHist::upper(AgeHist::bucket(15_500)), 16_000);
+        assert_eq!(AgeHist::bucket(250_000), AgeHist::BUCKETS - 1);
+        let d = h.dist().unwrap();
+        assert_eq!((d.n, d.min_us, d.max_us), (7, 150, 250_000));
+        assert_eq!(
+            d.p50_us, 11_000,
+            "the 4th of 7: 10 ms, in the 10..11 ms bucket"
+        );
+        assert_eq!(d.p99_us, 250_000, "the open last bucket reads as the max");
+        let mut one = AgeHist::default();
+        one.record(42);
+        let d = one.dist().unwrap();
+        assert_eq!(
+            (d.p50_us, d.p95_us, d.mean_us),
+            (42, 42, 42),
+            "clamped to min..=max"
+        );
     }
 
     #[test]

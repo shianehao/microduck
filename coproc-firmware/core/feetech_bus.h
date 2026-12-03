@@ -181,7 +181,11 @@ class FeetechBus : public Bus {
     uint8_t fb[feetech::FEEDBACK_LEN];
     uint8_t err;
     bool have;
-    uint32_t atUs;  // when the newest reading arrived
+    uint32_t atUs;  // when the newest reading arrived (the poll that took it)
+    // When it was sampled, as near as the bus can say: the end of the request it answers, the
+    // moment every servo in the sync read had been asked (coproc.md §4). Its answer starts
+    // `first_us` later (17–66 µs on the bench) and the k-th servo's about k answers later.
+    uint32_t sampledUs;
   };
 
   bool present(size_t j) const { return (opt_.present >> j) & 1u; }

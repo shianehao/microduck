@@ -220,6 +220,7 @@ void Bmi270::step(uint32_t now) {
       attempts_ = 0;
       lastNewUs_ = now;
       haveIndex_ = false;
+      haveDataRead_ = false;
       readFailures_ = 0;
       waitUntilUs_ = now;
       return;
@@ -238,7 +239,16 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
   ++reads_;
   uint32_t t0 = port_.micros();
   bool ok = read(b::BURST_FIRST, buf, sizeof buf);
-  noteMax(readMaxUs_, port_.micros() - t0);
+  uint32_t t1 = port_.micros();
+  noteMax(readMaxUs_, t1 - t0);
+  // The sample this read found came after the last read that took data began (that one cleared
+  // drdy); a failed read took nothing.
+  bool bounded = haveDataRead_;
+  uint32_t after = lastDataReadUs_;
+  if (ok) {
+    haveDataRead_ = true;
+    lastDataReadUs_ = t0;
+  }
   if (!ok) {
     if (++readFailures_ >= opt_.maxReadFailures) {
       lastError_ = "data reads failing";
@@ -262,6 +272,12 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
   uint32_t time = buf[b::BURST_TIME] | (static_cast<uint32_t>(buf[b::BURST_TIME + 1]) << 8) |
                   (static_cast<uint32_t>(buf[b::BURST_TIME + 2]) << 16);
   uint32_t index = time / b::TICKS_PER_SAMPLE;
+  // Its age at the end of the read: the sensor time is the burst's last three bytes, latched as
+  // they were read, and the sample was made at the last toggle of bit 7 — `time mod 128` counts of
+  // 39.0625 µs (625/16) ago. Bounded by the read before, should the chip's updates not line up.
+  uint32_t phaseUs = ((time % b::TICKS_PER_SAMPLE) * 625u) / 16u;
+  if (bounded && phaseUs > t1 - after) phaseUs = t1 - after;
+  out.atUs = t1 - phaseUs;
   uint32_t periods = 1;
   if (haveIndex_) {
     uint32_t d = (index - lastIndex_) & INDEX_MASK;
@@ -351,6 +367,7 @@ void Bmi270Imu::poll() {
   quat::rotate(opt_.mount, s.gyro, gyro);
   fusion_.update(acc, gyro, static_cast<float>(s.periods) * SAMPLE_SECONDS);
   lastSampleUs_ = port_.micros();
+  lastSampledAtUs_ = s.atUs;
   haveSample_ = true;
   if (readyMs_ == 0 && fusion_.ready()) {
     uint32_t ms = (lastSampleUs_ - firstPollUs_) / 1000;
@@ -360,9 +377,15 @@ void Bmi270Imu::poll() {
 
 bool Bmi270Imu::read(ImuSample& out) {
   fusion_.output(out);
+  out.hasAge = false;
+  out.ageUs = 0;
   if (sensor_.running() && haveSample_) {
+    uint32_t now = port_.micros();
+    int32_t age = static_cast<int32_t>(now - lastSampledAtUs_);
+    out.hasAge = true;
+    out.ageUs = age > 0 ? static_cast<uint32_t>(age) : 0;
     // Running, but its newest sample is old (reads failing): skip the frame rather than send it.
-    return port_.micros() - lastSampleUs_ <= opt_.maxAgeUs;
+    return now - lastSampleUs_ <= opt_.maxAgeUs;
   }
   // Not running — starting, restarting or failed. Not a stale reading but no reading: the frame
   // still carries the servos, with `ready` false and a gyro of zeros, which the checker's

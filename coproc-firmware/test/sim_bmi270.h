@@ -133,6 +133,11 @@ class Bmi270 : public coproc::I2cPort {
   uint32_t micros() override { return static_cast<uint32_t>(t_us) + microsOffset; }
 
   // --- For the tests ---------------------------------------------------------------------------------
+  // When the newest sample was made, on micros(): its bit-7 edge of the sensor time (tickOffset 0).
+  uint32_t lastSampleMicros() const {
+    return static_cast<uint32_t>(latched_ * b::TICKS_PER_SAMPLE * 1000000u / b::SENSORTIME_HZ) +
+           microsOffset;
+  }
   uint8_t reg(uint8_t r) const { return regs_[r]; }
   bool powerSaveOn() const { return aps_; }
   bool sampling() const {

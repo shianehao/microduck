@@ -50,7 +50,8 @@ TEST(the_member_names_are_the_hosts) {
   r->advance(1000);
   bool sawSlow = false;
   const char* known[] = {"seq",      "positions", "velocities", "currents_ma", "imu", "imu_ready",
-                         "applied",  "watchdog",  "slow",       "hw",          "torque"};
+                         "applied",  "watchdog",  "slow",       "hw",          "torque",
+                         "age_us"};
   for (auto& s : r->states()) {
     for (ArduinoJson::JsonPairConst kv : s["params"].as<JsonObjectConst>()) {
       bool ok = false;
@@ -222,6 +223,9 @@ TEST(the_worst_case_frame_fits) {
   }
   r->bus.volts = -12.3456789f;
   r->imu.ready = true;
+  // Ten-digit ages (§3.3.1 `age_us`), the widest a uint32 µs prints.
+  r->bus.sampleAgeUs = 4000000000u;
+  r->imu.sampleAgeUs = 4000000000u;
   r->clear();
   r->advance(1000);
   size_t longest = 0;
@@ -241,4 +245,90 @@ TEST(numbers_round_trip_closely_enough) {
   auto s = r->state();
   CHECK_NEAR(s["params"]["positions"][0].as<double>(), 0.1, 1e-6);
   CHECK_NEAR(s["params"]["positions"][1].as<double>(), -1.23456789, 1e-6);
+}
+
+// §3.3.1 `age_us`, §4: each reading's age as of the line going to the link — the driver's own
+// account of it plus the core's time from taking it to emitting — and `cmd`, the time since the
+// `cmd` in `applied` was applied. The fakes' readings are made as they are read (age 0).
+TEST(ages_are_each_readings_age_at_emission) {
+  auto r = make();
+  auto s = r->state();
+  CHECK_EQ(s["params"]["age_us"]["servo"].as<uint32_t>(), uint32_t(0));
+  CHECK_EQ(s["params"]["age_us"]["imu"].as<uint32_t>(), uint32_t(0));
+  // Absent until a cmd lands, as `applied` is.
+  CHECK(s["params"]["age_us"]["cmd"].isNull());
+  // Last, after every other member: the core adds it once the frame is formatted.
+  CHECK(r->link.lines.back().find(",\"age_us\":{\"servo\":0,\"imu\":0}}}\n") != std::string::npos);
+
+  r->bus.sampleAgeUs = 4321;
+  r->imu.sampleAgeUs = 1234;
+  r->clock.us = 250;  // the cmd lands 250 µs into its millisecond
+  r->send(cmd(9, pose(0.0f)));
+  uint32_t at = r->clock.now;
+  r->clock.us = 0;
+  r->clear();
+  while (r->states().empty()) {
+    ++r->clock.now;
+    r->core.tick();
+  }
+  ArduinoJson::JsonDocument d = r->states().back();
+  CHECK_EQ(d["params"]["applied"].as<uint64_t>(), uint64_t(9));
+  CHECK_EQ(d["params"]["age_us"]["servo"].as<uint32_t>(), uint32_t(4321));
+  CHECK_EQ(d["params"]["age_us"]["imu"].as<uint32_t>(), uint32_t(1234));
+  CHECK_EQ(d["params"]["age_us"]["cmd"].as<uint32_t>(), (r->clock.now - at) * 1000u - 250u);
+}
+
+// A clock that moves on every time it is read, so the core's own time between taking a reading
+// and emitting the frame shows: the servos are read first, then the IMU, then the line is written.
+namespace {
+struct StepClock : coproc::FakeClock {
+  uint32_t nowUs() override {
+    us += step;
+    return FakeClock::nowUs();
+  }
+  uint32_t step = 0;
+};
+}  // namespace
+
+TEST(ages_include_the_time_from_reading_to_emission) {
+  StepClock clock;
+  coproc::FakeBus bus;
+  coproc::FakeImu imu;
+  rig::CaptureLink link;
+  coproc::Coproc core(bus, imu, clock, link);
+  clock.now = 1000;
+  core.begin();
+  bus.sampleAgeUs = 3000;
+  imu.sampleAgeUs = 500;
+  clock.step = 100;  // read servos at +100, the IMU at +200, emit at +300
+  core.tick();
+  CHECK(!link.lines.empty());
+  if (link.lines.empty()) return;
+  ArduinoJson::JsonDocument d = rig::parse(link.lines.back());
+  CHECK_EQ(d["params"]["age_us"]["servo"].as<uint32_t>(), uint32_t(3200));
+  CHECK_EQ(d["params"]["age_us"]["imu"].as<uint32_t>(), uint32_t(600));
+}
+
+// An IMU with no sample (starting, failed) says no age: `imu` is left out, not 0.
+TEST(an_imu_without_a_sample_has_no_age) {
+  struct NoAgeImu : coproc::FakeImu {
+    bool read(coproc::ImuSample& out) override {
+      bool ok = FakeImu::read(out);
+      out.hasAge = false;
+      return ok;
+    }
+  };
+  coproc::FakeClock clock;
+  coproc::FakeBus bus;
+  NoAgeImu imu;
+  rig::CaptureLink link;
+  coproc::Coproc core(bus, imu, clock, link);
+  clock.now = 1000;
+  core.begin();
+  core.tick();
+  CHECK(!link.lines.empty());
+  if (link.lines.empty()) return;
+  ArduinoJson::JsonDocument d = rig::parse(link.lines.back());
+  CHECK(d["params"]["age_us"]["imu"].isNull());
+  CHECK(d["params"]["age_us"]["servo"].is<uint32_t>());
 }

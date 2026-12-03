@@ -10,7 +10,7 @@ using rig::pose;
 TEST(begin_announces_itself_with_an_unprompted_hello) {
   auto r = make();
   CHECK(!r->link.lines.empty());
-  CHECK_EQ(r->link.lines.front(), std::string("{\"method\":\"hello\",\"params\":{\"protocol\":2}}\n"));
+  CHECK_EQ(r->link.lines.front(), std::string("{\"method\":\"hello\",\"params\":{\"protocol\":3}}\n"));
 }
 
 // The host records the protocol from this answer and matches it to its request by id.
