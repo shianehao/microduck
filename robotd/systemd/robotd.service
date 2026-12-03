@@ -23,7 +23,11 @@ After=local-fs.target
 
 [Service]
 Type=exec
-ExecStart=/opt/robot/daemon/current/bin/robotd --socket /run/robotd.sock
+# `--allow-poweroff` is what lets `robot.shutdown` and an empty pack power the board off
+# (docs/design/robotd-design.md §2.4). Without it robotd does everything but the last step, so
+# it belongs on a robot's unit and nowhere else: a laptop or simulator robotd must never be able
+# to switch off the machine it runs on. A dev push installs this same unit, which is intended.
+ExecStart=/opt/robot/daemon/current/bin/robotd --socket /run/robotd.sock --allow-poweroff
 
 # Parameters come from /etc/robot/robotd.toml, which is robotd's default path and is not
 # named here on purpose: the file is optional, and a missing one means built-in defaults

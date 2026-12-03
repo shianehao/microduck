@@ -2652,6 +2652,17 @@ fn render_health(report: &HealthReport) -> String {
                 out.push_str(&render_coproc(coproc));
             }
 
+            // A power-off that was asked for and not done: the machine is still on and the robot is
+            // limp. Said on its own line, since "limp" alone reads as a fault.
+            if let Some(why) = &health.poweroff_suppressed {
+                let _ = writeln!(
+                    out,
+                    "  {:<9} would have powered off ({why}); this robotd was not started with \
+                     --allow-poweroff, so the machine stays on",
+                    "power"
+                );
+            }
+
             // Silent when unknown rather than printing a zero: for the first second of uptime,
             // and on a robot whose bus cannot answer, there is genuinely no reading, and
             // "0.00 V" would read as a dead pack.
@@ -3110,6 +3121,14 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
                 .to_owned(),
         );
     } else if let Some(b) = &c.bus {
+        if c.bus_is_read_only() {
+            more(
+                &mut out,
+                "bus   READ-ONLY build: it reads the servos and sends them nothing, so it \
+                 refuses every cmd with goals or gain — refused counts below are expected"
+                    .to_owned(),
+            );
+        }
         more(
             &mut out,
             format!(
@@ -3127,9 +3146,14 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
         more(
             &mut out,
             format!(
-                "since then, robotd: {} unreadable, {} refused, {} {}",
+                "since then, robotd: {} unreadable, {} refused{}, {} {}",
                 c.garbled,
                 c.refused,
+                if c.refused > 0 && c.bus_is_read_only() {
+                    " (expected: read-only bus)"
+                } else {
+                    ""
+                },
                 c.links,
                 if c.links == 1 { "link" } else { "links" },
             ),
@@ -8201,6 +8225,53 @@ mod tests {
         ))
     }
 
+    /// A read-only build refuses every `cmd` with goals or gain by design: health says the bus is
+    /// read-only, keeps the refused count visible with "expected" beside it, and does not list it
+    /// under `check:`. The same count on a writable bus is still a concern.
+    #[test]
+    fn health_says_a_read_only_bus_refuses_by_design() {
+        let mut c = a_coproc();
+        c.firmware = Some("microduck-coproc/0.15 usbfix feetech-ro".into());
+        c.refused = 15371;
+        c.bus = Some(proto::CoprocBusCounters {
+            driver: Some("feetech read-only".into()),
+            cycles: Some(100),
+            ..Default::default()
+        });
+        let out = with_coproc(c.clone());
+        assert!(out.contains("bus   READ-ONLY build"), "{out}");
+        assert!(
+            out.contains("15371 refused (expected: read-only bus)"),
+            "{out}"
+        );
+        assert!(!out.contains("check:"), "{out}");
+
+        c.firmware = Some("microduck-coproc/0.15 usbfix feetech".into());
+        c.bus.as_mut().unwrap().driver = Some("feetech".into());
+        let out = with_coproc(c);
+        assert!(!out.contains("READ-ONLY"), "{out}");
+        assert!(out.contains("check: it refused 15371 requests"), "{out}");
+    }
+
+    /// A power-off that was asked for and not done has a line of its own, and the verdict stays.
+    #[test]
+    fn health_says_a_poweroff_was_suppressed() {
+        let out = render_health(&health_report(
+            Some(proto::HealthResult {
+                healthy: true,
+                poweroff_suppressed: Some("battery empty".into()),
+                ..Default::default()
+            }),
+            None,
+        ));
+        assert!(out.contains("robot     healthy"), "{out}");
+        assert!(
+            out.contains("would have powered off (battery empty)")
+                && out.contains("--allow-poweroff"),
+            "{out}"
+        );
+    }
+
     /// A co-processor with nothing wrong: firmware, protocol and port on the first line, its
     /// counters a line per part, how old they are — and no `check:` line. `rx_size_fixed` and
     /// 0.3 % missed IMU samples are what a working bare board shows, so neither may read as a
@@ -8343,7 +8414,7 @@ mod tests {
         imu.ready = Some(false);
         imu.last_error = Some("no answer from the BMI270".into());
         c.bus = Some(proto::CoprocBusCounters {
-            driver: Some("feetech read-only".into()),
+            driver: Some("feetech".into()),
             cycles: Some(100),
             timeouts: Some(4),
             stale: Some(0x0008),
@@ -8366,7 +8437,7 @@ mod tests {
             assert!(check.contains(want), "{want:?} in {check}");
         }
         assert!(
-            out.contains("bus   feetech read-only · 100 cycles · 4 timeouts"),
+            out.contains("bus   feetech · 100 cycles · 4 timeouts"),
             "{out}"
         );
         assert!(out.contains("stale 0x0008"), "{out}");

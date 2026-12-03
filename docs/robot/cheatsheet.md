@@ -57,7 +57,7 @@ no robot on the motor bus after 3 attempts` or `orientation frozen — 25 stale 
 is on this row and nowhere else on the frame: a board that has stopped fusing keeps answering the
 bus, so nothing errors and the gravity vector above holds a plausible attitude indefinitely.
 
-0% is `BATTERY_EMPTY_V`, which is where `robotd` sits the robot down and cuts power, so the figure
+0% is `BATTERY_EMPTY_V`, which is where `robotd` sits the robot down and shuts it down (on a robot, whose unit allows the power-off), so the figure
 is a countdown rather than a gauge — yellow at 30%, red at 15%. A reading that has not been taken
 says `batt not read yet` instead of `0.00 V`, which is what the first second of an uptime and a bus
 that cannot answer both look like. The row is drawn even when there is no state at all, and that is
@@ -715,7 +715,7 @@ temperature and current, and odometry every 10 s. It starts in the background as
 robotctl-endurance -f` is the live view. Put the robot on clear floor first, with no pad connected:
 an idle pad sends zero velocities that cancel these.
 
-At 0% `robotd` sits the robot down and powers off by itself; from 2% on the test stops driving so as
+At 0% `robotd` sits the robot down and powers off by itself (on a robot: its unit passes `--allow-poweroff`); from 2% on the test stops driving so as
 not to fight that, and only logs. Every row is on disk as it is written, so after the reboot the run
 is in `/var/lib/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
 off and draw it on your machine:
@@ -777,7 +777,7 @@ the thumb:
 | **Start**, press | first press: torque on and a 2 s ramp — to the seat if the robot is sitting (or nearly), to the home pose otherwise. Second press: the robot is measured again — seated, the sitstand policy settles it into its seat for ~2 s, rises, and then walks; anything else, the policy walks straight away. The journal says what it saw each time. After that a press toggles the policy: stopping it returns the robot to its home pose, stiff (a seated robot stays seated) |
 | **Start**, held 1.5 s | home pose, motors stiff, policy off — the "put everything back" button, from anywhere. Sitting, it stays seated, stiff: A stands it up after the next Start |
 | **Select**, held 2 s | rest (`robot.rest`), at once, without waiting for the release — the robot sitting down says the two seconds are up: a driving robot sits, eases into the rest pose, then torque goes off and every servo reboots — also the way back from a tripped overload without pulling the battery. A robot not driving is rebooted where it is. Start stands it up again |
-| **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off. The release afterwards does nothing more |
+| **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off (a `robotd` without `--allow-poweroff`, such as a bench one, stays limp instead). The release afterwards does nothing more |
 
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
 seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
