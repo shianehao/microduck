@@ -266,7 +266,7 @@ and `PROTOCOL` did not move for it: an added member of this result is ignored by
 `connects`; `bus`'s `driver`, `cycles`, `timeouts`, `bad_checksum`, `bad_frames`, `queue_full`,
 `refused`, `stale`; `imu`'s `driver`, `state`, `last_error`, `ready`, `samples`, `missed`,
 `i2c_errors`, `init_failures`, `restarts`, `saturated` — with when they arrived, and `robot.health`
-carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70; API 71 added §4's `ages`; API 73
+carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 73; API 74 added §4's `ages`; API 76
 the live counters and `present`) beside what the host counts on
 the link itself: lines it could not read, refusals, unprompted `hello`s, links opened. Each member
 is read on its own and every field is optional: a firmware without them, or with a member whose
@@ -516,7 +516,7 @@ state: the board's `servo` and `imu` ages of the frame used, `|servo − imu|`, 
 frames' `arrival` spacing. Each is a fixed histogram — 0.1 ms buckets to 10 ms, 1 ms to 100 ms —
 with exact min, mean and max, a few additions a read. A frame read by two ticks counts twice (it is
 what both used) and as a repeat. `robot.health` carries them as `coproc.ages`
-(`duck_ipc_proto::CoprocAges`, API 71), live, refreshed once a second with the slow sensors; they
+(`duck_ipc_proto::CoprocAges`, API 74), live, refreshed once a second with the slow sensors; they
 are reported and never judged.
 
 ### 4.2 How to read it
