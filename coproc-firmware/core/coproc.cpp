@@ -6,7 +6,6 @@
 namespace coproc {
 
 using ArduinoJson::DeserializationError;
-using ArduinoJson::JsonArray;
 using ArduinoJson::JsonArrayConst;
 using ArduinoJson::JsonDocument;
 using ArduinoJson::JsonObject;
@@ -122,13 +121,27 @@ void Coproc::tick() {
     // read whose answers do not all come; a period is the most this waits even so. Since 0.19 it
     // waits for the IMU's read of the edge's sample too, which is on the bus while the loop runs
     // (coproc.md §6.6): without it the frame would carry the sample before, 5 ms older.
-    if ((!bus_.readDone(frameToken_) || imu_.reading()) &&
+    bool servoDone = bus_.readDone(frameToken_);
+#if COPROC_DIAG_FRAME_STAGES
+    if (servoDone && !diagServoIn_) {
+      diagServoIn_ = true;
+      diagServoInUs_ = clock_.nowUs();
+    }
+#endif
+    if ((!servoDone || imu_.reading()) &&
         since(clock_.nowUs(), frameAtUs_) < static_cast<int32_t>(cfg_.stateIntervalMs * 1000u)) {
       return;
     }
     framePending_ = false;
     uint32_t sent = counters_.framesSent;
+#if COPROC_DIAG_FRAME_STAGES
+    diagPaced_ = true;
+    diagReleaseUs_ = clock_.nowUs();
+#endif
     streamState(now);
+#if COPROC_DIAG_FRAME_STAGES
+    diagPaced_ = false;
+#endif
     if (counters_.framesSent != sent) ++counters_.framesPaced;
     // The timer becomes the backstop: it fires only if the next paced frame is late.
     nextStateMs_ = now + cfg_.stateIntervalMs + cfg_.pacedBackstopMs;
@@ -158,6 +171,9 @@ void Coproc::onDrdy(uint32_t edge) {
   frameToken_ = bus_.requestRead();
   frameAtUs_ = clock_.nowUs();
   framePending_ = true;
+#if COPROC_DIAG_FRAME_STAGES
+  diagServoIn_ = false;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -594,112 +610,94 @@ void Coproc::streamState(uint32_t now) {
     haveSlow = bus_.readSlow(ss) == BusStatus::Ok;
   }
 
-  JsonDocument doc(&arena_);
-  doc["method"] = "state";
-  JsonObject p = doc["params"].to<JsonObject>();
-  p["seq"] = seq_ + 1;
-  JsonArray positions = p["positions"].to<JsonArray>();
-  JsonArray velocities = p["velocities"].to<JsonArray>();
-  for (size_t i = 0; i < NUM_JOINTS; ++i) {
-    positions.add(js.positions[i]);
-    velocities.add(js.velocities[i]);
-  }
-  // Absent, never zeros: the host reads absence as "no load measurement".
-  if (js.hasCurrents) {
-    JsonArray currents = p["currents_ma"].to<JsonArray>();
-    for (size_t i = 0; i < NUM_JOINTS; ++i) currents.add(js.currents_ma[i]);
-  }
-  JsonObject imu = p["imu"].to<JsonObject>();
-  JsonArray gyro = imu["gyro"].to<JsonArray>();
-  JsonArray gravity = imu["gravity"].to<JsonArray>();
-  JsonArray quat = imu["quat"].to<JsonArray>();
-  for (size_t i = 0; i < 3; ++i) {
-    gyro.add(is.gyro[i]);
-    gravity.add(is.gravity[i]);
-  }
-  for (size_t i = 0; i < 4; ++i) quat.add(is.quat[i]);
-  p["imu_ready"] = is.ready;
-  // Absent until a cmd has landed: the host keeps `applied` as None, which is the truth.
-  if (haveApplied_) p["applied"] = applied_;
-  p["watchdog"] = watchdogName(wd_);
-  // What the core last got onto the bus, null while it has not said (boot, or after a servo reboot
-  // reset one servo's torque behind its back): the host and the checker see the latch from this
-  // without moving a joint.
-  if (torque_ == Torque::Unknown) {
-    p["torque"] = nullptr;
-  } else {
-    p["torque"] = torque_ == Torque::On;
-  }
-  if (haveSlow) {
-    JsonObject slow = p["slow"].to<JsonObject>();
-    slow["volts"] = ss.volts;
-    JsonArray temps = slow["temps_c"].to<JsonArray>();
-    for (size_t i = 0; i < NUM_JOINTS; ++i) temps.add(ss.temps_c[i]);
-    // Since 0.18 (protocol 5): torque as the servos hold it, read back, a bit per joint; absent
-    // while it is not known for every present joint.
-    if (ss.hasTorqueRead) slow["torque_read"] = ss.torqueRead;
-    if (ss.hasHw) {
-      JsonArray hw = p["hw"].to<JsonArray>();
-      for (size_t i = 0; i < NUM_JOINTS; ++i) hw.add(ss.hw[i]);
-    }
-  }
-  if (doc.overflowed()) {
-    ++counters_.outOverflow;
-    return;
-  }
   ++seq_;
-  sendState(doc, js, busUs, is, imuUs);
+#if COPROC_DIAG_FRAME_STAGES
+  if (sendState(js, busUs, is, imuUs, haveSlow ? &ss : nullptr) && diagPaced_) noteStages(is, imuUs);
+#else
+  sendState(js, busUs, is, imuUs, haveSlow ? &ss : nullptr);
+#endif
   ++counters_.framesSent;
 }
 
-bool Coproc::sendState(JsonDocument& doc, const JointSample& js, uint32_t busUs,
-                       const ImuSample& is, uint32_t imuUs) {
-  if (doc.overflowed()) {
-    ++counters_.outOverflow;
-    return false;
+#if COPROC_DIAG_FRAME_STAGES
+// The frame's edge on the core's clock is when the IMU's sample was taken less its age then (the
+// driver's own account, on its clock): every stage is a difference from it, so `stamped` is
+// `age_us.imu` exactly. `imu_bus` and `imu_in` are the driver's own differences from the same edge.
+// A frame whose IMU has no age (starting, failed) is not counted.
+void Coproc::noteStages(const ImuSample& is, uint32_t imuUs) {
+  if (!is.hasAge) return;
+  const uint32_t edge = imuUs - is.ageUs;
+  auto after = [edge](uint32_t at) -> uint32_t {
+    int32_t d = since(at, edge);
+    return d > 0 ? static_cast<uint32_t>(d) : 0;
+  };
+  stages_.add(FrameStages::Notice, after(frameAtUs_));
+  if (is.hasStages) {
+    stages_.add(FrameStages::ImuBus, is.busEndUs);
+    stages_.add(FrameStages::ImuIn, is.takenUs);
   }
-  size_t n = ArduinoJson::serializeJson(doc, out_, sizeof out_);
-  // The document is {"method":"state","params":{…}}: it ends in the two braces `age_us` goes
-  // before.
-  if (n + 1 >= sizeof out_ || n < 2 || out_[n - 2] != '}' || out_[n - 1] != '}') {
-    ++counters_.outOverflow;
-    return false;
-  }
+  if (diagServoIn_) stages_.add(FrameStages::ServoIn, after(diagServoInUs_));
+  stages_.add(FrameStages::Release, after(diagReleaseUs_));
+  stages_.add(FrameStages::Taken, after(imuUs));
+  stages_.add(FrameStages::Built, after(diagBuiltUs_));
+  stages_.add(FrameStages::Stamped, after(diagStampedUs_));
+  stages_.add(FrameStages::Queued, after(diagQueuedUs_));
+  stages_.frame();
+}
+#endif
+
+bool Coproc::sendState(const JointSample& js, uint32_t busUs, const ImuSample& is, uint32_t imuUs,
+                       const SlowSample* slow) {
+  // Written straight into the line (state_text.h), not built as a document: everything formatted
+  // here is in `age_us`, and the document cost ~1.4 ms of it (coproc.md §6.6).
+  JsonText t(out_, sizeof out_);
+  StateParts p;
+  p.seq = seq_;
+  p.js = &js;
+  p.is = &is;
+  p.slow = slow;
+  p.haveApplied = haveApplied_;
+  p.applied = applied_;
+  p.watchdog = watchdogName(wd_);
+  // What the core last got onto the bus, null while it has not said (boot, or after a servo reboot
+  // reset one servo's torque behind its back): the host and the checker see the latch from this
+  // without moving a joint.
+  p.torqueKnown = torque_ != Torque::Unknown;
+  p.torqueOn = torque_ == Torque::On;
+  writeStateBody(t, p);
+#if COPROC_DIAG_FRAME_STAGES
+  diagBuiltUs_ = clock_.nowUs();
+#endif
   // §3.3.1 `age_us`: each part's age as of now, the line about to go to the link — what a
   // reading was when it was taken (the driver's account, on its own clock) plus the core's time
   // since it took it. `cmd` is the time since the `cmd` named in `applied` was applied, which
-  // lets the host take the link's own transit out of a round trip (§4).
+  // lets the host take the link's own transit out of a round trip (§4). Stamped once everything
+  // else is formatted; only these few integers come after.
   uint32_t now = clock_.nowUs();
   auto after = [now](uint32_t at) -> uint32_t {
     int32_t d = since(now, at);
     return d > 0 ? static_cast<uint32_t>(d) : 0;
   };
-  char ages[80];
-  size_t m = 0;
-  bool any = false;
-  auto add = [&](const char* name, uint32_t us) {
-    int k = snprintf(ages + m, sizeof ages - m, "%s\"%s\":%lu", any ? "," : ",\"age_us\":{",
-                     name, static_cast<unsigned long>(us));
-    if (k > 0) m += static_cast<size_t>(k);
-    any = true;
-  };
-  if (js.hasAge) add("servo", js.ageUs + after(busUs));
-  if (is.hasAge) add("imu", is.ageUs + after(imuUs));
-  if (haveApplied_) add("cmd", after(appliedUs_));
-  if (any) {
-    // n - 2 bytes kept, the ages, "}" closing them, "}}" and the newline.
-    if (m + 1 >= sizeof ages || n - 2 + m + 4 > sizeof out_) {
-      ++counters_.outOverflow;
-      return false;
-    }
-    n -= 2;
-    memcpy(out_ + n, ages, m);
-    n += m;
-    memcpy(out_ + n, "}}}", 3);
-    n += 3;
+  StateAges a;
+  a.servo = js.hasAge;
+  if (a.servo) a.servoUs = js.ageUs + after(busUs);
+  a.imu = is.hasAge;
+  if (a.imu) a.imuUs = is.ageUs + after(imuUs);
+  a.cmd = haveApplied_;
+  if (a.cmd) a.cmdUs = after(appliedUs_);
+  writeStateEnd(t, a);
+  // Written whole or not at all, as every line (sendDoc).
+  if (t.full()) {
+    ++counters_.outOverflow;
+    return false;
   }
+  size_t n = t.length();
   out_[n] = '\n';
   link_.write(out_, n + 1);
+#if COPROC_DIAG_FRAME_STAGES
+  diagStampedUs_ = now;
+  diagQueuedUs_ = clock_.nowUs();
+#endif
   return true;
 }
 
@@ -721,6 +719,9 @@ void Coproc::sendHelloResult(uint64_t id, bool stats) {
   // An array, not a braced list: the board's toolchain has no <initializer_list> in scope here.
   static const HelloDetail sizes[] = {HelloDetail::Full, HelloDetail::Link, HelloDetail::Bare};
   for (HelloDetail detail : sizes) {
+#if COPROC_DIAG_FRAME_STAGES
+    diagReported_ = false;  // set by the full size's writeCounters: only an answer carrying `diag`
+#endif
     JsonText t(out_, sizeof out_);
     writeHello(t, id, detail, stats);
     if (t.full()) {
@@ -730,8 +731,15 @@ void Coproc::sendHelloResult(uint64_t id, bool stats) {
     size_t n = t.length();
     out_[n] = '\n';
     link_.write(out_, n + 1);
+#if COPROC_DIAG_FRAME_STAGES
+    // The window this answer reported is closed; the next starts now.
+    if (diagReported_) stages_.reset();
+#endif
     break;
   }
+#if COPROC_DIAG_FRAME_STAGES
+  diagReported_ = false;
+#endif
   uint32_t took = clock_.nowUs() - start;
   counters_.answerUs = took;
   if (took > counters_.answerMaxUs) counters_.answerMaxUs = took;
@@ -913,6 +921,11 @@ void Coproc::writeCounters(JsonText& t, bool full) {
     size_t n = cpu_.writeJson(text, sizeof text);
     if (n > 0) t.raw("cpu", text, n);
   }
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's: where paced frames' time went since the last report (frame_stages.h).
+  stages_.write(t);
+  diagReported_ = true;
+#endif
 }
 
 void Coproc::sendEmptyResult(uint64_t id) {

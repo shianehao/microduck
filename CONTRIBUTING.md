@@ -66,6 +66,10 @@ and executes 60 assertions — rollback, tampered-artifact refusal, boot-counter
 modes, peer-credential authorization, and everything `setup-board.sh` and `install.sh` do to a
 board — on Debian 13 (Trixie). `BOARD_IMAGES=` runs it against another.
 
+`coproc-firmware/` is checked by its own CI job, which runs the host tests, the conformance checker
+against the pty simulators (`coproc-firmware/tools/ci_check_pty.sh`), the `step` tests and the board
+cross-compiles; [`coproc-firmware/README.md`](coproc-firmware/README.md) has the same commands by hand.
+
 To run a change on a real robot without publishing it, `scripts/dev-push.sh <user@board>` builds
 here and installs there as an ordinary gated update. It cross-compiles with `cargo zigbuild` by
 default, or with `--docker` builds inside the board's userland instead, which needs no toolchain
@@ -114,7 +118,8 @@ scripts/        provision-board.sh · dev-push.sh + dev-build.Dockerfile (from y
                 robot-boot-check · robot-rescue (recovery, installed to /usr/local/sbin) ·
                 pad-link-test.sh · pad-stack-report.sh (gamepad radio, on the board) ·
                 board-test.sh · systemd-test.sh (CI) · cross-sysroot.sh (cross-builds) ·
-                bake-duck-mesh.py (the monitor's 3D model, run by hand)
+                bake-duck-mesh.py (the monitor's 3D model, run by hand) ·
+                check-frame-dating.py (frame dating, from a laptop over an ssh tunnel)
 docs/           robot/ (using one) · design/ (how it works) · project/ (roadmap, records) ·
                 ideas/ (not designed yet)
 ```

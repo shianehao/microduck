@@ -388,6 +388,9 @@ bool Bmi270::finishData(Bmi270Sample& out) {
   uint32_t phaseUs = ((time % b::TICKS_PER_SAMPLE) * 625u) / 16u;
   if (bounded && phaseUs > t1 - after) phaseUs = t1 - after;
   out.atUs = t1 - phaseUs;
+#if COPROC_DIAG_FRAME_STAGES
+  out.busEndUs = t1;
+#endif
   // Paced and no edge during the read: the sample is the edge's, and the edge's captured time is
   // its instant — the data-ready marks the sample. An edge during the read leaves it unclear which
   // sample the burst took, so the sensor time's account stands for this one. One edge more whose
@@ -527,6 +530,9 @@ void Bmi270Imu::poll() {
   fusion_.update(acc, gyro, static_cast<float>(s.periods) * SAMPLE_SECONDS);
   lastSampleUs_ = port_.micros();
   lastSampledAtUs_ = s.atUs;
+#if COPROC_DIAG_FRAME_STAGES
+  lastBusEndUs_ = s.busEndUs;
+#endif
   haveSample_ = true;
   if (readyMs_ == 0 && fusion_.ready()) {
     uint32_t ms = (lastSampleUs_ - firstPollUs_) / 1000;
@@ -543,6 +549,11 @@ bool Bmi270Imu::read(ImuSample& out) {
     int32_t age = static_cast<int32_t>(now - lastSampledAtUs_);
     out.hasAge = true;
     out.ageUs = age > 0 ? static_cast<uint32_t>(age) : 0;
+#if COPROC_DIAG_FRAME_STAGES
+    out.hasStages = true;
+    out.busEndUs = lastBusEndUs_ - lastSampledAtUs_;
+    out.takenUs = lastSampleUs_ - lastSampledAtUs_;
+#endif
     // Running, but its newest sample is old (reads failing): skip the frame rather than send it.
     return now - lastSampleUs_ <= opt_.maxAgeUs;
   }

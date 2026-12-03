@@ -21,6 +21,7 @@
 mod chorale;
 mod control;
 mod emotion;
+mod follow;
 mod head_imu;
 mod idle_head;
 mod intents;
@@ -63,8 +64,9 @@ type PowerOff = Arc<dyn Fn() + Send + Sync>;
 
 /// Model API version this build implements (`updater-design.md` §5.5). Bump when the
 /// sensor-input / actuator-output contract a model sees changes.
-// API 2 adds explicit recurrent state; API 1 feed-forward models remain supported.
-const MODEL_API: u32 = 2;
+// API 2 adds explicit recurrent state; API 3 the mouth family (obs[1,65] -> actions[1,15], the
+// mouth a policy joint). API 1 and 2 models remain supported.
+const MODEL_API: u32 = 3;
 
 /// Socket mode. Same reasoning as `updaterd`'s: the group decides who may ask.
 const SOCKET_MODE: u32 = 0o660;
@@ -149,6 +151,14 @@ const BATTERY_EMA_ALPHA: f64 = 0.1;
 /// an empty pack at once. A real pack is spent for far longer than this, and waiting costs
 /// nothing; powering the machine off on a first sample cannot be taken back.
 const BATTERY_EMPTY_WARMUP_SAMPLES: u32 = (1.0 / BATTERY_EMA_ALPHA + 0.5) as u32;
+
+/// How far above [`duck_control::model::BATTERY_EMPTY_V`] the battery reading has to rise before an
+/// operator's `robot.init` / `robot.enable` over a suppressed battery-empty power-off stops being
+/// remembered, and an empty pack may shut the robot down again.
+///
+/// Without it a bench supply sitting just under the floor would re-trigger the shutdown on the
+/// tick after the takeover; with it, only a recovery clear of the EMA's wobble re-arms the check.
+const BATTERY_EMPTY_REARM_HYSTERESIS_V: f64 = 0.3;
 
 /// How often Goal PWM follows the battery ([`duck_control::goal_pwm_for`]). The EMA it reads
 /// already moves over ~10 s, and a pack drains over an hour: anything faster rewrites fifteen
@@ -525,6 +535,9 @@ struct PolicyNames {
     /// The ones of those that start seated — the only skills a seated robot will start, and the
     /// ones a standing robot will not. See [`params::EntryPose`].
     seated: Vec<String>,
+    /// Skills this robot has but will not offer, with why: their manifest names the other servo
+    /// family. `robot.do` answers a request for one with the reason.
+    refused: Vec<(String, String)>,
 }
 
 impl PolicyNames {
@@ -546,6 +559,7 @@ impl PolicyNames {
                 .filter(|s| s.entry_pose == params::EntryPose::Seated)
                 .map(|s| s.name.clone())
                 .collect(),
+            refused: policy.refused_skills.clone(),
         }
     }
 }
@@ -725,6 +739,79 @@ fn drop_unloadable_overrides(policy_params: &mut params::PolicyParams, errors: &
     drop_unloadable_overrides_with(policy_params, errors, duck_control::policy::validate)
 }
 
+/// Hold the policies `policy_params` names to the servo family on the bus, once it is known
+/// (`docs/policy-manifest.md`, `robot.servos`; `docs/ideas/hd1910-policy.md` §4 item 5).
+///
+/// The same [`servos_refusal`] `robot.loadPolicy` applies, so a config written before the bus
+/// changed, a skill added with `robotctl policy add` and an installed set are held to it too:
+///
+/// - a slot **override** that fails costs its slot, like an unloadable one: it falls back to
+///   the robot's own, the reason lands in `errors`, and an ERROR names both families;
+/// - a slot whose **own** policy fails (the installed set's, for a bus it was not trained for) is
+///   left running, with an ERROR — a robot with no walking network has nothing to run;
+/// - a **skill** that fails is left out of the skills on offer and refused when asked for
+///   (`PolicyParams::refused_skills`), whichever file or table entry it came from.
+///
+/// Nothing is deleted. An unknown family accepts everything, and so does an absent claim.
+fn apply_servo_gate(
+    policy_params: &mut params::PolicyParams,
+    errors: &mut SlotErrors,
+    family: Option<params::ServoFamily>,
+) {
+    policy_params.refused_skills.clear();
+    if family.is_none() || !policy_params.enabled {
+        return;
+    }
+    for slot in Slot::ALL {
+        let cfg = policy_params.resolved();
+        let Some(path) = cfg.slot(slot) else {
+            continue;
+        };
+        let Some(why) = servos_refusal(path, family) else {
+            continue;
+        };
+        if policy_params.slot(slot).is_some() {
+            tracing::error!(
+                slot = slot.as_str(),
+                path = %path.display(),
+                "{why}; falling back to this slot's default"
+            );
+            errors.set(slot, why);
+            policy_params.set_slot(slot, None);
+            // The default it fell back to is held to the same rule below.
+            let cfg = policy_params.resolved();
+            if !Slot::SKILLS.contains(&slot)
+                && let Some(path) = cfg.slot(slot)
+                && let Some(why) = servos_refusal(path, family)
+            {
+                tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+            }
+        } else if !Slot::SKILLS.contains(&slot) {
+            tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+        }
+    }
+    for skill in policy_params.resolved().skills {
+        if let Some(path) = skill.resolved_path()
+            && let Some(why) = servos_refusal(&path, family)
+        {
+            tracing::error!(skill = %skill.name, "{why}; the skill is not offered");
+            policy_params.refused_skills.push((skill.name, why));
+        }
+    }
+}
+
+/// Where the mouth is wanted, as a servo angle — the one answer a mouth-family policy's command
+/// is made from (`duck_control::model::mouth_command`), and the angle a legacy policy's mouth
+/// servo is sent.
+///
+/// The same precedence the loop drives a legacy policy's mouth by — the chorale writes the servo
+/// after the theremin does — so a chorale that is up owns it, a theremin that is up next, then a
+/// client's opening or the idle yawn, whichever is wider. Each is an opening, 0 closed to 1 open,
+/// and 0 is closed for both families: −5°, past shut, so the beak grips what it holds.
+fn mouth_wanted(theremin: Option<f64>, chorale: Option<f64>, open: f64) -> f64 {
+    duck_control::model::mouth_target(chorale.or(theremin).unwrap_or(open))
+}
+
 /// [`drop_unloadable_overrides`] with the check injected, so its two rules can be tested on a
 /// machine that has no ONNX Runtime — which is every machine this repository's tests run on, and
 /// is itself one of the cases the rules are about.
@@ -815,8 +902,10 @@ struct RobotState {
     /// false everywhere but a robot's unit.
     allow_poweroff: AtomicBool,
     /// Why a power-off was asked for and not done, once one has been: `robot.shutdown` or the
-    /// empty pack, because [`Self::allow_poweroff`] is off. Stays until `robotd` restarts, like the
-    /// `powered_off` it goes with. Reported in `robot.health`, never judged.
+    /// empty pack, because [`Self::allow_poweroff`] is off. Stays for as long as the robot is in
+    /// that state: it clears when the operator takes the robot back with `robot.init` or
+    /// `robot.enable` (the report would otherwise say a robot that is standing is powered off), and
+    /// is set again by the next suppressed power-off. Reported in `robot.health`, never judged.
     poweroff_suppressed: ArcSwapOption<String>,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
     /// joint it was. Zero means *not read yet*, same as the battery.
@@ -849,6 +938,10 @@ struct RobotState {
     /// sampled. `None` on every other backend. Mirrored like the IMU counters above, so the IPC
     /// side reports it without touching the loop's IO.
     coproc: ArcSwapOption<CoprocSample>,
+    /// The servo family on the bus, as [`params::ServoFamily`] by number: 0 unknown (no answer
+    /// yet, or fake servos), 1 `xl330`, 2 `hd1910`. Set once, when the control loop has a link
+    /// to ask; `robot.loadPolicy` checks a manifest's `robot.servos` against it.
+    servo_family: AtomicU8,
     shutdown: AtomicBool,
     /// What `robot.flashlight` last asked for, as [`leds::Flashlight`] stores it.
     flashlight: AtomicU8,
@@ -1030,6 +1123,7 @@ impl RobotState {
             imu_stale_run: AtomicU64::new(0),
             imu_ready: AtomicBool::new(false),
             coproc: ArcSwapOption::empty(),
+            servo_family: AtomicU8::new(0),
             shutdown: AtomicBool::new(false),
             flashlight: AtomicU8::new(0),
             flashlight_level: std::sync::atomic::AtomicU16::new(leds::FULL),
@@ -1283,6 +1377,26 @@ impl RobotState {
             max_c,
             mean_c: f64::from_bits(self.motor_mean_c.load(Ordering::Relaxed)),
         })
+    }
+
+    /// The servo family on the bus, once the control loop has worked it out.
+    fn servo_family(&self) -> Option<params::ServoFamily> {
+        match self.servo_family.load(Ordering::Relaxed) {
+            1 => Some(params::ServoFamily::Xl330),
+            2 => Some(params::ServoFamily::Hd1910),
+            _ => None,
+        }
+    }
+
+    fn set_servo_family(&self, family: Option<params::ServoFamily>) {
+        self.servo_family.store(
+            match family {
+                None => 0,
+                Some(params::ServoFamily::Xl330) => 1,
+                Some(params::ServoFamily::Hd1910) => 2,
+            },
+            Ordering::Relaxed,
+        );
     }
 
     /// The last battery reading, mapped to a percentage — or `None` if there has not been
@@ -1561,8 +1675,10 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
     // `robotd`'s control loop sets its own gain on the first tick, so this only governs the
     // ramp and the window before the daemon starts — which is exactly the window where the
     // robot is standing up unsupported.
-    if let Err(e) = io.set_gain(params.policy.gain) {
-        tracing::error!(error = %e, gain = params.policy.gain, "cannot set the position gain");
+    // The Dynamixel bus is the XL330's: `init` refuses a robot whose bus is a co-processor's.
+    let gain = params.policy.gain_resolved();
+    if let Err(e) = io.set_gain(gain) {
+        tracing::error!(error = %e, gain, "cannot set the position gain");
         return ExitCode::FAILURE;
     }
     if let Err(e) = io.interpolate_to(&DEFAULT_POSITION, duration, Duration::from_millis(20)) {
@@ -1596,6 +1712,31 @@ enum Body {
     /// The Dynamixel bus on `bus.port`, driven by this daemon: every robot without one of the
     /// above.
     Dynamixel,
+}
+
+/// How long startup waits for a co-processor's `hello` answer, which names its servo bus driver,
+/// before it calls the servo family unknown.
+const SERVO_FAMILY_HELLO_WAIT: Duration = Duration::from_millis(500);
+
+/// The servo family on the bus this loop drives (`docs/ideas/hd1910-policy.md` §4 item 5).
+///
+/// `[bus] servos` wins. Otherwise a Dynamixel bus (every backend but the co-processor) is the
+/// XL330, and a co-processor is what its hello's `bus.driver` says: Feetech is the HD-1910, the
+/// fake servos and a firmware that has not said are unknown. Ask once the link has answered —
+/// the hello comes before the first state.
+fn servo_family_of(
+    bus: &params::Bus,
+    coproc: Option<&duck_control::coproc::CoprocStatus>,
+) -> Option<params::ServoFamily> {
+    params::ServoFamily::detect(
+        bus.servos_override(),
+        coproc.map(|c| {
+            c.hello
+                .as_ref()
+                .and_then(|h| h.bus.as_ref())
+                .and_then(|b| b.driver.as_deref())
+        }),
+    )
 }
 
 /// Which body to drive. `--fake` and `--sim` win over everything — they are how a laptop runs
@@ -1653,8 +1794,65 @@ impl CoprocSample {
         let mut health = self.health.clone();
         let since = self.at.elapsed().as_millis() as u64;
         health.counters_age_ms = health.counters_age_ms.map(|age| age.saturating_add(since));
+        health.torque_read_age_ms = health
+            .torque_read_age_ms
+            .map(|age| age.saturating_add(since));
         health
     }
+}
+
+/// How old the servos' torque read-back may be and still count as evidence when `robot.enable`
+/// is asked to start walking (`docs/design/coproc.md` §7). The firmware sends it about once a
+/// second while the bus is healthy, so three seconds is a few missed reports; older than that the
+/// link is down or the firmware stopped sending, and a stale mask says nothing about now. Older
+/// reads as unknown, and unknown never refuses.
+const TORQUE_READ_MAX_AGE_MS: u64 = 3_000;
+
+/// Why the servos' read-back torque forbids starting to walk, or `None` to let it start.
+///
+/// Refuses only on a claim that is present and wrong: a read-back that is fresh, a latch that says
+/// the robot is torqued, and a present joint the servos say is not holding torque. No co-processor
+/// (Dynamixel bus), no read-back (firmware before 0.18, or not every joint re-read since the last
+/// write), an old one, or a latch that says limp (a robot about to be brought up from limp reads
+/// zero, which is the truth) are all unknown or fine, not evidence.
+fn torque_read_refusal(health: Option<&proto::CoprocHealth>) -> Option<String> {
+    let health = health?;
+    let mask = health.torque_read?;
+    if health.torque_read_age_ms? > TORQUE_READ_MAX_AGE_MS {
+        return None;
+    }
+    // The latch is not on the wire, but it follows from the mask and whether they agree (a mask
+    // with any joint on reads as on): agreeing means latch == (mask != 0).
+    let latch = if health.torque_read_agrees? {
+        mask != 0
+    } else {
+        mask == 0
+    };
+    if !latch {
+        return None;
+    }
+    // The present joints when the firmware says (0.16+); else all the read-back can show is that
+    // none of them hold torque.
+    let missing = match health.bus.as_ref().and_then(|b| b.present) {
+        Some(present) => present & !mask,
+        None if mask == 0 => (1u32 << proto::JOINT_NAMES.len()) - 1,
+        None => 0,
+    };
+    if missing == 0 {
+        return None;
+    }
+    let names: Vec<&str> = proto::JOINT_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| missing & (1 << i) != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    Some(format!(
+        "not starting to walk: the servos report no torque on {} (read-back mask {mask:#06x}) \
+         while the robot is meant to be torqued — run `robotctl health`, check the servo supply, \
+         then `robotctl robot init` again",
+        names.join(", ")
+    ))
 }
 
 /// The co-processor backend's status in the wire's vocabulary. Field for field: the backend
@@ -1714,6 +1912,14 @@ fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHe
             refused: b.refused,
             stale: b.stale,
             present: b.present.or(present),
+            ctl_reads: b.ctl_reads,
+            ctl_replies: b.ctl_replies,
+            ctl_known: b.ctl_known,
+            torque_read: b.torque_read,
+            ctl_mismatch: b.ctl_mismatch,
+            kp_read: b.kp_read,
+            kd_read: b.kd_read,
+            limit_read: b.limit_read,
         }),
         imu: imu.map(|m| proto::CoprocImuCounters {
             driver: m.driver.clone(),
@@ -1727,6 +1933,14 @@ fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHe
             restarts: m.restarts,
             saturated: m.saturated,
         }),
+        // The newest `slow`'s read-back, with its age (moved on in `CoprocSample::now`): reported,
+        // never judged.
+        torque_read: status.torque_read,
+        torque_read_age_ms: status
+            .torque_read
+            .and(status.torque_read_age)
+            .map(|age| age.as_millis() as u64),
+        torque_read_agrees: status.torque_read_agrees(),
         // Live, unlike the counters above: sampled with the rest of the slow sensors, once a
         // second, so at most that much behind when health is asked.
         ages: status.ages.as_ref().map(|a| {
@@ -2568,8 +2782,10 @@ fn candidate_params(
         intents::PolicyChange::Reload => match params::Params::load(params_path, false) {
             Ok(fresh) => {
                 let mode = candidate.mode;
+                let servos = candidate.bus_servos;
                 candidate = fresh.policy;
                 candidate.mode = mode;
+                candidate.bus_servos = servos;
                 // A file may name a skill this board cannot load; the same check startup runs
                 // drops it and reports degraded rather than failing.
                 drop_unloadable_overrides(&mut candidate, slot_errors);
@@ -2797,6 +3013,41 @@ async fn control_loop<T: RobotIo>(
         return;
     };
 
+    // The servo family on the bus, now that a co-processor has answered its hello. It picks the
+    // `gain` and `action_scale` presets, so the policy resolves again with it before anything is
+    // built, and `robot.loadPolicy` checks manifests against it.
+    {
+        // A co-processor's hello answer is read by its own thread and may trail the first state
+        // by a moment, so wait a little for it; the override needs no answer.
+        let deadline = Instant::now() + SERVO_FAMILY_HELLO_WAIT;
+        while params.bus.servos_override().is_none()
+            && safety
+                .coproc_status()
+                .is_some_and(|status| status.hello.is_none())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let family = servo_family_of(&params.bus, safety.coproc_status().as_ref());
+        state.set_servo_family(family);
+        match family {
+            Some(family) => tracing::info!(servos = family.as_str(), "servo family on the bus"),
+            None => tracing::info!(
+                "servo family on the bus is unknown (fake servos, or a firmware that did not \
+                 say); policies are accepted whatever their manifest says"
+            ),
+        }
+        policy_params.bus_servos = family;
+        apply_servo_gate(&mut policy_params, &mut slot_errors, family);
+        policy_cfg = policy_params.resolved();
+        state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
+        state.policy_slots.store(Arc::new(slot_report(
+            &policy_params,
+            &policy_cfg,
+            &slot_errors,
+        )));
+    }
+
     // A robot powered on sitting comes up the same way as one whose torque was cut: the first
     // Start ramps it slowly to the home pose and holds, the second hands it to the policy. It
     // used to rise through the sitstand network instead, which made the first Start a torque-on
@@ -2926,6 +3177,10 @@ async fn control_loop<T: RobotIo>(
     // What the previous tick commanded, which is where the rest ramp starts.
     let mut last_targets = DEFAULT_POSITION;
     let mut powered_off = false;
+    // Set when the operator took over a robot that a suppressed battery-empty power-off had left
+    // limp: the empty check stays quiet until the reading has risen past
+    // `BATTERY_EMPTY_REARM_HYSTERESIS_V` above the floor.
+    let mut battery_empty_acked = false;
     let mut warned_imu_warming = false;
 
     // Limp-fall (`[safety] limp_fall`): the predictor that sees a fall start, and where the
@@ -3045,10 +3300,19 @@ async fn control_loop<T: RobotIo>(
     // Autonomous soccer, the laser's sibling: likewise one sleeping thread until it is switched
     // on, and `[soccer]` re-read live while it is.
     let mut soccer = soccer::Soccer::spawn(params.soccer.clone(), params_path.clone());
+    // Following a duck or a person, the laser's sibling again: one sleeping thread until `[follow]`
+    // is on, and `[follow]` re-read live while it is — `enabled` included.
+    let mut follow = follow::Follow::spawn(params.follow.clone(), params_path.clone());
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
     let mut chorale_head = [0.0f64; 4];
+    // The mouth command a mouth-family policy observes, radians from home: the one source of the
+    // mouth's target, whichever of the theremin, the chorale, a client or the idle yawn set it,
+    // made at the end of a tick and read by the next (20 ms stale, like the chorale's head sway).
+    // A legacy policy is driven around it, the old way; only who applies it changes with the
+    // family, so a swap between the two does not move what the mouth was asked for.
+    let mut mouth_command = PolicyCommand::default().mouth;
     // The emotion being played, if any — see `emotion`.
     let mut playing: Option<emotion::Playing> = None;
     // The robot looking around while nothing is happening — see `idle_head`. Seeded from the
@@ -3304,6 +3568,45 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        // Following, after the laser and soccer and sharing the robot the same way: each half only
+        // when nobody else is asking for it. The two before it count as somebody — they leave a
+        // fresh, non-zero command — so the follower never drives against them. While the robot is
+        // not walking, the twist goes nowhere and following is the head alone.
+        let mut follow_state = None;
+        if let Some(sample) = sensors.as_ref() {
+            let pose = laser::Pose {
+                head: mapping::head_joints_of(&sample.positions),
+                imu: sample.imu.quat,
+                odom: odometry.position(),
+                yaw: odometry.yaw(),
+            };
+            if let Some(drive) = follow.tick(&pose, snapshot.command.head[0], tick_start) {
+                let mut block = drive.state;
+                let client_twist = snapshot.twist_age
+                    < Duration::from_millis(params.safety.deadman_ms)
+                    && snapshot.command.twist.iter().any(|v| *v != 0.0);
+                let client_head = snapshot.head_age < LASER_CLIENT_HEAD
+                    && snapshot.command.head.iter().any(|v| v.abs() > 1e-3);
+                if let Some(head) = drive.head
+                    && !client_head
+                {
+                    snapshot.command.head = head;
+                    snapshot.head_age = Duration::ZERO;
+                    block.head = true;
+                }
+                if let Some(twist) = drive.twist
+                    && !client_twist
+                {
+                    snapshot.command.twist = twist;
+                    // Live for the deadman: the target is as fresh as `[follow] memory_ms`
+                    // allows, and the reader drops it the moment `mediad` goes quiet.
+                    snapshot.twist_age = Duration::ZERO;
+                    block.walk = true;
+                }
+                follow_state = Some(block);
+            }
+        }
+
         // An emotion in progress has the head, the body and the beak, and holds the robot still.
         if let Some(p) = playing.as_ref() {
             match p.frame(tick_start) {
@@ -3322,7 +3625,30 @@ async fn control_loop<T: RobotIo>(
         // Before the enable-driven bring-up below, so a `relax` that arrives in the same tick as a
         // still-set `enabled` flag wins — `request_relax` clears that flag, and reading the request
         // first means the order cannot invert.
-        match intents.take_power_request() {
+        let power_request = intents.take_power_request();
+        // A power-off that was suppressed (no `--allow-poweroff`) leaves the machine on, so the
+        // operator asking for the robot back with `robot.init` or `robot.enable` is a takeover,
+        // not a race against a poweroff: clear the shutdown and let the request through. With the
+        // flag the machine is going down, and the request is ignored below as before.
+        if powered_off
+            && !state.allow_poweroff.load(Ordering::Relaxed)
+            && (matches!(power_request, Some(intents::PowerRequest::Init)) || snapshot.enabled)
+        {
+            tracing::warn!(
+                overridden = shutdown_why,
+                "operator takeover: the suppressed power-off ({shutdown_why}) is overridden, \
+                 the robot is brought up"
+            );
+            if shutdown_why == "battery empty" {
+                battery_empty_acked = true;
+            }
+            powered_off = false;
+            shutdown_sit = None;
+            shutdown_rest = None;
+            shutdown_power_off = true;
+            state.poweroff_suppressed.store(None);
+        }
+        match power_request {
             // The power-off has been asked for and torque is off. Standing the robot up now would
             // hand the poweroff a robot mid-ramp, stiff, which is the outcome the sit exists to
             // avoid.
@@ -3809,7 +4135,13 @@ async fn control_loop<T: RobotIo>(
         // `BATTERY_EMPTY_WARMUP_SAMPLES` of readings from being believed. The final step is
         // `power_off_if_allowed`, which does nothing to the machine without `--allow-poweroff`.
         let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+        if battery_empty_acked
+            && battery_v > duck_control::model::BATTERY_EMPTY_V + BATTERY_EMPTY_REARM_HYSTERESIS_V
+        {
+            battery_empty_acked = false;
+        }
         let battery_empty = params.safety.battery_empty_shutdown
+            && !battery_empty_acked
             && state.battery_samples.load(Ordering::Relaxed) >= BATTERY_EMPTY_WARMUP_SAMPLES
             && battery_v > 0.0
             && battery_v <= duck_control::model::BATTERY_EMPTY_V;
@@ -4259,6 +4591,7 @@ async fn control_loop<T: RobotIo>(
                 roll: body_ema[1],
                 pitch: body_ema[2],
             },
+            mouth: mouth_command,
         };
 
         // Bring the robot up when someone asks it to drive and it has no torque yet.
@@ -4629,6 +4962,10 @@ async fn control_loop<T: RobotIo>(
             1.0
         };
 
+        // Whether this tick's mouth target is the policy's own output — a mouth-family network
+        // drove. Then nothing below writes the mouth servo: what wanted the mouth goes into the
+        // next tick's mouth command instead.
+        let mut policy_mouth = false;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -4686,13 +5023,16 @@ async fn control_loop<T: RobotIo>(
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
-                    Ok(step) => (
-                        step.targets,
-                        step.gain,
-                        // A scripted move is motion whatever the twist says; so is walking.
-                        step.busy || command.twist_magnitude() > 0.0,
-                        step.label,
-                    ),
+                    Ok(step) => {
+                        policy_mouth = step.drives_mouth;
+                        (
+                            step.targets,
+                            step.gain,
+                            // A scripted move is motion whatever the twist says; so is walking.
+                            step.busy || command.twist_magnitude() > 0.0,
+                            step.label,
+                        )
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "inference failed; holding");
                         (hold, policy_cfg.gain, false, "held".into())
@@ -4717,6 +5057,7 @@ async fn control_loop<T: RobotIo>(
         // mouth opening. Before the mouth is written, because while an instrument is up it
         // *is* what the mouth is doing — the intent from a client is not competing with it.
         let mut theremin_state = None;
+        let mut theremin_mouth = None;
         if let Some(instrument) = theremin.as_mut() {
             // Whether an instrument could be picked up right now, for the IPC side to
             // refuse on. Republished every tick because the sensor can go away under a
@@ -4758,12 +5099,13 @@ async fn control_loop<T: RobotIo>(
                             voice.theremin_set(theremin_hz, level, note.mouth);
                         }
                     }
-                    // Whatever the policy is doing, unlike the mouth *intent* below. The
-                    // mouth is not part of any policy, and a duck playing a theremin while
-                    // sitting — which is how anyone will first try this — has to be able to
-                    // open its beak: gating on `driving` made the visible half of the whole
-                    // gesture silently absent on a sitting robot.
-                    if snapshot.enabled && bringup == Bringup::Ready {
+                    // Whatever the policy is doing, unlike the mouth *intent* below. A legacy
+                    // policy has no mouth, and a duck playing a theremin while sitting — which
+                    // is how anyone will first try this — has to be able to open its beak:
+                    // gating on `driving` made the visible half of the whole gesture silently
+                    // absent on a sitting robot. A mouth-family policy opens it from the command.
+                    theremin_mouth = Some(note.mouth);
+                    if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                         targets[duck_control::model::MOUTH_INDEX] =
                             duck_control::model::mouth_target(note.mouth);
                     }
@@ -4863,7 +5205,7 @@ async fn control_loop<T: RobotIo>(
                 for (offset, target) in chorale_head.iter_mut().zip(head_target) {
                     *offset += (target - *offset) * alpha;
                 }
-                if snapshot.enabled && bringup == Bringup::Ready {
+                if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                     targets[duck_control::model::MOUTH_INDEX] =
                         duck_control::model::mouth_target(chorale_mouth);
                 }
@@ -4886,15 +5228,20 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        // The mouth is not part of any policy; the intent, and the idle yawn, are what move it.
-        // Only while driving — a held or homing robot keeps whatever its hold pose says, so
-        // a restart cannot snap a mouth.
-        // An idle yawn opens it further than a client asked, never less: the yawn only runs
-        // while nothing asks the robot to move, and a client holding the beak open keeps it so.
-        if driving && theremin_state.is_none() && chorale_state.is_none() {
-            targets[duck_control::model::MOUTH_INDEX] =
-                duck_control::model::mouth_target(snapshot.mouth.max(idle.mouth));
+        // Under a legacy policy the intent, and the idle yawn, are what move the mouth. Only
+        // while driving — a held or homing robot keeps whatever its hold pose says, so a restart
+        // cannot snap a mouth. An idle yawn opens it further than a client asked, never less: the
+        // yawn only runs while nothing asks the robot to move, and a client holding the beak open
+        // keeps it so. Under a mouth-family policy the same opening is the next mouth command.
+        let open = snapshot.mouth.max(idle.mouth);
+        if driving && theremin_state.is_none() && chorale_state.is_none() && !policy_mouth {
+            targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(open);
         }
+        mouth_command = duck_control::model::mouth_command(mouth_wanted(
+            theremin_mouth,
+            chorale_state.is_some().then_some(chorale_mouth),
+            open,
+        ));
 
         // The next feature row pairs its reading with this command.
         if let Some(watch) = pickup_watch.as_mut() {
@@ -4999,6 +5346,7 @@ async fn control_loop<T: RobotIo>(
                 theremin: theremin_state.clone(),
                 laser: laser_state.clone(),
                 soccer: soccer_state.clone(),
+                follow: follow_state.clone(),
                 autonomous: intents.autonomous(),
                 chorale: chorale_state.clone(),
                 t_ns: sensors_read_ns,
@@ -6195,6 +6543,28 @@ fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::Inte
     }
 }
 
+/// The refusal for a policy whose manifest says `robot.servos` is not the family on this bus, or
+/// `None` to go ahead. An unknown family accepts, and says so.
+fn servos_refusal(path: &std::path::Path, bus: Option<params::ServoFamily>) -> Option<String> {
+    let claim = params::manifest_servos(path);
+    if let Some(why) = params::servos_conflict(claim.as_deref(), bus) {
+        return Some(format!(
+            "{} will not run on this robot: {why}",
+            path.display()
+        ));
+    }
+    if bus.is_none()
+        && let Some(claim) = claim
+    {
+        tracing::info!(
+            path = %path.display(),
+            claim,
+            "this policy names its servos, and this robot's bus family is unknown: accepted"
+        );
+    }
+    None
+}
+
 fn load_policy_request(
     p: &proto::LoadPolicyParams,
     state: &RobotState,
@@ -6266,6 +6636,12 @@ fn load_policy_request(
                     "{} is not an absolute path",
                     path.display()
                 ));
+            }
+            // The manifest beside it, when there is one, against the servos on this bus: a
+            // policy trained for the other family must not drive them. Before the network is
+            // opened, which is the dear check and says nothing about the actuator.
+            if let Some(why) = servos_refusal(&path, state.servo_family()) {
+                return proto::IntentResult::refused(why);
             }
             if let Err(e) = duck_control::policy::validate(&path) {
                 return proto::IntentResult::refused(e.to_string());
@@ -6470,6 +6846,14 @@ fn dispatch(
                 proto::IntentResult::refused(reason)
             } else if queue_skill(state, intents, &p.skill) {
                 proto::IntentResult::accepted()
+            } else if let Some((_, why)) = state
+                .policies
+                .load()
+                .refused
+                .iter()
+                .find(|(name, _)| *name == p.skill)
+            {
+                proto::IntentResult::refused(why.clone())
             } else {
                 let known = do_names(&state.policies.load(), &state.emotions);
                 proto::IntentResult::refused(if known.is_empty() {
@@ -6865,7 +7249,16 @@ fn dispatch(
             // Never refused for being down. Start on a robot lying on the floor is exactly
             // how someone asks it to stand back up, and it brings the robot up and hands it
             // to the standing policy like any other enable.
-            let result = {
+            // Starting to walk is refused when the servos' own read-back says a joint is not
+            // holding the torque the robot is meant to have. Turning off is never refused, and
+            // neither is an enable on a robot already walking: if the read-back starts to
+            // disagree mid-walk the board's warning is logged and nothing else acts on it yet.
+            let refusal = (on && !intents.enabled())
+                .then(|| torque_read_refusal(state.coproc.load_full().map(|s| s.now()).as_ref()))
+                .flatten();
+            let result = if let Some(reason) = refusal {
+                proto::IntentResult::refused(reason)
+            } else {
                 intents.set_enabled(on);
                 // No init here: stopping is what returns the robot to its home pose (the
                 // loop commands it directly on the disable — the prototype's "returning
@@ -8544,6 +8937,42 @@ mod tests {
         assert!(ack.skills.contains(&"yes".to_owned()), "{:?}", ack.skills);
     }
 
+    /// **The mouth command a mouth-family policy sees.** Nobody asking — every pad with its
+    /// triggers let go — is closed, −5°, as a legacy mouth is: the squeeze is by design. A
+    /// client's opening or the yawn is its servo angle; a chorale and a theremin that are up own
+    /// the mouth over both, even shut. And the answer
+    /// takes no family: it is the one source both families' mouths come from, so a swap between
+    /// them changes who applies it and nothing else.
+    #[test]
+    fn the_mouth_command_comes_from_the_same_sources_as_the_legacy_mouth() {
+        use duck_control::model::{MOUTH_CLOSED, MOUTH_OPEN, mouth_command, mouth_target};
+        assert_eq!(mouth_wanted(None, None, 0.0), mouth_target(0.0));
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 0.0)),
+            MOUTH_CLOSED,
+            "closed, not home"
+        );
+        assert_eq!(mouth_wanted(None, None, 0.5), mouth_target(0.5));
+        assert_eq!(mouth_command(mouth_wanted(None, None, 1.0)), MOUTH_OPEN);
+        assert_eq!(
+            mouth_command(mouth_wanted(None, None, 9.0)),
+            MOUTH_OPEN,
+            "clamped"
+        );
+        // The chorale, then the theremin, then the client — the chorale's write to a legacy
+        // policy's mouth lands last — and owning it closed is still owning it.
+        assert_eq!(mouth_wanted(Some(0.2), Some(0.9), 1.0), mouth_target(0.9));
+        assert_eq!(mouth_wanted(Some(0.2), None, 1.0), mouth_target(0.2));
+        assert_eq!(
+            mouth_command(mouth_wanted(Some(0.0), None, 1.0)),
+            MOUTH_CLOSED
+        );
+        assert_eq!(
+            mouth_command(mouth_wanted(None, Some(0.0), 0.0)),
+            MOUTH_CLOSED
+        );
+    }
+
     /// The pose and mouth intents land in their slots like move and head do — including via
     /// the notification path, which is how they actually arrive at 50 Hz.
     #[test]
@@ -8893,6 +9322,219 @@ mod tests {
         );
     }
 
+    /// The servos' read-back torque and the bus' `ctl_*` members are carried as the board sent
+    /// them; a disagreement with the latch is said, an unknown one is not, and the age moves on.
+    #[test]
+    fn coproc_health_carries_the_torque_read_back() {
+        use duck_control::coproc::{BoardCounters, BusCounters, CoprocStatus};
+        let mut status = CoprocStatus {
+            connected: true,
+            links: 1,
+            stats: Some(BoardCounters {
+                bus: Some(BusCounters {
+                    ctl_reads: Some(900),
+                    ctl_replies: Some(897),
+                    ctl_known: Some(0x1000),
+                    torque_read: Some(0x1000),
+                    ctl_mismatch: Some(0),
+                    kp_read: Some(32),
+                    kd_read: Some(24),
+                    limit_read: Some(1000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            stats_age: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
+        let none = coproc_health(&status);
+        assert_eq!(
+            (
+                none.torque_read,
+                none.torque_read_age_ms,
+                none.torque_read_agrees
+            ),
+            (None, None, None),
+            "unknown, not off"
+        );
+        let bus = none.bus.unwrap();
+        assert_eq!((bus.ctl_reads, bus.ctl_replies), (Some(900), Some(897)));
+        assert_eq!(
+            (bus.ctl_known, bus.torque_read, bus.ctl_mismatch),
+            (Some(0x1000), Some(0x1000), Some(0))
+        );
+        assert_eq!(
+            (bus.kp_read, bus.kd_read, bus.limit_read),
+            (Some(32), Some(24), Some(1000))
+        );
+
+        // Read back as on while the latch says on: agrees; the age is the sample's, moved on by
+        // `CoprocSample::now`.
+        status.torque_read = Some(0x1000);
+        status.torque_read_age = Some(Duration::from_millis(300));
+        status.torque = Some(true);
+        let sample = CoprocSample {
+            health: coproc_health(&status),
+            at: Instant::now() - Duration::from_millis(200),
+        };
+        let health = sample.now();
+        assert_eq!(health.torque_read, Some(0x1000));
+        assert_eq!(health.torque_read_agrees, Some(true));
+        assert!(health.torque_read_age_ms.unwrap() >= 500);
+        // Off in every servo while the latch says on: disagrees, and is still only reported.
+        status.torque_read = Some(0);
+        let health = coproc_health(&status);
+        assert_eq!(health.torque_read, Some(0));
+        assert_eq!(health.torque_read_agrees, Some(false));
+        assert!(health.concerns().is_empty());
+        // The latch not known: nothing to compare with.
+        status.torque = None;
+        assert_eq!(coproc_health(&status).torque_read_agrees, None);
+    }
+
+    /// Ask `robot.enable` on, as the pad's Start or `autod` does, with the co-processor sample the
+    /// loop would have published.
+    fn enable_with_read_back(
+        mask: Option<u32>,
+        latch: Option<bool>,
+        age: Duration,
+        present: Option<u32>,
+    ) -> (proto::IntentResult, bool) {
+        use duck_control::coproc::{BoardCounters, BusCounters, CoprocStatus};
+        let s = state();
+        let intents = Intents::new();
+        let status = CoprocStatus {
+            connected: true,
+            links: 1,
+            stats: Some(BoardCounters {
+                bus: Some(BusCounters {
+                    present,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            stats_age: Some(Duration::from_secs(1)),
+            torque_read: mask,
+            torque_read_age: mask.map(|_| age),
+            torque: latch,
+            ..Default::default()
+        };
+        s.coproc.store(Some(Arc::new(CoprocSample::of(&status))));
+        let result: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotEnable(proto::EnableParams {
+                on: true,
+                toggle: false,
+            }),
+        )
+        .result_as()
+        .expect("robot.enable answers with an IntentResult");
+        (result, intents.enabled())
+    }
+
+    /// A fresh read-back that says a present joint holds no torque while the latch says the robot
+    /// is torqued refuses the start, naming the joints and what to do; the intent stays off.
+    #[test]
+    fn enable_is_refused_when_the_servos_read_back_disagrees() {
+        let fresh = Duration::from_millis(300);
+        // Every servo off while the latch is on.
+        let (result, enabled) = enable_with_read_back(Some(0), Some(true), fresh, Some(0x7fff));
+        assert!(!result.accepted);
+        assert!(!enabled, "the policy must not be started");
+        let reason = result.reason.unwrap();
+        for part in [
+            "left_hip_yaw",
+            "0x0000",
+            "robotctl health",
+            "servo supply",
+            "robotctl robot init",
+        ] {
+            assert!(reason.contains(part), "{part:?} missing from {reason:?}");
+        }
+        // One present joint off, the rest on: the mask still says "on" overall, and the joint is
+        // named alone.
+        let (result, enabled) =
+            enable_with_read_back(Some(0b0111), Some(true), fresh, Some(0b1111));
+        assert!(!result.accepted && !enabled);
+        let reason = result.reason.unwrap();
+        assert!(reason.contains(proto::JOINT_NAMES[3]), "{reason}");
+        assert!(!reason.contains(proto::JOINT_NAMES[2]), "{reason}");
+        // Firmware that does not say which joints are present: all-off is still plain.
+        let (result, _) = enable_with_read_back(Some(0), Some(true), fresh, None);
+        assert!(!result.accepted);
+    }
+
+    /// Agreeing, absent, stale and limp read-backs all let the start through: only a claim that is
+    /// present and wrong refuses.
+    #[test]
+    fn enable_is_allowed_unless_the_read_back_is_present_fresh_and_wrong() {
+        let fresh = Duration::from_millis(300);
+        let present = Some(0b1111);
+        let allowed = |case: (Option<u32>, Option<bool>, Duration, Option<u32>)| {
+            let (result, enabled) = enable_with_read_back(case.0, case.1, case.2, case.3);
+            assert!(result.accepted, "{case:?}: {:?}", result.reason);
+            assert!(enabled, "{case:?}");
+        };
+        // Agrees.
+        allowed((Some(0b1111), Some(true), fresh, present));
+        // Absent: the firmware sends none, or has not re-read every joint.
+        allowed((None, Some(true), fresh, present));
+        // The latch unknown: nothing to compare with.
+        allowed((Some(0), None, fresh, present));
+        // Stale: a disagreement older than the bound is unknown.
+        allowed((
+            Some(0),
+            Some(true),
+            Duration::from_millis(TORQUE_READ_MAX_AGE_MS + 1),
+            present,
+        ));
+        // Limp and reading limp: enable is how a robot is brought up from there.
+        allowed((Some(0), Some(false), fresh, present));
+        // Not walking-relevant: a joint that is not present is not missed.
+        allowed((Some(0b0111), Some(true), fresh, Some(0b0111)));
+    }
+
+    /// No co-processor (Dynamixel bus): nothing published, nothing judged; and turning the policy
+    /// off or enabling a robot already walking is never refused.
+    #[test]
+    fn enable_is_unchanged_without_a_coprocessor_and_off_is_never_refused() {
+        let s = state();
+        let intents = Intents::new();
+        assert!(s.coproc.load_full().is_none());
+        let enable = |intents: &Intents, on| -> proto::IntentResult {
+            dispatch(
+                &s,
+                intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotEnable(proto::EnableParams { on, toggle: false }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        assert!(enable(&intents, true).accepted);
+        assert!(intents.enabled());
+
+        // Already walking, and the read-back now disagrees: not acted on.
+        use duck_control::coproc::CoprocStatus;
+        let status = CoprocStatus {
+            torque_read: Some(0),
+            torque_read_age: Some(Duration::ZERO),
+            torque: Some(true),
+            ..Default::default()
+        };
+        s.coproc.store(Some(Arc::new(CoprocSample::of(&status))));
+        assert!(enable(&intents, true).accepted, "mid-walk is not acted on");
+        assert!(intents.enabled());
+        assert!(enable(&intents, false).accepted, "off is never refused");
+        assert!(!intents.enabled());
+        assert!(
+            !enable(&intents, true).accepted,
+            "but a start from stopped is"
+        );
+    }
+
     /// `robot.rest` on a robot that cannot sit (no policy driving) is what is left of a rest: a
     /// servo reboot, every servo, here and now — and no power-off. The sit-first path needs a
     /// policy and therefore ONNX Runtime, so it is exercised on a board rather than here.
@@ -9005,6 +9647,142 @@ mod tests {
             writes, 1,
             "one write: the cut. Anything more powered the joints again"
         );
+    }
+
+    /// Waits (in the paused clock) until `robot.health` reports a suppressed power-off, or the
+    /// deadline passes; returns what it reports.
+    async fn wait_poweroff_suppressed(s: &RobotState) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.health().poweroff_suppressed.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.health().poweroff_suppressed.as_deref().map(str::to_owned)
+    }
+
+    /// A state whose empty pack has already been believed: 5 V, warm-up done, no
+    /// `--allow-poweroff`.
+    fn bench_state_on_5v() -> Arc<RobotState> {
+        let s = fresh_state();
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        s.battery_samples
+            .store(BATTERY_EMPTY_WARMUP_SAMPLES, Ordering::Relaxed);
+        s
+    }
+
+    /// **Without `--allow-poweroff`, `robot.init` takes a suppressed power-off back.** The bench
+    /// report: a 5 V supply reads as an empty pack, the robot goes limp, and `robot.init` was
+    /// ignored for good because `powered_off` was never cleared. The takeover stands it up and
+    /// the empty check stays quiet while the reading stays low.
+    #[tokio::test(start_paused = true)]
+    async fn init_overrides_a_suppressed_battery_empty_shutdown_and_it_stays_quiet() {
+        let s = bench_state_on_5v();
+        let intents = Arc::new(Intents::new());
+        let (handle, powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("battery empty")
+        );
+        intents.request_init();
+        tick_more(&s, 5).await;
+        assert_eq!(
+            s.health().poweroff_suppressed,
+            None,
+            "the takeover clears the report"
+        );
+        // Plenty of ticks at the same low voltage: no second shutdown.
+        tick_more(&s, 200).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert!(!powered.load(Ordering::Relaxed));
+        assert_eq!(rx.recv().unwrap(), Some(true), "torque is on after init");
+    }
+
+    /// The acknowledgement is not forever: once the reading has recovered past the hysteresis, a
+    /// later drop is a new empty pack and shuts the robot down again.
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_past_the_hysteresis_rearms_the_battery_empty_check() {
+        let s = bench_state_on_5v();
+        let intents = Arc::new(Intents::new());
+        let (handle, _powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert!(wait_poweroff_suppressed(&s).await.is_some());
+        intents.request_init();
+        tick_more(&s, 20).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+
+        // Inside the hysteresis band: still acknowledged.
+        let band = duck_control::model::BATTERY_EMPTY_V + BATTERY_EMPTY_REARM_HYSTERESIS_V / 2.0;
+        s.battery_v.store(band.to_bits(), Ordering::Relaxed);
+        tick_more(&s, 10).await;
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        tick_more(&s, 50).await;
+        assert_eq!(
+            s.health().poweroff_suppressed,
+            None,
+            "a dip back from inside the band is not a new drop"
+        );
+
+        // Recovered clear of it, then a genuine drop.
+        let recovered =
+            duck_control::model::BATTERY_EMPTY_V + BATTERY_EMPTY_REARM_HYSTERESIS_V + 0.1;
+        s.battery_v.store(recovered.to_bits(), Ordering::Relaxed);
+        tick_more(&s, 10).await;
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("battery empty")
+        );
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        assert_eq!(rx.recv().unwrap(), Some(false));
+    }
+
+    /// `robot.enable` on a robot left limp by a suppressed power-off is the same takeover: it
+    /// was the same trap, the bring-up being guarded on `powered_off`.
+    #[tokio::test(start_paused = true)]
+    async fn enable_overrides_a_suppressed_shutdown_too() {
+        let s = fresh_state();
+        let intents = Arc::new(Intents::new());
+        intents.request_shutdown();
+        let (handle, _powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("robot.shutdown")
+        );
+        intents.set_enabled(true);
+        tick_more(&s, 5).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        // No controller in this harness, so nothing stood the robot up; the state is cleared.
+        assert_eq!(rx.recv().unwrap(), Some(false));
+    }
+
+    /// An explicit `robot.shutdown` after a takeover still shuts the robot down, battery
+    /// acknowledgement or not.
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_shutdown_after_an_override_still_shuts_down() {
+        let s = bench_state_on_5v();
+        let intents = Arc::new(Intents::new());
+        let (handle, _powered, rx) = spawn_power_loop(&s, &intents);
+
+        assert!(wait_poweroff_suppressed(&s).await.is_some());
+        intents.request_init();
+        tick_more(&s, 20).await;
+        assert_eq!(s.health().poweroff_suppressed, None);
+
+        intents.request_shutdown();
+        assert_eq!(
+            wait_poweroff_suppressed(&s).await.as_deref(),
+            Some("robot.shutdown")
+        );
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        assert_eq!(rx.recv().unwrap(), Some(false));
     }
 
     /// Run the loop on a `FakeIo` until the first battery sample lands, and a few ticks more;
@@ -10496,6 +11274,133 @@ mod tests {
         coproc.join().unwrap();
     }
 
+    /// The servo family of the bus: Dynamixel (no co-processor) is the XL330, a co-processor whose
+    /// hello names a Feetech driver is the HD-1910, fake servos and a silent hello are unknown,
+    /// and `[bus] servos` wins over all of it.
+    #[test]
+    fn the_servo_family_follows_the_bus() {
+        use duck_control::coproc::{BusCounters, CoprocStatus, HelloReport};
+        use params::ServoFamily::{Hd1910, Xl330};
+        let hello = |driver: Option<&str>| CoprocStatus {
+            hello: Some(HelloReport {
+                bus: driver.map(|d| BusCounters {
+                    driver: Some(d.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bus = params::Bus::default();
+        assert_eq!(servo_family_of(&bus, None), Some(Xl330), "Dynamixel");
+        assert_eq!(
+            servo_family_of(&bus, Some(&hello(Some("feetech read-only")))),
+            Some(Hd1910)
+        );
+        assert_eq!(
+            servo_family_of(&bus, Some(&hello(Some("fake")))),
+            None,
+            "fake servos"
+        );
+        assert_eq!(
+            servo_family_of(&bus, Some(&hello(None))),
+            None,
+            "no bus object"
+        );
+        assert_eq!(
+            servo_family_of(&bus, Some(&CoprocStatus::default())),
+            None,
+            "no hello yet"
+        );
+        let forced = params::Bus {
+            servos: "HD1910".into(),
+            ..Default::default()
+        };
+        assert_eq!(servo_family_of(&forced, None), Some(Hd1910));
+        assert_eq!(
+            servo_family_of(&forced, Some(&hello(Some("fake")))),
+            Some(Hd1910)
+        );
+    }
+
+    /// The gate at load: a manifest beside the policy that names the other family refuses, naming
+    /// both; absent, a matching one and an unknown bus family all go ahead.
+    #[test]
+    fn a_policy_for_the_other_servos_is_refused_at_load() {
+        use params::ServoFamily::{Hd1910, Xl330};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let onnx = dir.path().join("policy.onnx");
+        let say = |servos: Option<&str>| {
+            let manifest = match servos {
+                Some(s) => format!(r#"{{"robot":{{"model":"microduck","servos":"{s}"}}}}"#),
+                None => r#"{"robot":{"model":"microduck"}}"#.to_owned(),
+            };
+            std::fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        };
+
+        say(Some("hd1910"));
+        let why = servos_refusal(&onnx, Some(Xl330)).expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        say(Some("XL330"));
+        let why = servos_refusal(&onnx, Some(Hd1910)).expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+
+        say(None);
+        assert_eq!(servos_refusal(&onnx, Some(Xl330)), None, "absent");
+        say(Some("xl330"));
+        assert_eq!(servos_refusal(&onnx, Some(Xl330)), None, "matching");
+        say(Some("hd1910"));
+        assert_eq!(servos_refusal(&onnx, None), None, "unknown bus family");
+        assert_eq!(
+            servos_refusal(&dir.path().join("none/other.onnx"), Some(Xl330)),
+            None,
+            "no manifest"
+        );
+    }
+
+    /// The same refusal through `robot.loadPolicy`, before the file is even opened.
+    #[test]
+    fn robot_load_policy_refuses_a_manifest_for_the_other_servos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"robot":{"servos":"hd1910"}}"#,
+        )
+        .unwrap();
+        let onnx = dir.path().join("policy.onnx");
+        let s = RobotState::new(
+            &Params::default(),
+            &dir.path().join("robotd.toml"),
+            false,
+            false,
+        );
+        s.set_servo_family(Some(params::ServoFamily::Xl330));
+        let intents = Arc::new(Intents::new());
+        let ask = || -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                    slot: Some("walk".into()),
+                    path: Some(onnx.display().to_string()),
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let refused = ask();
+        assert!(!refused.accepted);
+        let why = refused.reason.unwrap();
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert!(intents.take_policy_change().is_none());
+
+        // Unknown family: the gate lets it by, so what refuses is the file, which is not there.
+        s.set_servo_family(None);
+        let why = ask().reason.unwrap();
+        assert!(!why.contains("will not run"), "{why}");
+    }
+
     /// `robot.health` on a co-processor robot says what is on the other end: what it answered to
     /// `hello`, published as soon as the loop has the pose — not a second later with the first
     /// thermal sample — and its counters' age moving on with the clock, since nothing refreshes
@@ -10530,7 +11435,7 @@ mod tests {
             for seq in 1..=20 {
                 std::thread::sleep(Duration::from_millis(5));
                 let line = format!(
-                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok","age_us":{{"servo":6000,"imu":1500}}}}}}"#
+                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok","torque":true,"slow":{{"volts":7.4,"temps_c":{zeros},"torque_read":4096}},"age_us":{{"servo":6000,"imu":1500}}}}}}"#
                 ) + "\n";
                 if mcu.write_all(line.as_bytes()).is_err() {
                     break;
@@ -10546,6 +11451,11 @@ mod tests {
         .expect("adopted");
 
         let health = s.health().coproc.expect("published with the pose");
+        // Protocol 5's read-back reaches health, with its age and whether it agrees with the latch.
+        assert_eq!(health.torque_read, Some(0x1000));
+        assert_eq!(health.torque_read_agrees, Some(true));
+        assert!(health.torque_read_age_ms.is_some());
+        assert!(health.concerns().is_empty(), "reported, never judged");
         assert!(health.connected);
         assert_eq!(health.links, 1);
         assert_eq!(health.host_protocol, Some(duck_control::coproc::PROTOCOL));
@@ -12177,7 +13087,7 @@ mod tests {
         assert_eq!(reboots, vec![7], "only the named servo is rebooted");
         assert_eq!(
             last_gain,
-            Some(params.policy.gain),
+            Some(params.policy.gain_resolved()),
             "the gain is written again after the reboot"
         );
         assert!(

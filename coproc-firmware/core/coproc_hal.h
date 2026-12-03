@@ -192,6 +192,14 @@ struct ImuSample {
   // false when there is no sample (an IMU starting, restarting or failed).
   bool hasAge;
   uint32_t ageUs;
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's (frame_stages.h): for the same sample, µs from its sampling instant to
+  // its read's bus end and to its being taken and fused, on the driver's clock. `hasStages` false
+  // when the driver cannot say (the fake).
+  bool hasStages = false;
+  uint32_t busEndUs = 0;
+  uint32_t takenUs = 0;
+#endif
 };
 
 // Told of each data-ready edge of an IMU that is paced by one (coproc.md §4): the core, which

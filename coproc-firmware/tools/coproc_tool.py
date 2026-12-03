@@ -11,7 +11,9 @@
                                           `stats` request, firmware 0.16; `hello` before that)
                                           (--seconds N [--stream]: over a run, idle or under traffic;
                                           the CPU's busy share and each loop stage's, firmware 0.13;
-                                          the IMU's data-ready pacing and edges vs samples, 0.15)
+                                          the IMU's data-ready pacing and edges vs samples, 0.15;
+                                          a COPROC_DIAG_FRAME_STAGES build's `diag`: where a paced
+                                          frame's time goes, edge to queued)
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
     coproc_tool.py step --port PATH --joint N --i-am-at-the-bench
@@ -1098,6 +1100,45 @@ def drdy_report(imu: dict | None, before_imu: dict | None, link: dict | None,
     return lines
 
 
+# The diagnostic build's frame stages (COPROC_DIAG_FRAME_STAGES, coproc.md §6.6), in the order a
+# paced frame reaches them.
+DIAG_STAGES = ["notice", "imu_bus", "imu_in", "servo_in", "release", "taken", "built", "stamped", "queued"]
+DIAG_MEANING = {
+    "notice": "the loop saw the edge (servo read asked, IMU read starting)",
+    "imu_bus": "the IMU read's bus end",
+    "imu_in": "the IMU sample taken and fused",
+    "servo_in": "the servo read seen done",
+    "release": "both reads in: the frame released",
+    "taken": "readings taken: formatting starts",
+    "built": "the frame formatted, all but age_us",
+    "stamped": "`age_us` stamped (= age_us.imu)",
+    "queued": "the line queued for USB",
+}
+
+
+def diag_report(diag: dict) -> list[str]:
+    """Where paced frames' time went since the window began (the diagnostic build, coproc.md §6.6):
+    each stage's µs after the frame's data-ready edge, min / p50 / p95 / max, and its p50 step from
+    the stage before."""
+    st = diag.get("after_edge_us") if isinstance(diag.get("after_edge_us"), dict) else {}
+    lines = [f"diag {diag.get('frames', 0)} paced frames in the window, µs after the edge "
+             f"(min / p50 / p95 / max; {diag.get('bucket_us', '?')} µs buckets; +p50 step):"]
+    prev = None
+    for k in DIAG_STAGES:
+        v = st.get(k)
+        if not (isinstance(v, list) and len(v) == 4):
+            continue
+        step = f"  +{v[1] - prev}" if prev is not None and k != "servo_in" else ""
+        lines.append(f"diag   {k:<9} {v[0]:>6} / {v[1]:>6} / {v[2]:>6} / {v[3]:>6}{step:<9} {DIAG_MEANING[k]}")
+        if k != "servo_in":
+            prev = v[1]
+    w = diag.get("usb_wait_us")
+    if isinstance(w, list) and len(w) == 4:
+        lines.append(f"diag   usb_wait  {w[0]:>6} / {w[1]:>6} / {w[2]:>6} / {w[3]:>6}           "
+                     "queued -> last byte handed to USB (not after the edge; outside age_us)")
+    return lines
+
+
 def run_stats(args) -> int:
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
@@ -1166,6 +1207,11 @@ def run_stats(args) -> int:
             print(cpu_report(result["cpu"], None, 0.0)[0])
     elif args.seconds > 0:
         print("cpu: not measured (a firmware before 0.13)")
+    # The diagnostic build's frame stages: over a run, exactly the run's frames (each report starts
+    # a new window); without --seconds, those since the last report.
+    if isinstance(result.get("diag"), dict):
+        for line in diag_report(result["diag"]):
+            print(line)
     return 0
 
 

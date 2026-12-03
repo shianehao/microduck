@@ -262,7 +262,7 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.19 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.20 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
 // which 0.7 marked "bmi270" while it was the switch); "nodrdy" the BMI270 not paced by its
@@ -294,8 +294,17 @@ extern "C" {
 #else
 #define COPROC_I2C_NAME ""
 #endif
-#define COPROC_FIRMWARE \
-  "microduck-coproc/0.19 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME
+// COPROC_DIAG_FRAME_STAGES (core/coproc_config.h, default 0): the diagnostic build that stamps each
+// stage of a paced frame and reports them in `stats`' `diag` (coproc.md §6.6, README "Where a
+// frame's age goes"). Not a release build: "diag".
+#if COPROC_DIAG_FRAME_STAGES
+#define COPROC_DIAG_NAME " diag"
+#else
+#define COPROC_DIAG_NAME ""
+#endif
+#define COPROC_FIRMWARE                                                                      \
+  "microduck-coproc/0.20 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME \
+      COPROC_DIAG_NAME
 
 namespace {
 
@@ -388,6 +397,9 @@ class UsbLink : public coproc::Link {
       while (marks_ > 0 && static_cast<int32_t>(sent_ - mark_[markHead_].end) >= 0) {
         uint32_t waited = micros() - mark_[markHead_].at;
         if (waited > frameWaitMaxUs_) frameWaitMaxUs_ = waited;
+#if COPROC_DIAG_FRAME_STAGES
+        if (onFrameSent != nullptr) onFrameSent(waited);
+#endif
         markHead_ = (markHead_ + 1) % kMarks;
         --marks_;
       }
@@ -405,6 +417,11 @@ class UsbLink : public coproc::Link {
 
   uint32_t dropped() const { return dropped_; }
   uint32_t frameWaitMaxUs() const { return frameWaitMaxUs_; }
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build: each `state` line's wait, queued to its last byte handed to USB, as the
+  // core's `usb_wait` stage (set in setup(): the core is defined after the link).
+  void (*onFrameSent)(uint32_t us) = nullptr;
+#endif
 
  private:
   static constexpr size_t kPacket = 64;  // the CDC bulk endpoint's packet, full speed
@@ -1449,6 +1466,9 @@ void setup() {
   // The data-ready's capture; if it cannot be had, the driver reads on its own schedule.
   drdyPin.begin(COPROC_IMU_DRDY_PIN);
 #endif
+#endif
+#if COPROC_DIAG_FRAME_STAGES
+  link.onFrameSent = [](uint32_t us) { core.noteFrameUsbWait(us); };
 #endif
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on
   // whether one is there or not.

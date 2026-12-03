@@ -12,8 +12,10 @@
 #include "coproc_hal.h"
 #include "coproc_json.h"
 #include "cpu_meter.h"
+#include "frame_stages.h"
 #include "json_text.h"
 #include "line_framer.h"
+#include "state_text.h"
 
 namespace coproc {
 
@@ -46,7 +48,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.19";
+  const char* firmware = "microduck-coproc/0.20";
   // The longest a `stats` request waits for the slack after a frame (coproc.md §6.1) before it is
   // answered anyway: frames come every period, or at the latest every period plus the backstop,
   // so this is reached only when none is being emitted at all.
@@ -151,6 +153,14 @@ class Coproc {
   // hello answer reports it as `cpu` while it runs.
   CpuMeter& cpuMeter() { return cpu_; }
   const Arena& arena() const { return arena_; }
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's account of paced frames (frame_stages.h), reported as hello's and
+  // `stats`' `diag` and restarted by each report.
+  const FrameStages& frameStages() const { return stages_; }
+  // A `state` line's time from queued to its last byte handed to the link's transport, measured by
+  // the sketch (UsbLink); counted as the `usb_wait` stage.
+  void noteFrameUsbWait(uint32_t us) { stages_.add(FrameStages::UsbWait, us); }
+#endif
 
  private:
   // The IMU's data-ready edges, delivered here (coproc.md §4).
@@ -197,11 +207,12 @@ class Coproc {
   void sendError(uint64_t id, int code, const char* message);
   // Writes the document as one line, or nothing and counts `out_overflow`. True if it was written.
   bool sendDoc(ArduinoJson::JsonDocument& doc);
-  // A `state` document, written as sendDoc writes, with `age_us` (§3.3.1) added after the
-  // formatting — a frame's costliest part — so the ages are as of the line going to the link.
-  // `busUs` and `imuUs` are the core's clock when each reading was taken.
-  bool sendState(ArduinoJson::JsonDocument& doc, const JointSample& js, uint32_t busUs,
-                 const ImuSample& is, uint32_t imuUs);
+  // A `state` line (state_text.h), written whole or not at all as sendDoc writes, with `age_us`
+  // (§3.3.1) stamped once everything else is formatted, so the ages are as of the line going to
+  // the link. `busUs` and `imuUs` are the core's clock when each reading was taken; `slow` is null
+  // in a frame without the once-a-second readings. True if the line was written.
+  bool sendState(const JointSample& js, uint32_t busUs, const ImuSample& is, uint32_t imuUs,
+                 const SlowSample* slow);
 
   Bus& bus_;
   Imu& imu_;
@@ -247,6 +258,16 @@ class Coproc {
   uint32_t frameToken_ = 0;
   uint32_t frameAtUs_ = 0;
   uint32_t nextSlowMs_ = 0;
+#if COPROC_DIAG_FRAME_STAGES
+  // The frame being emitted, stage by stage, on clock_.nowUs(): recorded once it is queued.
+  void noteStages(const ImuSample& is, uint32_t imuUs);
+  FrameStages stages_;
+  bool diagPaced_ = false;     // streamState is emitting a paced frame
+  bool diagServoIn_ = false;   // the frame's servo read has been seen done, at diagServoInUs_
+  bool diagReported_ = false;  // a full answer carried `diag`: restart the window once it is out
+  uint32_t diagServoInUs_ = 0, diagReleaseUs_ = 0, diagBuiltUs_ = 0, diagStampedUs_ = 0,
+           diagQueuedUs_ = 0;
+#endif
   Counters counters_;
   LinkStats linkStats_;
   CpuMeter cpu_;

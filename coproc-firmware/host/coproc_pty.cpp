@@ -40,6 +40,13 @@
 #include "sim_twim.h"
 #include "twim_port.h"
 
+// The diagnostic build of the frame's stages (coproc_pty_diag) says so, as the board's does.
+#if COPROC_DIAG_FRAME_STAGES
+#define PTY_DIAG " diag"
+#else
+#define PTY_DIAG ""
+#endif
+
 namespace {
 
 volatile sig_atomic_t stop = 0;
@@ -177,12 +184,12 @@ int main(int argc, char** argv) {
                                   bmiOptions);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
   config.firmware =
-      bmi270 ? (twim ? (noDrdy ? "microduck-coproc/0.19 pty bmi270-sim twim nodrdy"
-                               : "microduck-coproc/0.19 pty bmi270-sim twim")
-                     : (noDrdy ? "microduck-coproc/0.19 pty bmi270-sim nodrdy"
-                               : "microduck-coproc/0.19 pty bmi270-sim"))
-             : (fakeImu.paced ? "microduck-coproc/0.19 pty fakeimu paced"
-                              : "microduck-coproc/0.19 pty fakeimu");
+      bmi270 ? (twim ? (noDrdy ? "microduck-coproc/0.20 pty bmi270-sim twim nodrdy" PTY_DIAG
+                               : "microduck-coproc/0.20 pty bmi270-sim twim" PTY_DIAG)
+                     : (noDrdy ? "microduck-coproc/0.20 pty bmi270-sim nodrdy" PTY_DIAG
+                               : "microduck-coproc/0.20 pty bmi270-sim" PTY_DIAG))
+             : (fakeImu.paced ? "microduck-coproc/0.20 pty fakeimu paced" PTY_DIAG
+                              : "microduck-coproc/0.20 pty fakeimu" PTY_DIAG);
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();

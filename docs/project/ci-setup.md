@@ -203,6 +203,7 @@ gh workflow run promote --field version=0.4.0
 ### The workflows
 
 ```
+ci.yml                 every push and pull request: check · board · coverage · coproc-firmware
 release.yml            the entry point: decides staging / promote / stable
 _build-release.yml     build · package · sign · verify · publish        (called)
 _promote-release.yml   copy bytes · verify sha · re-sign · retire staging (called)
@@ -211,6 +212,11 @@ dev.yml                every push: an unsigned-for-customers dev build, `team.de
 _build-duckctl.yml     duckctl wheels + archives per platform           (called by dev.yml, duckctl-pypi.yml)
 duckctl-pypi.yml       tag daemon-v*: duckctl wheels → PyPI, for `uvx duckctl`, then the Homebrew formula
 ```
+
+`ci.yml` signs and publishes nothing. Its `coproc-firmware` job runs the co-processor firmware's host
+tests, the conformance checker against the pty simulators, the `step` tests and five cross-compiles
+for the board; it installs a pinned `arduino-cli` and caches `~/.arduino15` on the core version
+that `coproc-firmware/tools/cross_compile.sh` names.
 
 The recipe lives in the two called workflows so the staging and stable paths cannot drift apart in
 what they ship. `xtask`'s packaging tripwires read `_build-release.yml` and `dev.yml` for the

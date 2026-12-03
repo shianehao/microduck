@@ -24,27 +24,43 @@ use crate::source::http;
 /// Where the sets live. Matches `robotd_params::POLICY_DIR`'s parent and the seeder's default.
 pub const POLICY_ROOT: &str = "/opt/robot/policies";
 
-/// Where the duck detector lives. Matches `robotd_params::DETECTOR_DIR`'s parent and
-/// `scripts/seed-detector.sh`'s default — the same layout as the policies, one directory over,
-/// so [`check`], [`install_set`] and the seeder's rules apply unchanged.
-pub const DETECTOR_ROOT: &str = "/opt/robot/detector";
+// The detectors live under `robotd_params::DETECTOR_ROOT`, one directory each
+// (`DetectorKind::root`) with the same layout as the policies, so [`check`], [`install_set`] and
+// the seeder's rules apply unchanged. A detector's repo carries no manifest — its file names are
+// fixed (`DetectorKind::files`) — so that list is the download list.
+//
+// The duck's model repo shares its name with the dataset repo. Everything here addresses the model
+// (`resolve/` without a `datasets/` prefix, `api/models/`), so the shared name cannot cross.
 
-/// What a detector set holds, NPU first. The detector's repo carries no manifest — its file
-/// names are fixed — so this list is the download list, and `scripts/seed-detector.sh` and
-/// `robotd_params::DETECTOR_FILES` carry the same one; an xtask test holds the three together.
-///
-/// The model repo shares its name with the dataset repo. Everything here addresses the model
-/// (`resolve/` without a `datasets/` prefix, `api/models/`), so the shared name cannot cross.
-pub const DETECTOR_FILES: [&str; 2] = ["duck_detect.rknn", "duck_detect.onnx"];
-
-/// Where a set's file list comes from.
+/// Where a set's file list comes from, and which repo when nothing is installed to say.
 #[derive(Debug, Clone, Copy)]
-pub enum Contents {
+pub enum Contents<'a> {
     /// The revision's `manifest.json`, falling back to what the installed set holds — the
     /// official policy set, whose list can grow with a tag.
     Manifest,
-    /// A fixed list — the detector, whose two files have fixed names and no manifest.
-    Fixed(&'static [&'static str]),
+    /// A fixed list, from a fixed repo — a detector, whose two files have fixed names and no
+    /// manifest. The repo is the table's (`DetectorKind::repo`), used only when nothing is
+    /// installed: an installed set's own `.source` is what it is updated from, so a board
+    /// pointed at a fork stays on the fork.
+    Fixed { files: &'a [String], repo: &'a str },
+}
+
+/// What [`install_set`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The revision now live.
+    pub version: String,
+    /// The one it replaced; `None` when it was already live, or nothing was.
+    pub previous: Option<String>,
+    /// Nothing was installed before: the directory was created by this install.
+    pub first: bool,
+}
+
+impl Installed {
+    /// Whether `current` moved — what decides whether the daemon that reads it must restart.
+    pub fn changed(&self) -> bool {
+        self.first || self.previous.is_some()
+    }
 }
 
 /// The provenance record the seeder writes beside a set.
@@ -188,16 +204,28 @@ async fn tags(client: &reqwest::Client, repo: &str) -> Result<Vec<String>, Error
 
 /// What is installed against what the repo offers.
 pub async fn check(root: &Path) -> crate::proto::PolicyCheckResult {
+    check_or(root, None).await
+}
+
+/// [`check`], and for a set that is not installed, what `fallback` offers.
+///
+/// A detector other than the duck's is never seeded, so "nothing installed" is its ordinary state
+/// until somebody wants it — and the useful answer then is what the Hub has: `repo` set and
+/// `installed` absent. Without a fallback (the policies), nothing installed stays an empty answer.
+pub async fn check_or(root: &Path, fallback: Option<&str>) -> crate::proto::PolicyCheckResult {
     // Nothing installed is not a network problem, and saying so through `unreachable` reported a
     // healthy Hub as unreachable on a board whose only fault was having no set yet. An empty
     // `repo` says it on its own, unambiguously — there is no other way to get one.
-    let Some(source) = installed(root) else {
-        return crate::proto::PolicyCheckResult::default();
+    let source = installed(root);
+    let repo = match (&source, fallback) {
+        (Some(source), _) => source.repo.clone(),
+        (None, Some(fallback)) => fallback.to_owned(),
+        (None, None) => return crate::proto::PolicyCheckResult::default(),
     };
 
     let mut result = crate::proto::PolicyCheckResult {
-        repo: Some(source.repo.clone()),
-        installed: Some(source.version.clone()),
+        repo: Some(repo.clone()),
+        installed: source.map(|s| s.version),
         ..Default::default()
     };
 
@@ -208,7 +236,7 @@ pub async fn check(root: &Path) -> crate::proto::PolicyCheckResult {
             return result;
         }
     };
-    match tags(&client, &source.repo).await {
+    match tags(&client, &repo).await {
         // An unreachable Hub is a fact about the network, not a failure of the question. The
         // robot is walking either way, and a caller shown "could not reach the Hub" beside what
         // is installed knows more than one shown an error.
@@ -268,10 +296,7 @@ fn files_in_manifest(bytes: &[u8]) -> Vec<String> {
 }
 
 /// Download one revision of the official policy set into `root`, and point `current` at it.
-pub async fn install(
-    root: &Path,
-    version: Option<&str>,
-) -> Result<(String, Option<String>), Error> {
+pub async fn install(root: &Path, version: Option<&str>) -> Result<Installed, Error> {
     install_set(root, version, Contents::Manifest).await
 }
 
@@ -283,11 +308,22 @@ pub async fn install(
 pub async fn install_set(
     root: &Path,
     version: Option<&str>,
-    contents: Contents,
-) -> Result<(String, Option<String>), Error> {
-    let source = installed(root).ok_or_else(|| {
-        Error::Network("no policy set is installed, so there is no repo to install from".into())
-    })?;
+    contents: Contents<'_>,
+) -> Result<Installed, Error> {
+    let live = installed(root);
+    let source = match (&live, contents) {
+        (Some(live), _) => live.clone(),
+        // Nothing here yet: a detector fetched for the first time, from the table's repo.
+        (None, Contents::Fixed { repo, .. }) => Source {
+            repo: repo.to_owned(),
+            version: String::new(),
+        },
+        (None, Contents::Manifest) => {
+            return Err(Error::Network(
+                "no policy set is installed, so there is no repo to install from".into(),
+            ));
+        }
+    };
     let client = http::client()?;
 
     let version = match version {
@@ -307,9 +343,14 @@ pub async fn install_set(
             })?,
     };
 
-    let previous = Some(source.version.clone()).filter(|v| *v != version);
-    if previous.is_none() {
-        return Ok((version, None));
+    let first = live.is_none();
+    let previous = live.map(|live| live.version).filter(|v| *v != version);
+    if !first && previous.is_none() {
+        return Ok(Installed {
+            version,
+            previous: None,
+            first,
+        });
     }
 
     let (files, manifest) = match contents {
@@ -320,7 +361,7 @@ pub async fn install_set(
                 true => (installed_files(root), None),
             }
         }
-        Contents::Fixed(names) => (names.iter().map(|n| (*n).to_owned()).collect(), None),
+        Contents::Fixed { files, .. } => (files.to_vec(), None),
     };
     if files.is_empty() {
         return Err(Error::Network(format!(
@@ -389,7 +430,11 @@ pub async fn install_set(
 
     swap_current(root, &name)?;
     prune(root, &name, previous.as_deref());
-    Ok((version, previous))
+    Ok(Installed {
+        version,
+        previous,
+        first,
+    })
 }
 
 /// Drop older sets, keeping the live one and the one it replaced.
@@ -906,7 +951,38 @@ mod tests {
     fn a_policy_the_manifest_says_is_the_wrong_shape_is_refused() {
         let m = manifest(serde_json::json!({ "obs_len": 51, "action_len": 14 }));
         let why = m.incompatibility(here()).expect("refused");
-        assert!(why.contains("51") && why.contains("61"), "{why}");
+        assert!(why.contains("51") && why.contains("61 or 65"), "{why}");
+        let m = manifest(serde_json::json!({ "obs_len": 61, "action_len": 16 }));
+        let why = m.incompatibility(here()).expect("refused");
+        assert!(why.contains("16") && why.contains("14 or 15"), "{why}");
+    }
+
+    /// **Both families pass, and only as pairs.** The mouth family's manifests (65 / 15, with a
+    /// `command.mouth` line for a person) are fetched like the original's; a mix of the two —
+    /// each width fine on its own — is no policy this robot runs, and is refused before the
+    /// download rather than at load.
+    #[test]
+    fn both_families_pass_the_manifest_check_and_a_mix_does_not() {
+        for (obs, actions) in [(61, 14), (65, 15)] {
+            let m = manifest(serde_json::json!({
+                "obs_len": obs, "action_len": actions,
+                "command": { "mouth": "mouth target, rad from home" },
+            }));
+            assert_eq!(m.incompatibility(here()), None, "{obs} / {actions}");
+        }
+        for (obs, actions) in [(65, 14), (61, 15)] {
+            let m = manifest(serde_json::json!({ "obs_len": obs, "action_len": actions }));
+            let why = m.incompatibility(here()).expect("a mix is refused");
+            assert!(
+                why.contains("61 with 14") && why.contains("65 with 15"),
+                "{obs} / {actions}: {why}"
+            );
+        }
+        // One width alone is judged on its own: absence is still not evidence.
+        assert_eq!(
+            manifest(serde_json::json!({ "obs_len": 65 })).incompatibility(here()),
+            None
+        );
     }
 
     /// The model-API rule from `updater-design.md` §5.5, finally doing something: a policy needing
@@ -919,6 +995,64 @@ mod tests {
 
         let older = manifest(serde_json::json!({ "model_api": 1 }));
         assert_eq!(older.incompatibility(Expectations::here(Some(2))), None);
+    }
+
+    /// A policy for a newer contract is refused on the API before its shapes: a future layout's
+    /// widths are unknown here, and the remedy is the daemon, not the export. A mouth-family
+    /// manifest (API 3) loads on this daemon.
+    #[test]
+    fn the_model_api_is_judged_before_the_shapes() {
+        let future =
+            manifest(serde_json::json!({ "model_api": 4, "obs_len": 70, "action_len": 16 }));
+        let why = future
+            .incompatibility(Expectations::here(Some(3)))
+            .expect("refused");
+        assert!(
+            why.contains("update the daemon") && !why.contains("70"),
+            "{why}"
+        );
+
+        let mouth =
+            manifest(serde_json::json!({ "model_api": 3, "obs_len": 65, "action_len": 15 }));
+        assert_eq!(mouth.incompatibility(Expectations::here(Some(3))), None);
+    }
+
+    /// The actuator it was trained for: a present `robot.servos` that is not the family on the bus
+    /// is refused at fetch, naming both; absent, matching (in any case) and an unknown bus pass.
+    #[test]
+    fn a_policy_for_the_other_servos_is_refused() {
+        use robotd_params::ServoFamily::{Hd1910, Xl330};
+        let says = |servos: &str| manifest(serde_json::json!({ "robot": { "servos": servos } }));
+        let on = |family| Expectations::here(None).on(family);
+
+        let why = says("hd1910")
+            .incompatibility(on(Some(Xl330)))
+            .expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert!(says("xl330").incompatibility(on(Some(Hd1910))).is_some());
+
+        assert_eq!(
+            says("XL330").incompatibility(on(Some(Xl330))),
+            None,
+            "matching"
+        );
+        assert_eq!(says("hd1910").incompatibility(on(Some(Hd1910))), None);
+        assert_eq!(
+            says("hd1910").incompatibility(on(None)),
+            None,
+            "unknown bus family"
+        );
+        assert_eq!(
+            manifest(serde_json::json!({ "robot": { "model": "microduck" } }))
+                .incompatibility(on(Some(Xl330))),
+            None,
+            "absent"
+        );
+        assert_eq!(
+            manifest(serde_json::json!({})).incompatibility(on(Some(Hd1910))),
+            None,
+            "no robot block"
+        );
     }
 
     /// A policy published for a different robot is not this robot's to run.
@@ -1213,6 +1347,8 @@ pub struct ManifestCommand {
 #[serde(default)]
 pub struct ManifestRobot {
     pub model: Option<String>,
+    /// `xl330` or `hd1910`: the actuator the policy was trained for (`policy-manifest.md`).
+    pub servos: Option<String>,
 }
 
 /// What this robot expects of a policy.
@@ -1223,10 +1359,13 @@ pub struct ManifestRobot {
 /// publishes a policy — `duck_control` asserts at compile time that its own constants agree.
 #[derive(Debug, Clone, Copy)]
 pub struct Expectations {
-    pub obs_len: usize,
-    pub action_len: usize,
+    /// Every `(obs_len, action_len)` this robot runs. A pair, because the two widths only mean
+    /// something together: 65 is fine and 14 is fine, and 65 with 14 is no policy this robot has.
+    pub shapes: &'static [(usize, usize)],
     pub model_api: u32,
     pub robot_model: &'static str,
+    /// The servo family on this robot's bus; `None` is unknown, and accepts every policy.
+    pub servos: Option<robotd_params::ServoFamily>,
 }
 
 impl Expectations {
@@ -1237,11 +1376,16 @@ impl Expectations {
     /// thing to be doing, and the load will check it properly when the loop comes back.
     pub fn here(model_api: Option<u32>) -> Self {
         Self {
-            obs_len: crate::proto::POLICY_OBS_LEN,
-            action_len: crate::proto::POLICY_ACTION_LEN,
+            shapes: &crate::proto::POLICY_SHAPES,
             model_api: model_api.unwrap_or(1),
             robot_model: crate::proto::ROBOT_MODEL,
+            servos: None,
         }
+    }
+
+    /// With the servo family on the bus, when it is known.
+    pub fn on(self, servos: Option<robotd_params::ServoFamily>) -> Self {
+        Self { servos, ..self }
     }
 }
 
@@ -1252,28 +1396,52 @@ impl PolicyManifest {
     /// evidence of anything, and refusing on absence would reject every repo that does not follow
     /// a convention nobody has published.
     pub fn incompatibility(&self, expected: Expectations) -> Option<String> {
-        if let Some(obs) = self.obs_len
-            && obs != expected.obs_len
-        {
-            return Some(format!(
-                "its manifest says observation width {obs}, and this robot builds {}",
-                expected.obs_len
-            ));
-        }
-        if let Some(actions) = self.action_len
-            && actions != expected.action_len
-        {
-            return Some(format!(
-                "its manifest says {actions} actions, and this robot has {}",
-                expected.action_len
-            ));
-        }
+        let widths = |pick: fn(&(usize, usize)) -> usize| {
+            expected
+                .shapes
+                .iter()
+                .map(|shape| pick(shape).to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        // The API first: a policy for a newer contract has shapes this daemon may not know,
+        // and "update the daemon" is the answer, not "observation width 65".
         if let Some(api) = self.model_api
             && api > expected.model_api
         {
             return Some(format!(
                 "it needs model API {api} and this daemon speaks {} — update the daemon first",
                 expected.model_api
+            ));
+        }
+        if let Some(obs) = self.obs_len
+            && !expected.shapes.iter().any(|&(o, _)| o == obs)
+        {
+            return Some(format!(
+                "its manifest says observation width {obs}, and this robot builds {}",
+                widths(|s| s.0)
+            ));
+        }
+        if let Some(actions) = self.action_len
+            && !expected.shapes.iter().any(|&(_, a)| a == actions)
+        {
+            return Some(format!(
+                "its manifest says {actions} actions, and this robot has {}",
+                widths(|s| s.1)
+            ));
+        }
+        if let (Some(obs), Some(actions)) = (self.obs_len, self.action_len)
+            && !expected.shapes.contains(&(obs, actions))
+        {
+            let pairs: Vec<String> = expected
+                .shapes
+                .iter()
+                .map(|(o, a)| format!("{o} with {a}"))
+                .collect();
+            return Some(format!(
+                "its manifest says observation width {obs} with {actions} actions, and this robot \
+                 runs {}",
+                pairs.join(" or ")
             ));
         }
         if let Some(model) = self.robot.as_ref().and_then(|r| r.model.as_deref())
@@ -1283,6 +1451,20 @@ impl PolicyManifest {
                 "it is for a {model}, and this is a {}",
                 expected.robot_model
             ));
+        }
+        // The actuator it was trained for: gain units, torque, D and supply all differ between
+        // families. Absent, a note in other words, and an unknown bus all pass.
+        let claim = self.robot.as_ref().and_then(|r| r.servos.as_deref());
+        if let Some(why) = robotd_params::servos_conflict(claim, expected.servos) {
+            return Some(why);
+        }
+        if expected.servos.is_none()
+            && let Some(claim) = claim
+        {
+            tracing::info!(
+                claim,
+                "the policy names its servos, and this robot's bus family is unknown: accepted"
+            );
         }
         None
     }
@@ -1374,11 +1556,12 @@ pub async fn fetch(
     // The manifest first, so a policy that says it cannot work here costs one small request
     // rather than a download and a refusal from the control loop.
     let manifest_url = format!("https://huggingface.co/{repo}/resolve/{revision}/manifest.json");
-    let manifest: PolicyManifest = match http::get_bytes(&client, &manifest_url, None).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+    let manifest_bytes = http::get_bytes(&client, &manifest_url, None).await.ok();
+    let manifest: PolicyManifest = match &manifest_bytes {
+        Some(bytes) => serde_json::from_slice(bytes).unwrap_or_default(),
         // No manifest is not a fault. Plenty of repos will not have one, and the shape gate at
         // load is the check that was always going to decide this.
-        Err(_) => PolicyManifest::default(),
+        None => PolicyManifest::default(),
     };
     if let Some(why) = manifest.incompatibility(expected) {
         return Err(Error::Network(format!(
@@ -1440,6 +1623,12 @@ pub async fn fetch(
         now_utc(),
     );
     let _ = std::fs::write(dir.join(SOURCE_FILE), record);
+    // The manifest, kept beside the file: `robotd` reads `robot.servos` from it when the policy
+    // is loaded, so the gate holds for a file put in a slot without going through this fetch's
+    // robot. Best effort, like the record.
+    if let Some(bytes) = &manifest_bytes {
+        let _ = std::fs::write(dir.join(MANIFEST_FILE), bytes);
+    }
 
     Ok(crate::proto::PolicyFetchResult {
         path: path.display().to_string(),
