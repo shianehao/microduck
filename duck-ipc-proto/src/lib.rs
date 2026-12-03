@@ -693,7 +693,18 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// never judged. Optional and absent on every other robot, so a v69 client reading a v70 robot
 /// ignores it and a v70 client reading a v69 robot shows nothing. No install consequence beyond
 /// that: nothing is refused in either direction.
-pub const API_VERSION: u32 = 70;
+///
+/// # v71 — how old the co-processor's readings are when the loop uses them
+///
+/// [`CoprocHealth::ages`]: `coproc.md` §4's measurement, live since the link opened — the board's
+/// age of each servo and IMU reading when its frame left (protocol 3, firmware 0.14), the wait
+/// for a tick, their sum, the link's round trip that bounds the rest, and the frames' spacing, as
+/// distributions ([`CoprocAgeDist`]). Reported, never judged. Optional and absent on every other
+/// robot and before the link has opened; a v70 client ignores it, and a v71 client reading a v70
+/// robot shows nothing. Nothing is refused in either direction. On the co-processor itself, a
+/// firmware before 0.14 sends no `age_us` and its board parts stay absent; a protocol that
+/// differs is logged and served.
+pub const API_VERSION: u32 = 71;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -5166,6 +5177,64 @@ pub struct CoprocHealth {
     /// From a firmware with a real IMU driver, and since firmware 0.9 from the fake one too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imu: Option<CoprocImuCounters>,
+    /// How old the readings the control loop used were, measured live since the link opened
+    /// (`coproc.md` §4; v71). Unlike the counters above, these are not a snapshot. Absent before
+    /// the link opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ages: Option<CoprocAges>,
+}
+
+/// One distribution of durations in µs. Percentiles are read from a histogram with 0.1 ms buckets
+/// below 10 ms and 1 ms buckets to 100 ms, as each bucket's upper edge (clamped to `min..=max`);
+/// `min`, `mean` and `max` are exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoprocAgeDist {
+    pub n: u64,
+    pub min_us: u64,
+    pub mean_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+/// How old the co-processor's readings were when `robotd`'s ticks used them, since the link
+/// opened (`coproc.md` §4 says how each part is measured and how to read them). A reading's age at
+/// use is `servo_used` (or `imu_used`) plus the link's one-way transit, which is at most
+/// `round_trip` and estimated as half of it. Each distribution is absent until it has a sample;
+/// `servo`, `imu`, `instant` and the `_used` pair stay absent on a firmware before 0.14.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoprocAges {
+    /// How long the link has been open: the window all of this covers.
+    pub window_ms: u64,
+    /// Ticks whose read returned a state, and those that got the same frame as the tick before.
+    pub used: u64,
+    pub repeats: u64,
+    /// On the board: the oldest servo reading's age and the IMU sample's, as the frame left it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub servo: Option<CoprocAgeDist>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imu: Option<CoprocAgeDist>,
+    /// `|servo − imu|` per frame used: 0 is servos and IMU from one sampling instant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instant: Option<CoprocAgeDist>,
+    /// In `robotd`: from the frame being parsed to the tick that read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait: Option<CoprocAgeDist>,
+    /// The board's age plus the wait, per tick: all of a reading's age but the link's transit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub servo_used: Option<CoprocAgeDist>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imu_used: Option<CoprocAgeDist>,
+    /// The link both ways: a `cmd`'s send to the first frame reporting it applied, less the
+    /// board's time between applying it and sending that frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_trip: Option<CoprocAgeDist>,
+    /// The spacing of frames as they arrived in `robotd`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<CoprocAgeDist>,
 }
 
 /// The serial link as the co-processor saw it, from its boot. Each field absent when the firmware
@@ -8947,7 +9016,21 @@ mod tests {
             port: Some("/dev/ttyACM0".into()),
             connected: true,
             links: 1,
-            protocol: Some(2),
+            protocol: Some(3),
+            ages: Some(CoprocAges {
+                window_ms: 60_000,
+                used: 3000,
+                servo: Some(CoprocAgeDist {
+                    n: 3000,
+                    min_us: 120,
+                    mean_us: 6100,
+                    p50_us: 6000,
+                    p95_us: 9800,
+                    p99_us: 10_000,
+                    max_us: 10_210,
+                }),
+                ..Default::default()
+            }),
             imu: Some(CoprocImuCounters {
                 state: Some("running".into()),
                 ..Default::default()

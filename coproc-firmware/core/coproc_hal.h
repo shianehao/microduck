@@ -18,6 +18,11 @@ class Clock {
  public:
   virtual ~Clock() = default;
   virtual uint32_t nowMs() = 0;
+  // Microseconds from an arbitrary origin, wrapping at 2^32 like Arduino's micros(). Only
+  // differences are taken (the ages in `state`, coproc.md §3.3.1 and §4), so it need not share an
+  // origin with nowMs() or with a driver's own clock. The default is nowMs() in µs, which is what a
+  // clock without a finer one can say.
+  virtual uint32_t nowUs() { return nowMs() * 1000u; }
 };
 
 // One reading of every joint, taken in one pass over the bus.
@@ -28,6 +33,12 @@ struct JointSample {
   // an absent `currents_ma` as "no measurement", which zeros would not be.
   bool hasCurrents;
   float currents_ma[NUM_JOINTS];
+  // How old the oldest joint's reading is at the moment readJoints() returns, µs on the driver's
+  // own clock: from the instant the servo was asked (the sampling instant, as near as the bus can
+  // say) to now. The core adds the time from here to the frame's emission and reports it as
+  // `state`'s `age_us.servo` (coproc.md §4). `hasAge` false: the driver cannot say.
+  bool hasAge;
+  uint32_t ageUs;
 };
 
 // The once-a-second readings (§3.3.1 `slow` and `hw`).
@@ -137,6 +148,11 @@ struct ImuSample {
   float gravity[3];  // unit vector; upright is [0,0,-1]
   float quat[4];     // trunk -> world, [w,x,y,z]
   bool ready;        // the filter has converged
+  // How old the newest sample in the estimate is at the moment read() returns, µs: from the
+  // sensor's sampling instant to now, as JointSample::ageUs (`age_us.imu`, coproc.md §4). `hasAge`
+  // false when there is no sample (an IMU starting, restarting or failed).
+  bool hasAge;
+  uint32_t ageUs;
 };
 
 // What a real IMU driver can say about itself, for a person reading the hello result's `imu`

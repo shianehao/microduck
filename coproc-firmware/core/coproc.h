@@ -41,7 +41,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.13";
+  const char* firmware = "microduck-coproc/0.14";
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;
@@ -160,6 +160,11 @@ class Coproc {
   void sendError(uint64_t id, int code, const char* message);
   // Writes the document as one line, or nothing and counts `out_overflow`. True if it was written.
   bool sendDoc(ArduinoJson::JsonDocument& doc);
+  // A `state` document, written as sendDoc writes, with `age_us` (§3.3.1) added after the
+  // formatting — a frame's costliest part — so the ages are as of the line going to the link.
+  // `busUs` and `imuUs` are the core's clock when each reading was taken.
+  bool sendState(ArduinoJson::JsonDocument& doc, const JointSample& js, uint32_t busUs,
+                 const ImuSample& is, uint32_t imuUs);
 
   Bus& bus_;
   Imu& imu_;
@@ -180,6 +185,7 @@ class Coproc {
 
   bool haveApplied_ = false;
   uint64_t applied_ = 0;
+  uint32_t appliedUs_ = 0;  // when `applied_` was applied, on clock_.nowUs()
   uint32_t cmdsApplied_ = 0;
 
   Mode mode_ = Mode::Untouched;

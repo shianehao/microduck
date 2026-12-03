@@ -93,7 +93,7 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.13 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.14 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 
 The checker plays the host against any co-processor — either fake now, the board later — and
@@ -346,7 +346,10 @@ Global variables use 71896 bytes (27%) of dynamic memory, leaving 190248 bytes f
 ```
 
 (That is `microduck-coproc/0.13 usbfix`, fake servos and the BMI270, on 2026-12-03; with
-`--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 139456 and 74384. 0.13's CPU
+`--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 139456 and 74384. 0.14's
+`age_us` (coproc.md §4), built against 0.13 on the same toolchain (which measured 0.13 at 134368 and
+71896, Feetech 139672 and 74384): 135104 and 71912 (+736 bytes flash, +16 RAM), Feetech 140472 and
+74456 (+800, +72). 0.13's CPU
 meter (§6.7 of coproc.md) cost 1312 bytes of flash and 152–160 of RAM in both. 0.12, on
 2026-12-02, was 132840 and 71744. With `--define COPROC_IMU_BMI270=0` it is 107640 and 69944; with
 `--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 138144 and 74224, and with
@@ -1084,6 +1087,66 @@ scope on the line and a run at 7.4 V; `feetech_config.h` takes this servo's dire
 seen from the output-shaft end, is the negative one) when a joint is fixed for it; volts and
 temperature need somewhere in `state` (coproc.md §3).
 
+### How old the readings are (0.14; taken on the one-servo bench, coproc.md §4.3)
+
+[`coproc.md`](../docs/design/coproc.md) §4 owns what is measured and how to read it. This is the
+recipe on the one-servo bench above, **read-only**: the build sends nothing to the servo, nothing
+here enables torque, and neither `robot init` nor anything else that does is run.
+
+1. **Build read-only and upload**, as step 3 (`0x1000` is the bench's servo, ID 12, joint 12; a
+   build for another joint names its bit):
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech
+   ```
+   `coproc_tool.py stats --port $P` should say `microduck-coproc/0.14 … feetech-ro`.
+2. **The board's half alone**, `robotd` stopped:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30 --stream
+   ```
+   Expect the servo's age at emission between ~0.3 and ~11 ms, spread fairly evenly (the read
+   period is 10 ms and frames leave at their own 10 ms phase; `test_feetech_bus` on the simulated
+   servo sits at one phase, 9.8 ms), the IMU's between 0 and ~9 ms, frames every ~10 ms with no
+   `seq` gaps. `--stream` sends `cmd`s with torque null and no targets — nothing moves — and adds
+   the link's round trip, expected around a millisecond.
+3. **`robotd` on the board**, idle for N minutes (5 is enough for the percentiles).
+
+   > **Warning: with a real servo below 6.6 V, `robotd` powers off the machine it runs on.** The
+   > board reports the servo's own supply, so a 5 V bench supply reads as an empty battery;
+   > `safety.battery_empty_shutdown` is on by default, and `robotd` then runs
+   > `systemctl poweroff`, which a desktop session is allowed to do. It happens within a second of
+   > starting, because the average is seeded from the first reading (2026-12-03: it shut the bench
+   > computer down at 5.1 V). The fake bus reports 7.6 V, so runs without a servo never show this.
+   > For a bench run, turn the rule off in the bench's params file, as below, or feed the servo
+   > above 6.6 V. **Never copy that setting to a robot on a battery.**
+
+   ```sh
+   printf '[bus]\ncoproc = "/dev/ttyACM0"\n\n[safety]\nbattery_empty_shutdown = false\n' > /tmp/robotd.toml
+   cargo build -p robotd -p robotctl
+   RUST_LOG=info target/debug/robotd --params /tmp/robotd.toml --no-policy \
+     --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
+   ```
+   Idle, `robotd` still sends its every-tick `cmd` with torque null, which is what the round trip
+   needs. Its log should say `protocol=3`.
+4. **Read it**, from another terminal, then stop `robotd`:
+   ```sh
+   target/debug/robotctl --robot-socket /tmp/robotd.sock health
+   ```
+   The `ages` lines under `coproc` (`coproc.md` §4.2): servo and IMU **at use**, p50 / p95 / p99 /
+   max, with their board and wait parts; `|servo − imu|`; the link's round trip; the frame spacing;
+   and how many reads repeated a frame. Expected by design: the servo at use ~5–25 ms (board 0–11
+   plus a wait of 0–10 plus the link), the IMU a few ms younger. **Compare at use with the 15–30 ms
+   delay the policy was trained on** ([`hd1910-policy.md`](../docs/ideas/hd1910-policy.md) §1): a p50
+   well below 15 ms means training's delay is older than the robot's, a p99 above 30 ms means the
+   robot strays outside it. Record the lines, the date and the firmware string in `coproc.md` §4.3.
+
+What this does not include: the servo's own filtering of its position, the BMI270's filter delay,
+and the time from a servo's answer within the read (≤ ~1 ms for one servo; for fifteen, the read's
+~4 ms span). The link's share is an estimate, half the round trip.
+
 ## The BMI270 and the fusion (on by default since 0.8)
 
 [`docs/design/coproc.md`](../docs/design/coproc.md) §6.6 owns the decisions — the chip's settings
@@ -1232,4 +1295,6 @@ the signs of step 5, and the time of step 6.
   drops whole lines), so a host that holds the port open but stops reading should not block the
   loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,
   and `stats` shows `tx_dropped` rising.
-- The age measurement `coproc.md` §4 asks for, once a real body streams.
+- The age measurement `coproc.md` §4 asks for is built (0.14, `robotctl health`'s `ages`); the
+  one-servo bench run (above, "How old the readings are") is in `coproc.md` §4.3 (2026-12-03: p99
+  18 ms at use); on a robot it is to be taken again walking, with fifteen servos.

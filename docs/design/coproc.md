@@ -4,7 +4,8 @@ Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI2
 `bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1;
 firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: the bus driver's
 diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5;
-firmware 0.13: the CPU meter, §6.7)
+firmware 0.13: the CPU meter, §6.7; Updated: 2026-12-03, protocol 3 and firmware 0.14: `state`'s
+`age_us` and the age measurement, §3.3.1 and §4)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -96,12 +97,12 @@ Sent once on every new link, before anything else — and only then: the host ne
 refresh what the answer reports (§3.2.1).
 
 ```json
-{"id":1,"method":"hello","params":{"protocol":2,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+{"id":1,"method":"hello","params":{"protocol":3,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
 ```
 
 | param | type | meaning |
 |---|---|---|
-| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 2) |
+| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 3) |
 | `joints` | integer | how many joints every array carries (15) |
 | `watchdog_hold_ms` | integer | §5: hold after this long without a `cmd` |
 | `watchdog_limp_ms` | integer | §5: torque off after this long without a `cmd` |
@@ -154,7 +155,7 @@ them except to log.
 #### 3.2.1 `hello` result
 
 ```json
-{"id":1,"result":{"protocol":2}}
+{"id":1,"result":{"protocol":3}}
 ```
 
 | member | type | meaning |
@@ -203,7 +204,8 @@ loop's time goes, whose meaning §6.7 owns: `clock`, `passes`, `us` and `min_ns`
 one entry per loop stage), and where the platform has them `rx_isr_us`, `rx_isrs`, `os_uptime_us`
 and `os_idle_us`; a build that does not measure sends no `cpu`. `coproc_tool.py stats` prints
 `link`, `bus`, `imu` and, over a run, `cpu` as percentages. The host neither keeps nor shows `cpu`,
-and `PROTOCOL` stays 2: an added member of this result is ignored by every host (above).
+and `PROTOCOL` did not move for it: an added member of this result is ignored by every host
+(above).
 
 **What the host does with them: shows them, nothing else.** It acts on none of the four. It keeps
 `firmware` and a subset of the counters — `link`'s `garbled`, `errors`, `overlong`,
@@ -211,7 +213,7 @@ and `PROTOCOL` stays 2: an added member of this result is ignored by every host 
 `connects`; `bus`'s `driver`, `cycles`, `timeouts`, `bad_checksum`, `bad_frames`, `queue_full`,
 `refused`, `stale`; `imu`'s `driver`, `state`, `last_error`, `ready`, `samples`, `missed`,
 `i2c_errors`, `init_failures`, `restarts`, `saturated` — with when they arrived, and `robot.health`
-carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70) beside what the host counts on
+carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70; API 71 added §4's `ages`) beside what the host counts on
 the link itself: lines it could not read, refusals, unprompted `hello`s, links opened. Each member
 is read on its own and every field is optional: a firmware without them, or with a member whose
 shape changed, costs that member and nothing else. `robotctl health` prints them and says, in a
@@ -229,7 +231,9 @@ longest line the firmware writes, formatted inside the loop that runs the watchd
 `robot.health` is polled by whoever likes, as often as they like. A live view of the board's
 counters needs a method of its own (a `stats` request, a protocol bump), not a `hello`; until
 then, `coproc_tool.py stats` reads them with `robotd` stopped. Protocol 2 added
-`torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. A protocol that
+`torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. Protocol 3
+(firmware 0.14) added `age_us` to `state` (§3.3.1); a co-processor on 2 omits it, and the host
+then measures only its own part of §4's ages. A host on 2 ignores `age_us`. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which.
 
@@ -259,7 +263,8 @@ and IMU together — so positions and orientation describe the same moment.
 ```json
 {"method":"state","params":{"seq":812,"positions":[…15],"velocities":[…15],"currents_ma":[…15],
  "imu":{"gyro":[x,y,z],"gravity":[x,y,z],"quat":[w,x,y,z]},"imu_ready":true,
- "applied":42,"watchdog":"ok","torque":true,"slow":{"volts":7.6,"temps_c":[…15]},"hw":[…15]}}
+ "applied":42,"watchdog":"ok","torque":true,"slow":{"volts":7.6,"temps_c":[…15]},"hw":[…15],
+ "age_us":{"servo":7215,"imu":2390,"cmd":3104}}}
 ```
 
 | param | type | required | meaning |
@@ -278,15 +283,31 @@ and IMU together — so positions and orientation describe the same moment.
 | `slow.volts` | number, V | no | supply voltage — the robot's only battery measurement |
 | `slow.temps_c` | 15 × number, °C | with `slow` | per-joint case temperature |
 | `hw` | 15 × integer | no | latched hardware error bits per joint, in the XL330's `Hardware Error Status` layout where a bit has a meaning there |
+| `age_us.servo` | integer, µs | no | how old the **oldest** present servo reading in this frame is as the line goes to the link: from its sampling instant (§4) to emission, on the board's clock |
+| `age_us.imu` | integer, µs | no | the same for the IMU sample the orientation was last updated with. Absent while the IMU has no sample (starting, restarting, failed: `imu_ready` false) |
+| `age_us.cmd` | integer, µs | with `applied` | time from applying the `cmd` named in `applied` to emitting this frame, so the host can take the board's own time out of a round trip (§4) |
 
 `slow` about once a second is plenty; the host keeps the last `slow` and the last `hw` until
 replaced. The gyro must not be smoothed into a constant: a block that repeats is how a stopped
 sampler is noticed.
 
+`age_us` (protocol 3, firmware 0.14) is **relative to emission**, so no clock is shared: every
+number is a difference on one clock, and the host never compares the board's time with its own.
+It is the last member, added after the rest of the frame is formatted — the costliest part of a
+frame on the board — just before the line is queued for USB; what still lies ahead (the queue, USB,
+the host's reader) is the link's transit, which §4 bounds. Each part is a sum of two differences: the
+driver's account of its reading's age when the core took it, on the driver's own clock (the bus's
+TIMER3, the I2C port's `micros()`), and the core's time from taking it to emitting, on its own.
+Always sent, not behind an option: three integers, 30–45 bytes on a 300–750-byte line (the worst
+case grew 692 → 750 bytes, `test_state_json`), about 4 KB/s at 100 Hz on a USB link that carries
+~70 KB/s of `state` already; a hello option would have been one more thing a bench forgets to set
+before the measurement it was for. The fakes report their synthesis: a reading made as it is read
+is 0 µs old when taken, so their ages are the core's time to emission.
+
 #### 3.3.2 `hello` notification
 
 ```json
-{"method":"hello","params":{"protocol":2}}
+{"method":"hello","params":{"protocol":3}}
 ```
 
 Sent unprompted when the co-processor starts — reset, brown-out, plugged in. It has lost the
@@ -311,8 +332,8 @@ same — it logs — so a firmware may add its own without a host change.
 ### 3.5 A session
 
 ```text
-host → {"id":1,"method":"hello","params":{"protocol":2,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
-mcu  ← {"id":1,"result":{"protocol":2}}
+host → {"id":1,"method":"hello","params":{"protocol":3,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+mcu  ← {"id":1,"result":{"protocol":3}}
 mcu  ← {"method":"state","params":{"seq":1, …,"imu_ready":false,"watchdog":"ok"}}
 host → {"id":2,"method":"cmd","params":{"kp":120,"torque":null,"pwm":null}}          set_gain
 host → {"id":3,"method":"cmd","params":{"kp":120,"torque":true,"pwm":null}}          set_torque
@@ -335,13 +356,112 @@ not the co-processor's clock — and refuses one older than **60 ms** (three tic
 The loop already treats a failed read as a tick to skip and a health signal, so a co-processor that
 stops streaming is a stale robot, never a robot fed its last pose.
 
-The policy is trained on data of a particular age (`robotd`'s loop says so where it reads). Streamed
+The policy is trained on data of a particular age (`robotd`'s loop says so where it reads; the
+training randomises 15–30 ms of delay, [`hd1910-policy.md`](../ideas/hd1910-policy.md) §1). Streamed
 state is up to one co-processor period older than a lockstep read, and less regular. **That has to
 be measured on the robot before trusting a gait**; if it differs enough from training, the delay
 randomisation in `microduck_rl` is where it is absorbed.
 
 The co-processor should stream at least at the loop rate (50 Hz) and stamp `state` from one
 sampling instant — servos and IMU together — so positions and orientation describe the same moment.
+It cannot quite: the servos are read every 10 ms and the IMU every 4 ms on their own schedules, and
+a frame carries the newest of each. `age_us` says how far apart they are.
+
+### 4.1 What is measured
+
+A reading's age when a tick uses it, from its **sampling instant**, is three parts:
+
+| part | where | measured by |
+|---|---|---|
+| **board** | sampling instant → the frame's line queued for the link | the co-processor: `state`'s `age_us.servo`, `age_us.imu` (§3.3.1) |
+| **link** | queued → parsed by `robotd`'s reader: the board's USB queue, USB, the kernel, the reader thread | bounded by the round trip, below |
+| **wait** | parsed → read by the tick | `robotd`: the age `read` already checks against 60 ms |
+
+The **sampling instant** is, for the servos, the end of the sync read's request — the moment every
+servo on the line had been asked; a servo answers from 17–66 µs later (§6.5), and the k-th of fifteen
+about k answers later, so the age errs old by at most that. For several joints the oldest is
+reported. For the IMU it is when the BMI270 made the sample: the end of the data read less the
+sensor time's phase within the 5 ms sample period (`time mod 128` counts of 39.0625 µs — the data
+registers update as bit 7 of the 25.6 kHz count toggles, §6.6), never earlier than the previous
+data read began (that read took the sample before). The chip's filter delay (performance mode,
+`normal` bandwidth) is not in it; neither is the servo's own position filter.
+
+**The link's transit has no shared clock to be measured by, so it is bounded.** Every `cmd`'s send
+time is kept (taken before the write: the board may apply it before the write returns), and the
+first frame reporting it in `applied` gives `round trip = received − sent − age_us.cmd`: the link in
+both directions, with the board's time between applying and emitting taken out. Host → board
+includes the time the line waits in the board's receive ring for the loop; board → host the time
+the frame waits in the board's USB queue. One direction is at most the round trip; half of it is
+the estimate, exact when the two directions are alike.
+
+`robotd` (`duck_control::coproc::CoprocIo`) keeps, since the link opened, per read that returned a
+state: the board's `servo` and `imu` ages of the frame used, `|servo − imu|`, the `wait`, and
+`servo_used` / `imu_used` (board + wait); per frame: the link's `round_trip` (once per `cmd`) and the
+frames' `arrival` spacing. Each is a fixed histogram — 0.1 ms buckets to 10 ms, 1 ms to 100 ms —
+with exact min, mean and max, a few additions a read. A frame read by two ticks counts twice (it is
+what both used) and as a repeat. `robot.health` carries them as `coproc.ages`
+(`duck_ipc_proto::CoprocAges`, API 71), live, refreshed once a second with the slow sensors; they
+are reported and never judged.
+
+### 4.2 How to read it
+
+`robotctl health` prints, below the co-processor's snapshot:
+
+```text
+ages, ms p50 / p95 / p99 / max, of what robotd's ticks used over this link's 5 min (15000 reads, 3 repeated):
+servo  at use 12.4 / 18.5 / 19.5 / 21.5 = board 7.8 / 9.9 / 10.0 / 10.2 + wait 4.1 / 9.0 / 9.8 / 12.0 + link ~0.5 (≤ 1.0)
+imu    at use 6.9 / 12.5 / 13.5 / 15.5 = board 2.3 / 4.1 / 4.5 / 5.0 + wait 4.1 / 9.0 / 9.8 / 12.0 + link ~0.5 (≤ 1.0)
+       |servo − imu| 5.5 / 7.0 / 8.0 / 9.0 (0: one sampling instant)
+link   round trip 1.0 / 2.1 / 3.0 / 4.2 (one way is at most this)
+frames every 10.0 / 11.2 / 12.0 / 21.0 (mean 10.0)
+```
+
+(an illustration of the layout, not a measurement). **at use** is `servo_used` with the link's
+estimate — half the median round trip — added to each percentile; the bound adds the whole median
+instead. Compare **at use** with the delay the policy was trained on (15–30 ms): its p50 is the
+delay the policy mostly sees, p95–max how far it strays; the spread between p50 and p99 is the
+regularity a fixed training delay does not model. `|servo − imu|` says how far §3.3.1's "one
+instant" is from true. `frames` should read 10 ms at the firmware's 100 Hz; a long tail there is
+the stream, not the loop. A bus or IMU marked fake has its synthesis as its board age, so only the
+wait and the link are real. A firmware before 0.14 sends no `age_us`: the board's parts read as
+not reported, and the wait and the link (the round trip needs `age_us.cmd`, so not that either)
+are all there is. `coproc_tool.py ages` prints the board's half without `robotd`
+(`coproc-firmware/README.md` has the bench recipe).
+
+By design, before any measurement: the servo reading is up to one read period (10 ms) plus a read
+old when a frame leaves, ~5 ms on average; the IMU up to ~4 ms plus the 4 ms read period; the
+100 Hz stream against the 50 Hz loop adds a wait of 0–10 ms, ~5 ms on average.
+
+### 4.3 Bench result
+
+2026-12-03, one HD-1910 (ID 12) at 5 V, `microduck-coproc/0.14 usbfix feetech-ro` built
+`COPROC_FEETECH_PRESENT=0x1000`, `robotd --no-policy` with `[bus] coproc`, idle for 5 minutes
+(15401 ticks: 1 repeated read, 1 stale IMU read, 0 unreadable). The bus answered every read.
+
+| at use, ms | p50 | p95 | p99 | max | board part (p50 / max) | wait (p50 / max) |
+|---|---|---|---|---|---|---|
+| servo | 16.1 | 17.1 | 18.1 | 25.2 | 7.8 / 12.3 | 5.6 / 14.9 |
+| IMU | 13.1 | 17.1 | 18.1 | 22.3 | 5.3 / 9.7 | 5.6 / 14.9 |
+| \|servo − IMU\| | 2.3 | 5.6 | 6.9 | 7.8 | | |
+
+The link is ~2.1 ms one way (half the round trip: 4.2 / 5.9 / 6.1 / 13.9 ms under `robotd`, 2.8 ms
+p50 from `coproc_tool.py ages --stream` alone); frames came every 10.0 ms (p95 13.0, max 18.8). With
+`robotd` stopped the board alone sent 3001 frames in 30 s with no `seq` gap, servo age at emission
+6.3–8.1 ms (p50 7.1), IMU 1.4–8.7 ms (p50 4.7).
+
+**Verdict.** Everything the tick used was younger than 30 ms, p99 18 ms: inside the training's
+15–30 ms, at its bottom (the servo's p50 at the lower edge, the IMU's a little under it). The servo
+and the IMU are not one sampling instant: they differ by 2.3 ms typically and up to 7.8 ms.
+
+**How to read it.**
+- *The wait drifts with phase.* The same link read servo p50 13.4 ms after 10 s, 14.9 after
+  2.5 minutes and 16.1 after 5 (wait p50 2.4 → 4.8 → 5.6): the 50 Hz tick slides against the
+  100 Hz stream, so one run's p50 is a phase, not a constant. Quote the p95/p99, or a long run.
+- *The board's servo age is narrower than designed* (6.3–8.1 ms against the 0.3–11 ms §4.2
+  expects): the read period and the frame period are locked together on this board.
+- *Not yet the robot's number.* One servo, no policy, no load: fifteen servos add up to ~4 ms of
+  read, the servo's own filtering and the BMI270's filter delay are not in it, and a walking loop
+  is busier. To be taken again on the robot, walking (§7).
 
 ## 5. The watchdog is the co-processor's
 
@@ -603,7 +723,8 @@ superseded before they were sent are replaced. What still blocks is handing a pa
 
 The sample a frame carries is up to one read period plus one read old (≤ ~15 ms, ~7 ms on
 average), and its fifteen positions span the ~4 ms of the read — the same order as `DynamixelIo`'s
-single sync read. §4's measurement covers it.
+single sync read. §4's measurement covers it: `age_us.servo` runs from the end of the sync read's
+request, and the span of the read is not in it.
 
 **Half-duplex.** The board's `HalfDuplexPort` writes, reads without waiting, flushes and tells the
 time; the direction switching is the adapter's. Whether the line hands back what was sent is the
@@ -885,7 +1006,9 @@ the one after is not.
 - The co-processor's counters in `robot.health` are the connect-time snapshot (§3.2.1); a `stats`
   request would make them live.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
-- The measurement §4 asks for.
+- The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
+  taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). On a robot it is also to be taken walking, with fifteen servos and the
+  loop's real load.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
   the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the
   56..70 block it reads.

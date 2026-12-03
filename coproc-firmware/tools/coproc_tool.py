@@ -12,6 +12,10 @@
                                           the CPU's busy share and each loop stage's, firmware 0.13)
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
+    coproc_tool.py ages --port PATH       the board's `age_us` over a run: how old servo and IMU readings
+                                          are when a frame leaves, and the frames' regularity (firmware
+                                          0.14; --stream sends robotd's cmds, torque null, and adds the
+                                          link's round trip)
 
 Standard library only. A real serial port is opened with termios; pyserial is used instead when it
 is installed and termios cannot set the requested speed.
@@ -37,8 +41,8 @@ import threading
 import time
 import tty
 
-# 2 added `torque` to `state`.
-PROTOCOL = 2
+# 2 added `torque` to `state`; 3 added `age_us` (coproc.md §3.3.1, §4).
+PROTOCOL = 3
 NUM_JOINTS = 15
 JOINT_IDS = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
 GOAL_PWM_MAX = 885
@@ -80,6 +84,7 @@ class Fake:
         self.kp = None
         self.pwm = None
         self.applied = None
+        self.applied_at = None
         self.seq = 0
         self.next_slow = self.start
         self.out = []
@@ -170,6 +175,7 @@ class Fake:
         self.last_cmd = time.monotonic()
         self.watchdog = "ok"
         self.applied = rid
+        self.applied_at = time.monotonic()
         if kp is not None:
             self.kp = kp
         if pwm is not None:
@@ -243,6 +249,10 @@ class Fake:
         if self.applied is not None:
             params["applied"] = self.applied
         now = time.monotonic()
+        # Readings made as they are read: their age is 0 (coproc.md §3.3.1 `age_us`).
+        params["age_us"] = {"servo": 0, "imu": 0}
+        if self.applied_at is not None:
+            params["age_us"]["cmd"] = int((now - self.applied_at) * 1e6)
         if now >= self.next_slow:
             self.next_slow = now + 1.0
             params["slow"] = {"volts": 7.6, "temps_c": [30.0] * NUM_JOINTS}
@@ -523,6 +533,11 @@ def shape_problems(s) -> list[str]:
         if not (isinstance(hw, list) and len(hw) == NUM_JOINTS
                 and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 255 for x in hw)):
             p.append("hw present but not 15 integers 0..255")
+    if "age_us" in s:
+        ages = s["age_us"]
+        if not (isinstance(ages, dict) and all(
+                isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in ages.values())):
+            p.append("age_us present but not an object of non-negative integers")
     return p
 
 
@@ -1061,6 +1076,89 @@ def run_watch(args) -> int:
     return 0
 
 
+def pct(xs: list[float], q: float) -> float:
+    """The q-th percentile (0..100) of `xs`, nearest rank."""
+    s = sorted(xs)
+    return s[min(len(s) - 1, max(0, math.ceil(q / 100.0 * len(s)) - 1))]
+
+
+def summary_ms(name: str, xs: list[float]) -> str:
+    if not xs:
+        return f"{name:<26} none"
+    return (f"{name:<26} n {len(xs):5d} | min {min(xs):6.2f} mean {sum(xs) / len(xs):6.2f} "
+            f"p50 {pct(xs, 50):6.2f} p95 {pct(xs, 95):6.2f} p99 {pct(xs, 99):6.2f} max {max(xs):6.2f} ms")
+
+
+def run_ages(args) -> int:
+    """How old a frame's readings are when it leaves the board, from its `age_us` (coproc.md §4),
+    and how regularly frames arrive here — the board's half of the measurement robotd completes
+    (`robotctl health`'s `ages` lines). Listens only; with `--stream`, also sends robotd's every-tick
+    `cmd` (torque null, no targets: nothing moves, and a read-only build sends nothing to the
+    servos), which keeps the watchdog `ok` and adds the link's round trip: a cmd's send to the first
+    frame that reports it applied, less the frame's `age_us.cmd` (the board's time in between)."""
+    h = Host(Link(args.port, args.baud))
+    time.sleep(0.2)
+    with h.cv:
+        start = len(h.states)
+    sent: dict[int, float] = {}
+    t0 = time.monotonic()
+    end = t0 + args.seconds
+    nxt = t0
+    while time.monotonic() < end:
+        if args.stream:
+            # Stamped before the write: a co-processor can apply the cmd before write() returns.
+            t = time.monotonic()
+            rid, _ = h.cmd()
+            sent[rid] = t
+            nxt += 0.02
+            time.sleep(max(0.0, nxt - time.monotonic()))
+        else:
+            time.sleep(0.05)
+    with h.cv:
+        got = h.states[start:]
+    servo, imu, apart, gaps, rtt = [], [], [], [], []
+    missing = 0
+    last_t, last_seq, seq_gaps = None, None, 0
+    seen_applied = set()
+    for t, p in got:
+        a = p.get("age_us") if isinstance(p, dict) else None
+        if not isinstance(a, dict):
+            missing += 1
+        else:
+            if isinstance(a.get("servo"), int):
+                servo.append(a["servo"] / 1000.0)
+            if isinstance(a.get("imu"), int):
+                imu.append(a["imu"] / 1000.0)
+            if isinstance(a.get("servo"), int) and isinstance(a.get("imu"), int):
+                apart.append((a["servo"] - a["imu"]) / 1000.0)
+            rid = p.get("applied")
+            if isinstance(a.get("cmd"), int) and rid in sent and rid not in seen_applied:
+                seen_applied.add(rid)
+                rtt.append((t - sent[rid]) * 1000.0 - a["cmd"] / 1000.0)
+        if last_t is not None:
+            gaps.append((t - last_t) * 1000.0)
+        seq = p.get("seq") if isinstance(p, dict) else None
+        if isinstance(seq, int) and isinstance(last_seq, int) and seq != last_seq + 1:
+            seq_gaps += 1
+        last_t, last_seq = t, seq
+    print(f"{len(got)} state frames in {args.seconds:.0f} s, {seq_gaps} seq gaps"
+          + (f", {missing} without age_us (a firmware before 0.14)" if missing else ""))
+    print(summary_ms("servo age at emission", servo))
+    print(summary_ms("imu age at emission", imu))
+    print(summary_ms("servo - imu (one instant?)", apart))
+    print(summary_ms("frame inter-arrival here", gaps))
+    if args.stream:
+        print(summary_ms("link round trip", rtt))
+        if rtt and servo:
+            half = max(0.0, pct(rtt, 50)) / 2.0
+            est = [s + half for s in servo]
+            print(f"servo age at receipt here, estimated (+ half the median round trip): "
+                  f"p50 {pct(est, 50):.2f} p95 {pct(est, 95):.2f} max {max(est):.2f} ms")
+    else:
+        print("(--stream adds the link's round trip, as robotd measures it)")
+    return 0 if got and not missing else 1
+
+
 def stress_traffic(args) -> dict | None:
     """robotd's traffic on the link: a `cmd` with fifteen full-precision targets every 20 ms while
     the co-processor streams, and every second a burst of back-to-back `cmd`s, as a host that
@@ -1221,6 +1319,12 @@ def main() -> int:
     w.add_argument("--every", type=float, default=0.2, help="seconds between lines")
     w.add_argument("--imu", action="store_true",
                    help="the IMU instead of a joint: gyro, gravity, roll/pitch/yaw, imu_ready")
+    ag = sub.add_parser("ages", help="the board's age_us over a run, and frame regularity (firmware 0.14)")
+    ag.add_argument("--port", required=True)
+    ag.add_argument("--baud", type=int, default=1_000_000)
+    ag.add_argument("--seconds", type=float, default=30.0)
+    ag.add_argument("--stream", action="store_true",
+                    help="send robotd's cmd every 20 ms (torque null, no targets) and measure the round trip")
     sr = sub.add_parser("stress", help="robotd's cmd traffic, with bursts; every refusal is a damaged line")
     sr.add_argument("--port", required=True)
     sr.add_argument("--baud", type=int, default=1_000_000)
@@ -1242,6 +1346,8 @@ def main() -> int:
         return run_stats(args)
     if args.mode == "watch":
         return run_watch(args)
+    if args.mode == "ages":
+        return run_ages(args)
     if args.mode == "stress":
         return run_stress(args)
 

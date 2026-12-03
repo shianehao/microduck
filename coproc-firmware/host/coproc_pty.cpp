@@ -54,6 +54,9 @@ uint32_t meterNow() {
 class SteadyClock : public coproc::Clock {
  public:
   uint32_t nowMs() override { return static_cast<uint32_t>(monotonicUs() / 1000u); }
+  // For `state`'s `age_us` (coproc.md §4): the fakes' readings are made as they are read, so
+  // their ages are this process's time from reading to writing the line.
+  uint32_t nowUs() override { return static_cast<uint32_t>(monotonicUs()); }
 };
 
 // Writes to the pty's master side. A host that is not reading fills the pty's buffer; rather than
@@ -141,7 +144,7 @@ int main(int argc, char** argv) {
   chip.t_us = 1000000;
   static coproc::Bmi270Imu bmiImu(chip);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  config.firmware = bmi270 ? "microduck-coproc/0.13 pty bmi270-sim" : "microduck-coproc/0.13 pty fakeimu";
+  config.firmware = bmi270 ? "microduck-coproc/0.14 pty bmi270-sim" : "microduck-coproc/0.14 pty fakeimu";
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();

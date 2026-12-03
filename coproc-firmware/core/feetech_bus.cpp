@@ -278,6 +278,7 @@ void FeetechBus::onPacket(uint32_t now) {
     jt.err = parser_.error();
     jt.have = true;
     jt.atUs = now;
+    jt.sampledUs = txEndUs_;
     received_ = static_cast<uint16_t>(received_ | bit);
     ++stats_.replies;
     if (received_ == expected_) {
@@ -416,8 +417,12 @@ bool FeetechBus::allFresh(uint32_t now, uint16_t* staleMask) const {
 
 BusStatus FeetechBus::readJoints(JointSample& out) {
   poll();
-  if (!allFresh(port_.micros(), nullptr)) return BusStatus::Error;
+  uint32_t now = port_.micros();
+  if (!allFresh(now, nullptr)) return BusStatus::Error;
   out.hasCurrents = opt_.reportCurrents;
+  // The oldest present joint's sample: what the frame's `age_us.servo` reports (coproc.md §4).
+  out.hasAge = false;
+  out.ageUs = 0;
   for (size_t j = 0; j < NUM_JOINTS; ++j) {
     if (!present(j)) {
       out.positions[j] = 0.0f;
@@ -425,6 +430,10 @@ BusStatus FeetechBus::readJoints(JointSample& out) {
       out.currents_ma[j] = 0.0f;
       continue;
     }
+    int32_t age = since(now, joints_[j].sampledUs);
+    uint32_t ageUs = age > 0 ? static_cast<uint32_t>(age) : 0;
+    if (!out.hasAge || ageUs > out.ageUs) out.ageUs = ageUs;
+    out.hasAge = true;
     const uint8_t* fb = joints_[j].fb;
     out.positions[j] = stepsToRad(le16(fb + FB_POSITION), opt_.direction[j], opt_.zeroSteps[j]);
     out.velocities[j] = speedToRadPerSec(le16(fb + FB_SPEED), opt_.direction[j]);

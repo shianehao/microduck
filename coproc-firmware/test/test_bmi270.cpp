@@ -595,3 +595,47 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   // keeps it whole with room.
   CHECK(longest + 512 < coproc::MAX_OUT_LINE);
 }
+
+// §4: the IMU's age is its sample's, by the chip's clock — the sensor time's phase within the
+// 5 ms period at the read's end — not the time the loop got round to fusing it. Checked against
+// the simulated chip's own sampling instants, to a count of the sensor time (39 µs).
+TEST(bmi270_imu_age_is_the_samples_age_by_the_chips_clock) {
+  ImuRig r;
+  ImuSample none = r.sample();
+  CHECK(!none.hasAge);  // not running: no sample, no age
+  r.run(2000000);
+  CHECK(r.imu->sensor().running());
+  uint32_t maxAge = 0;
+  int checked = 0;
+  for (int i = 0; i < 400; ++i) {
+    r.run(100 + 37 * (i % 7));
+    ImuSample s = r.sample();
+    CHECK(s.hasAge);
+    uint32_t truth = r.chip.micros() - r.chip.lastSampleMicros();
+    int32_t err = static_cast<int32_t>(s.ageUs - truth);
+    if (err > 40 || err < -40) {
+      ::check::fail(__FILE__, __LINE__,
+                    "age " + std::to_string(s.ageUs) + " µs, truth " + std::to_string(truth));
+    }
+    if (s.ageUs > maxAge) maxAge = s.ageUs;
+    ++checked;
+  }
+  CHECK_EQ(checked, 400);
+  // A 4 ms read period on a 5 ms sample period, plus up to a poll: never past ~9 ms.
+  CHECK(maxAge < 9000);
+  CHECK(maxAge > 3000);
+}
+
+// Under the core, `age_us.imu` is that age as of the frame's emission.
+TEST(bmi270_through_the_core_reports_the_imus_age) {
+  CoreRig r;
+  r.advance(2000);
+  r.link.lines.clear();
+  r.advance(200);
+  auto st = r.states();
+  CHECK(!st.empty());
+  for (auto& s : st) {
+    CHECK(s["params"]["age_us"]["imu"].is<uint32_t>());
+    CHECK(s["params"]["age_us"]["imu"].as<uint32_t>() < 10000);
+  }
+}
