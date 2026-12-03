@@ -503,12 +503,27 @@ and the IMU are not one sampling instant: they differ by 2.3 ms typically and up
   read, the servo's own filtering and the BMI270's filter delay are not in it, and a walking loop
   is busier. To be taken again on the robot, walking (§7).
 
-This table is firmware 0.14's record and stays so. **Pending bench for 0.15** (pacing by the
-data-ready, above): the same one-servo bench, read-only, to confirm on the board that `imu.drdy`
-reads `paced` with `drdy_edges` equal to the samples the chip made and `drdy_mismatch` 0 (the pin is
-the data-ready), and that `|servo − IMU|` falls from the 2.3 / 7.8 ms above to the request's time —
-p99 under ~0.5 ms — with the bus still answering every read; then the A/B with
-`COPROC_IMU_DRDY_PACING=0`. The README's "Pacing by the IMU's data-ready" has the recipe.
+This table is firmware 0.14's record and stays so. **Firmware 0.15, paced by the data-ready**
+(2026-12-03, the same one-servo bench, read-only, the board alone): P0.11 is the data-ready —
+`imu.drdy` `paced`, 5911 edges against 5911 samples the chip made in 30 s, `drdy_mismatch` 0, every
+frame paced, every servo read answered, no `seq` gap.
+
+| \|servo − IMU\|, ms | p50 | p95 | p99 | max |
+|---|---|---|---|---|
+| 0.15, idle | 0.18 | 0.23 | 0.25 | 1.52 |
+| 0.15, `--stream` | 0.17 | 0.23 | 0.43 | 2.02 |
+| A/B, `COPROC_IMU_DRDY_PACING=0` | 1.30 | 3.35 | 3.71 | 3.87 |
+
+So servo and IMU are now one sampling instant to within the request's time (one servo). Notes:
+- *Frames follow the chip's clock*: every 10.15 ms on average (98.5 a second; with pacing off
+  9.99 ms), because this BMI270 samples at ~197 Hz, 1.5 % under its nominal 200. Still twice the
+  50 Hz loop.
+- *`drdy_skew_us_max` grows with uptime* (927 → 1141 µs over minutes, `drdy_mismatch` 0 throughout):
+  the sensor-time estimate it is compared against uses the nominal tick, which this chip's slow
+  clock outruns between re-anchors. The age itself comes from the captured edge, so the skew does
+  not reach `age_us`.
+- One outlier of 1.5–2 ms per 30 s run (14 of 2955 frames between 0.5 and 1 ms while streaming).
+- The A/B's 0–3.9 ms (not 0.14's 0–7.8) is a phase: the two free schedules' offset at boot.
 
 ## 5. The watchdog is the co-processor's
 
@@ -1102,8 +1117,8 @@ the one after is not.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
-  0.15's pacing by the data-ready (§4) is host-tested and built, not yet benched: the pin, its
-  capture and `|servo − IMU|` on the board are §4.3's pending bench. On a robot it is also to be
+  0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −
+  IMU|` p99 0.25–0.43 ms). On a robot it is also to be
   taken walking, with fifteen servos and the loop's real load.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
   the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the

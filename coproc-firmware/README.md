@@ -1209,7 +1209,7 @@ nothing here enables torque, and neither `robot init` nor anything else that doe
    Expect `… feetech-ro nodrdy`, `imu drdy off`, and `|servo - imu|` spread over 0–8 ms as 0.14's
    bench (coproc.md §4.3: 2.3 ms typically, 7.8 at most).
 5. **Record** the `stats` and `ages` outputs of both, the date and the firmware strings in
-   `coproc.md` §4.3, replacing its "pending bench for 0.15" note; `robotctl health`'s `ages` as in
+   `coproc.md` §4.3 (done 2026-12-03: `paced`, `|servo − imu|` p99 0.25 ms idle, 0.43 streaming); `robotctl health`'s `ages` as in
    the 0.14 recipe above, if `robotd` is run (mind its battery warning there).
 
 ## The BMI270 and the fusion (on by default since 0.8)
