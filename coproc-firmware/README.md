@@ -1093,12 +1093,12 @@ temperature need somewhere in `state` (coproc.md §3).
 recipe on the one-servo bench above, **read-only**: the build sends nothing to the servo, nothing
 here enables torque, and neither `robot init` nor anything else that does is run.
 
-1. **Build read-only and upload**, as step 3 (`0x0008` is the bench's joint; a build for another
-   joint names its bit):
+1. **Build read-only and upload**, as step 3 (`0x1000` is the bench's servo, ID 12, joint 12; a
+   build for another joint names its bit):
    ```sh
    P=/dev/ttyACM0   # as `arduino-cli board list` shows it
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
-     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x0008
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000
    arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech
    ```
    `coproc_tool.py stats --port $P` should say `microduck-coproc/0.14 … feetech-ro`.
