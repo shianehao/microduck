@@ -40,10 +40,26 @@ class HalfDuplexPort {
   virtual void write(const uint8_t* data, size_t len) = 0;
   // Bytes received and not yet read, up to `max`, oldest first. Never waits.
   virtual size_t read(uint8_t* data, size_t max) = 0;
-  // Forget bytes received and not yet read.
-  virtual void flushInput() = 0;
+  // Forget bytes received and not yet read; how many were forgotten.
+  virtual size_t flushInput() = 0;
   // Microseconds from an arbitrary origin, wrapping at 2^32 like Arduino's micros().
   virtual uint32_t micros() = 0;
+
+  // Optional, for the diagnosis (coproc.md §6.5). When the first byte since the last flushInput()
+  // and the newest byte were received, on micros()'s clock — taken where the byte arrived (the
+  // board stamps them in hardware), not when the loop got round to reading it. False when no byte
+  // has arrived since the flush, or the port cannot tell; the driver then uses its own poll times.
+  virtual bool rxTimes(uint32_t& firstUs, uint32_t& newestUs) {
+    (void)firstUs;
+    (void)newestUs;
+    return false;
+  }
+  // What the port's receive path counted (BusStats's `portCounts` and `uartCounts` members, which
+  // it fills); false when it counts nothing.
+  virtual bool stats(BusStats& out) {
+    (void)out;
+    return false;
+  }
 };
 
 namespace feetech {
@@ -116,13 +132,15 @@ struct FeetechOptions {
   uint8_t kd = 0;
   uint8_t ki = 0;
   // A read transaction starts at most this often. 10 ms: one fresh reading for every 100 Hz
-  // `state`, about half the line's time, the rest free for writes.
+  // `state`, about half the line's time, the rest free for writes. The sketch's
+  // COPROC_FEETECH_CYCLE_US, for a bench experiment.
   uint32_t cyclePeriodUs = 10000;
   // A joint whose newest reading is older than this fails the read: three missed transactions.
   uint32_t maxSampleAgeUs = 30000;
   // Per answer, beyond its own bytes: the servo's turnaround and the gap before the next.
+  // COPROC_FEETECH_REPLY_SLACK_US.
   uint32_t replySlackUs = 100;
-  // Added once to a transaction's deadline.
+  // Added once to a transaction's deadline. COPROC_FEETECH_DEADLINE_MARGIN_US.
   uint32_t deadlineMarginUs = 1000;
   // The line is left alone this long after any transmission, so a late echo or a servo's answer
   // to REBOOT lands before the next request flushes the input.
@@ -171,8 +189,13 @@ class FeetechBus : public Bus {
   bool allFresh(uint32_t now, uint16_t* staleMask) const;
 
   void startRead(uint32_t now);
+  void takeLate();
   void receive(uint32_t now);
   void onPacket(uint32_t now);
+  // `at` as µs after the end of this read's request, 0 if before it.
+  uint32_t afterRequest(uint32_t at) const;
+  void noteFirst(uint32_t at);
+  void noteDone(uint32_t at);
   void finishRead(uint32_t now);
   void sendQueue(uint32_t now);
   void sendReboot(uint32_t now);
@@ -198,6 +221,14 @@ class FeetechBus : public Bus {
   uint8_t request_[feetech::MAX_PACKET];
   size_t requestLen_ = 0;
   size_t echoAt_ = 0;
+  // The diagnosis: when this read's request was off the wire, and whether its first answer byte
+  // has been timed.
+  uint32_t txEndUs_ = 0;
+  bool firstSeen_ = false;
+  bool timedAny_ = false;
+  bool doneAny_ = false;
+  // Of parser_.skipped(), the bytes skipped among late ones: junk is counted within reads only.
+  uint32_t lateSkipped_ = 0;
 
   // Writes waiting for the line: whole packets, back to back.
   uint8_t q_[512];

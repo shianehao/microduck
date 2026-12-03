@@ -640,6 +640,37 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
     b["cycle_max_us"] = bs.cycleMaxUs;
     b["poll_max_us"] = bs.pollMaxUs;
     b["stale"] = bs.stale;
+    // Since 0.11, a real driver's diagnosis of lost answers (coproc.md §6.5); the fake has none.
+    if (bs.diag) {
+      b["bad_echo"] = bs.badEcho;
+      b["bad_short"] = bs.badShort;
+      b["bad_long"] = bs.badLong;
+      b["bad_id"] = bs.badId;
+      b["bad_len"] = bs.badLen;
+      b["bad_dup"] = bs.badDup;
+      b["junk_bytes"] = bs.junkBytes;
+      b["cut"] = bs.cut;
+      b["late_bytes"] = bs.lateBytes;
+      b["late_packets"] = bs.latePackets;
+      b["late_us_max"] = bs.lateUsMax;
+      b["deadline_us"] = bs.deadlineUs;
+      b["first_us_min"] = bs.firstUsMin;
+      b["first_us_max"] = bs.firstUsMax;
+      JsonArray hist = b["first_us_hist"].to<JsonArray>();
+      for (size_t i = 0; i < BusStats::FIRST_HIST; ++i) hist.add(bs.firstHist[i]);
+      b["done_us_min"] = bs.doneUsMin;
+      b["done_us_max"] = bs.doneUsMax;
+      if (bs.portCounts) {
+        b["rx_bytes"] = bs.rxBytes;
+        b["rx_overflow"] = bs.rxOverflow;
+      }
+      if (bs.uartCounts) {
+        b["uart_rx_bytes"] = bs.uartRxBytes;
+        b["uart_overrun"] = bs.uartOverrun;
+        b["uart_framing"] = bs.uartFraming;
+        b["uart_break"] = bs.uartBreak;
+      }
+    }
   }
   // And a real IMU driver's (coproc.md §6.6): whether it started, and what its samples cost.
   ImuStats ims;

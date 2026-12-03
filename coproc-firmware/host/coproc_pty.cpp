@@ -128,7 +128,7 @@ int main(int argc, char** argv) {
   chip.t_us = 1000000;
   static coproc::Bmi270Imu bmiImu(chip);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  config.firmware = bmi270 ? "microduck-coproc/0.10 pty bmi270-sim" : "microduck-coproc/0.10 pty fakeimu";
+  config.firmware = bmi270 ? "microduck-coproc/0.12 pty bmi270-sim" : "microduck-coproc/0.12 pty fakeimu";
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();

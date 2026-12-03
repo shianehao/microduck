@@ -8,6 +8,7 @@
     coproc_tool.py check                  starts `fake` itself and checks that
     coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
     coproc_tool.py stats --port PATH      the link, bus and imu counters a co-processor reports in hello
+                                          (--seconds N [--stream]: over a run, idle or under traffic)
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
 
@@ -803,6 +804,80 @@ def link_stats(h: Host) -> dict | None:
     return result.get("link") if result else None
 
 
+# `bus` members that are maxima, minima or the last value rather than counts (coproc.md §6.5): over
+# a run they are reported as they stand, not as a difference.
+BUS_NOT_COUNTS = {"driver", "stale", "cycle_max_us", "poll_max_us", "late_us_max", "deadline_us",
+                  "first_us_min", "first_us_max", "done_us_min", "done_us_max"}
+
+
+def bus_delta(after: dict, before: dict | None) -> dict:
+    """`after` with every count made the run's (since `before`); maxima and minima as they stand."""
+    if not before:
+        return dict(after)
+    out = {}
+    for k, v in after.items():
+        b = before.get(k)
+        if k in BUS_NOT_COUNTS or b is None:
+            out[k] = v
+        elif isinstance(v, list) and isinstance(b, list) and len(v) == len(b):
+            out[k] = [x - y for x, y in zip(v, b)]
+        elif isinstance(v, (int, float)) and isinstance(b, (int, float)):
+            out[k] = v - b
+        else:
+            out[k] = v
+    return out
+
+
+def bus_diagnosis(b: dict) -> list[str]:
+    """What the Feetech driver's diagnosis (firmware 0.11, coproc.md §6.5) says about lost answers:
+    the counters in words, then which of the README's two causes they point to. Empty for a driver
+    without it (the fake, a firmware before 0.11)."""
+    if "cut" not in b:
+        return []
+    g = lambda k: b.get(k, 0) or 0  # noqa: E731
+    lines = []
+    cycles, replies = g("cycles"), g("replies")
+    pct = f"{100.0 * replies / cycles:.1f} %" if cycles else "-"
+    lines.append(f"answers: {replies} of {cycles} reads ({pct}), timeouts {g('timeouts')}, "
+                 f"cut mid-answer {g('cut')}, late bytes {g('late_bytes')} "
+                 f"(whole late answers {g('late_packets')}, latest {g('late_us_max')} us after the request)")
+    lines.append(f"bad frames {g('bad_frames')} = echo {g('bad_echo')} + short {g('bad_short')} + "
+                 f"long {g('bad_long')} + id {g('bad_id')} + len {g('bad_len')} + dup {g('bad_dup')}; "
+                 f"junk bytes {g('junk_bytes')}; bad checksum {g('bad_checksum')}")
+    hist = b.get("first_us_hist") or []
+    labels = ["<100", "<200", "<500", "<1000", "<2000", ">=2000"]
+    h = " ".join(f"{lab}:{n}" for lab, n in zip(labels, hist))
+    lines.append(f"timing after the request: first byte {g('first_us_min')}..{g('first_us_max')} us "
+                 f"[{h}], all answers in {g('done_us_min')}..{g('done_us_max')} us, "
+                 f"deadline {g('deadline_us')} us")
+    lost = None
+    if "uart_rx_bytes" in b and "rx_bytes" in b:
+        lost = g("uart_rx_bytes") - g("rx_bytes")
+        lines.append(f"receive path: the UART received {g('uart_rx_bytes')} bytes, the port took "
+                     f"{g('rx_bytes')} ({lost} lost on the board: 0 with the DMA ring, firmware "
+                     f"0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), "
+                     f"ring overflow {g('rx_overflow')}; UART errors: overrun "
+                     f"{g('uart_overrun')}, framing {g('uart_framing')}, break {g('uart_break')}")
+    elif "rx_bytes" in b:
+        lines.append(f"receive path: the port took {g('rx_bytes')} bytes, ring overflow "
+                     f"{g('rx_overflow')} (no hardware count: COPROC_FEETECH_UART_PROBE 0)")
+    verdict = []
+    if (lost is not None and lost > 32) or g("rx_overflow") > 0:
+        verdict.append("(a) bytes lost on the board's receive path, after the UART had them")
+    if g("late_bytes") > 0 or g("first_us_max") > g("deadline_us") > 0:
+        verdict.append("(b) answers still arriving after the read's deadline: rebuild with a larger "
+                       "COPROC_FEETECH_DEADLINE_MARGIN_US")
+    if g("uart_framing") or g("uart_break") or g("uart_overrun"):
+        verdict.append("the UART flagged errors: signal or level on the line (a scope)")
+    if not verdict and g("cut") > 0 and lost is not None and lost <= 32:
+        verdict.append("answers cut, nothing late and nothing lost on the board: bytes that never "
+                       "reached the UART (wiring, levels, the adapter's direction switching)")
+    if not verdict and cycles and replies == cycles:
+        verdict.append("every read answered")
+    lines.append("points to: " + ("; ".join(verdict) if verdict else "nothing conclusive"))
+    return lines
+
+
 def run_stats(args) -> int:
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
@@ -811,11 +886,38 @@ def run_stats(args) -> int:
     if stats is None:
         print("no `link` in the hello answer: a co-processor without the counters, or no answer")
         return 1
+    before_bus = result.get("bus") if isinstance(result.get("bus"), dict) else None
+    if args.seconds > 0:
+        # A run: the counts over it, with the host idle (it only listens) or, with --stream, sending
+        # robotd's cmd traffic — to see whether the USB link's receive work costs the servo bus.
+        print(f"{'streaming cmds' if args.stream else 'idle'} for {args.seconds:g} s ...", flush=True)
+        end = time.monotonic() + args.seconds
+        nxt = time.monotonic()
+        sent = 0
+        while time.monotonic() < end:
+            if args.stream:
+                # Full-precision targets, torque, gain and cap untouched: nothing moves, and the
+                # firmware reads them as it reads robotd's.
+                targets = [math.sin(0.1 * sent + j) * 0.5 for j in range(NUM_JOINTS)]
+                h.cmd(targets=targets)
+                sent += 1
+            nxt += 0.02
+            time.sleep(max(0.0, nxt - time.monotonic()))
+        time.sleep(0.2)
+        result = hello_result(h) or result
+        stats = result.get("link") or stats
+        if args.stream:
+            with h.cv:
+                errors = sum(1 for _, a in h.answers if "error" in a)
+            print(f"sent {sent} cmds, {errors} answered with an error")
     print(json.dumps(stats))
     # The servo bus driver's counters (firmware 0.6 with the Feetech driver built in; since 0.9 the
-    # fake's too, `driver` "fake").
+    # fake's too, `driver` "fake"). Over a run, its counts are the run's.
     if isinstance(result.get("bus"), dict):
-        print("bus " + json.dumps(result["bus"]))
+        bus = bus_delta(result["bus"], before_bus) if args.seconds > 0 else result["bus"]
+        print(("bus over the run " if args.seconds > 0 else "bus ") + json.dumps(bus))
+        for line in bus_diagnosis(bus):
+            print("bus " + line)
     # The IMU driver's (firmware 0.7 with the BMI270 driver built in; since 0.9 the fake's too).
     if isinstance(result.get("imu"), dict):
         print("imu " + json.dumps(result["imu"]))
@@ -1028,6 +1130,11 @@ def main() -> int:
     st = sub.add_parser("stats", help="print the link counters a co-processor reports in its hello result")
     st.add_argument("--port", required=True)
     st.add_argument("--baud", type=int, default=1_000_000)
+    st.add_argument("--seconds", type=float, default=0.0,
+                    help="read the counters, wait this long, read them again and report the run's")
+    st.add_argument("--stream", action="store_true",
+                    help="with --seconds: send robotd's cmd traffic (50 Hz, torque untouched) "
+                         "meanwhile, instead of only listening")
     w = sub.add_parser("watch", help="listen only: one joint's angle, speed, current, volts, "
                                      "temperature and hw (or with --imu the IMU), a few times a "
                                      "second; sends nothing")

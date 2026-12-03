@@ -60,7 +60,51 @@ struct BusStats {
   uint32_t cycleMaxUs = 0;    // the longest read transaction, request to last answer
   uint32_t pollMaxUs = 0;     // the longest the driver held the loop in one step
   uint16_t stale = 0;         // a bit per joint (JOINT_IDS order) with no fresh reading now
+
+  // Since firmware 0.11, the diagnosis of a line that loses answers (coproc.md §6.5): where the
+  // bad frames came from, when answers arrive, what arrived too late, and what the board's
+  // receive path dropped. Reported only by a driver that sets `diag`.
+  bool diag = false;
+  // `badFrames` by reason; they add up to it.
+  uint32_t badEcho = 0;       // a byte where the echo of our request should have been
+  uint32_t badShort = 0;      // a status packet with LEN below 2
+  uint32_t badLong = 0;       // a status packet with more parameters than any answer has
+  uint32_t badId = 0;         // a good packet from a servo this read did not ask
+  uint32_t badLen = 0;        // a good packet from a servo asked, with the wrong parameter count
+  uint32_t badDup = 0;        // a second answer from the same servo in one read
+  uint32_t junkBytes = 0;     // bytes outside any packet (before an FF FF header)
+  uint32_t cut = 0;           // reads that ended at their deadline in the middle of an answer
+  // Bytes still arriving after a read ended (thrown away when the next one starts), the answers
+  // among them that were whole, and the latest of them after the end of their read's request.
+  uint32_t lateBytes = 0;
+  uint32_t latePackets = 0;
+  uint32_t lateUsMax = 0;
+  // Times after the end of the request's transmission: the read's deadline (the last read's), the
+  // first answer byte, and the last answer complete (reads that got every answer). 0 until seen.
+  uint32_t deadlineUs = 0;
+  uint32_t firstUsMin = 0;
+  uint32_t firstUsMax = 0;
+  uint32_t doneUsMin = 0;
+  uint32_t doneUsMax = 0;
+  // The first answer byte's time, counted into FIRST_HIST_US's buckets (the last: at or above
+  // its largest bound).
+  static constexpr size_t FIRST_HIST = 6;
+  uint32_t firstHist[FIRST_HIST] = {};
+  // From the board's port, when it can say (`portCounts`, `uartCounts`): bytes its receive
+  // interrupt stored and bytes it dropped because its ring was full; bytes the UART itself
+  // received (counted in hardware), and the errors it flagged.
+  bool portCounts = false;
+  uint32_t rxBytes = 0;
+  uint32_t rxOverflow = 0;
+  bool uartCounts = false;
+  uint32_t uartRxBytes = 0;
+  uint32_t uartOverrun = 0;
+  uint32_t uartFraming = 0;
+  uint32_t uartBreak = 0;
 };
+
+// The bounds of BusStats::firstHist's buckets, µs: < 100, < 200, < 500, < 1000, < 2000, and the rest.
+constexpr uint32_t FIRST_HIST_US[BusStats::FIRST_HIST - 1] = {100, 200, 500, 1000, 2000};
 
 // The servo bus. Every call is for all joints at once except `reboot`.
 //

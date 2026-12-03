@@ -525,6 +525,13 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
       o.cycles = o.replies = o.timeouts = o.badChecksum = o.badFrames = o.echoSeen = o.queueFull =
           o.refused = o.reboots = o.cycleMaxUs = o.pollMaxUs = 4294967295u;
       o.stale = 0x7FFF;
+      // And the Feetech driver's diagnosis with both of the board port's counters (0.11).
+      o.diag = o.portCounts = o.uartCounts = true;
+      o.badEcho = o.badShort = o.badLong = o.badId = o.badLen = o.badDup = o.junkBytes = o.cut =
+          o.lateBytes = o.latePackets = o.lateUsMax = o.deadlineUs = o.firstUsMin = o.firstUsMax =
+              o.doneUsMin = o.doneUsMax = o.rxBytes = o.rxOverflow = o.uartRxBytes =
+                  o.uartOverrun = o.uartFraming = o.uartBreak = 4294967295u;
+      for (uint32_t& h : o.firstHist) h = 4294967295u;
       return true;
     }
   };
@@ -546,7 +553,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideBus bus;
   WideImu imu;
   rig::CaptureLink link;
-  coproc::Coproc core(bus, imu, clock, link);
+  coproc::Config config;
+  config.firmware = "microduck-coproc/0.12 usbfix feetech-ro mbedrx";  // the longest the sketch builds
+  coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
   ls.rxPeak = ls.rxRingPeak = ls.rxRingFull = ls.txDropped = ls.loopMaxUs = ls.drainMaxUs =
@@ -560,6 +569,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   CHECK_EQ(core.arena().failures(), uint32_t(0));
   size_t longest = 0;
   for (auto& l : link.lines) longest = l.size() > longest ? l.size() : longest;
+  // `link`'s own counts (rx_bytes, lines, …: nine of them) are the core's and start at 0 here;
+  // at their widest they would add at most 9 × 9 digits.
+  longest += 81;
   std::printf("    widest hello result: %zu of %zu bytes; arena high water %zu of %zu\n", longest,
               coproc::MAX_OUT_LINE, core.arena().highWater(), core.arena().capacity());
   // The margin is the board's: its arena is coproc_config.h's default, 8 KB, whatever this build's
@@ -568,4 +580,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   const size_t boardArena = 8 * 1024;
   CHECK(core.arena().highWater() * 4 < boardArena * 3);
   CHECK(longest > 1000 && longest < coproc::MAX_OUT_LINE);
+  // Since 0.11 (the bus diagnosis) the widest answer passes 2048, the line's size before; 3072
+  // keeps it whole with room.
+  CHECK(longest + 512 < coproc::MAX_OUT_LINE);
 }

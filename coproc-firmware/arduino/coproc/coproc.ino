@@ -72,6 +72,21 @@
 //   COPROC_FEETECH_ECHO 0        1 when the line hands back what the board sends (TX and RX joined
 //                                by a resistor; an adapter that does not gate its receiver).
 //
+// And, for diagnosing a line that loses answers (coproc.md §6.5, README "Bringing up one servo"),
+// knobs whose defaults are the driver's own (FeetechOptions):
+//   COPROC_FEETECH_CYCLE_US 10000           a read starts at most this often
+//   COPROC_FEETECH_REPLY_SLACK_US 100       per answer, beyond its 21 bytes, in a read's deadline
+//   COPROC_FEETECH_DEADLINE_MARGIN_US 1000  added once to a read's deadline
+//   COPROC_FEETECH_UART_PROBE 1             report what the UART received and stamp the first answer
+//                                           byte in hardware (below, Serial1Port)
+//
+// And the receive path itself (coproc.md §6.5, "The board's receive path"):
+//   COPROC_FEETECH_RX_DMA 1      the sketch drives the UARTE: EasyDMA into a 1 KB ring that the
+//                                hardware refills by itself, no interrupt, nothing to lose (0.12).
+//                                0 puts back mbed's UnbufferedSerial, which loses bytes at 1 Mbps
+//                                (0.11 and before) — for an A/B on the bench only; hello's
+//                                `firmware` then ends in " mbedrx".
+//
 // Wiring assumed (TODO(board): confirm on the bench, coproc.md §6.5):
 //   Serial1 TX = nRF52840 P1.03, RX = P1.10 (the core 4.6.0 variant: SERIAL1_TX / SERIAL1_RX; its
 //   own digital numbers call them D0 and D1 — go by the pad labels TX and RX on the board) at
@@ -90,6 +105,21 @@
 #endif
 #ifndef COPROC_FEETECH_ECHO
 #define COPROC_FEETECH_ECHO 0
+#endif
+#ifndef COPROC_FEETECH_CYCLE_US
+#define COPROC_FEETECH_CYCLE_US 10000
+#endif
+#ifndef COPROC_FEETECH_REPLY_SLACK_US
+#define COPROC_FEETECH_REPLY_SLACK_US 100
+#endif
+#ifndef COPROC_FEETECH_DEADLINE_MARGIN_US
+#define COPROC_FEETECH_DEADLINE_MARGIN_US 1000
+#endif
+#ifndef COPROC_FEETECH_UART_PROBE
+#define COPROC_FEETECH_UART_PROBE 1
+#endif
+#ifndef COPROC_FEETECH_RX_DMA
+#define COPROC_FEETECH_RX_DMA 1
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -126,8 +156,13 @@
 #include <status_led.h>
 #include <string.h>
 #if COPROC_BUS_FEETECH
+#if !COPROC_FEETECH_RX_DMA
 #include <drivers/UnbufferedSerial.h>
+#endif
 #include <feetech_bus.h>
+extern "C" {
+#include "nrfx_ppi.h"
+}
 #endif
 #if COPROC_IMU_BMI270
 #include <Wire.h>
@@ -140,10 +175,11 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.10 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
-// read-only or not (default: fake servos); "fakeimu" the fake IMU (default: the BMI270, which 0.7
-// marked "bmi270" while it was the switch). They are for a person: what a program needs to know —
-// whether the servos or the IMU are fakes — the hello result says in `bus.driver` and
+// plain build reads "microduck-coproc/0.12 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
+// driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
+// which 0.7 marked "bmi270" while it was the switch). They are for a person: what a program needs
+// to know — whether the servos or the IMU are fakes — the hello result says in `bus.driver` and
 // `imu.driver` (since 0.9, coproc.md §3.2.1).
 #if !COPROC_BUS_FEETECH
 #define COPROC_BUS_NAME ""
@@ -152,12 +188,18 @@ extern "C" {
 #else
 #define COPROC_BUS_NAME " feetech"
 #endif
+#if COPROC_BUS_FEETECH && !COPROC_FEETECH_RX_DMA
+#define COPROC_RX_NAME " mbedrx"
+#else
+#define COPROC_RX_NAME ""
+#endif
 #if COPROC_IMU_BMI270
 #define COPROC_IMU_NAME ""
 #else
 #define COPROC_IMU_NAME " fakeimu"
 #endif
-#define COPROC_FIRMWARE "microduck-coproc/0.10 usbfix" COPROC_BUS_NAME COPROC_IMU_NAME
+#define COPROC_FIRMWARE \
+  "microduck-coproc/0.12 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
 
 namespace {
 
@@ -255,12 +297,356 @@ class UsbLink : public coproc::Link {
 };
 
 #if COPROC_BUS_FEETECH
-// Serial1's pins as the driver's HalfDuplexPort. Not the core's `Serial1`: its receive interrupt
-// stores into a 256-byte ring, and one sync read's fifteen answers are 315 bytes, which a loop
-// pass busy with USB (drain passes reach several ms) would let overflow. This port's interrupt
-// stores into a 1 KB ring instead. TODO(board): measure the receive interrupt's cost per byte at
-// 1 Mbps (mbed's serial driver interrupts per byte); if it eats the loop, move to the nRF52's
-// UARTE with EasyDMA.
+// ---------------------------------------------------------------------------------------------
+// Serial1's pins as the driver's HalfDuplexPort (coproc.md §6.5, "The board's receive path").
+//
+// Why not mbed's serial driver, from core 4.6.0's precompiled serial_api.o (libmbed.a,
+// disassembled as for the USB bug, coproc.md §6.2): it receives one byte per EasyDMA transfer
+// (RXD.MAXCNT 1, `nordic_nrf5_uart_configure_rx`), alternating between two one-byte buffers with
+// the ENDRX->STARTRX short. The short restarts reception at once, on whatever RXD.PTR holds; the
+// UARTE interrupt (`nordic_nrf5_uart_event_handler`) points RXD.PTR at the other buffer only when
+// it handles RXSTARTED, and skips that while ENDRX is set again. So the handler must run within
+// one byte — 10 µs at 1 Mbps — of every byte. When it runs later, the next bytes are all written
+// into the same buffer, each over the last, and only one of them is read: a byte lost per byte of
+// delay, with no flag (the DMA always had a buffer, so the UART saw no overrun). Its priority, 0,
+// does not help against a critical section, and mbed takes them freely: USBDevice's lock is one
+// (`cpsid i`), held across every USB callback — the receive callback alone measured 68-77 µs on
+// the bench (`rx_isr_max_us`) — and USB is busy whether a host sends or not (the board streams
+// `state` at 100 Hz), so idle lost as much as streaming did.
+//
+// So the sketch drives the UARTE itself and the hardware never needs software in time. RXD.PTR is
+// the start of a 1 KB ring and RXD.MAXCNT its size, with the ENDRX->STARTRX short and nothing ever
+// changing RXD.PTR: when the ring is full the UARTE starts over at its start by itself (bytes that
+// arrive in the moment between stay in its RX FIFO), so it is a circular buffer with no interrupt
+// at all. Where it has written to is counted in hardware: PPI routes every RXDRDY (a byte
+// received) to TIMER4 counting, forked to a capture of TIMER3 (a free-running 1 MHz clock, also the
+// port's micros()), so CC[1] is when the newest byte came. read() copies from the last position it
+// read to the count — less the newest byte if it came under 2 µs ago, since RXDRDY may precede the
+// byte's DMA write to RAM. The loop must read within 1024 bytes (10 ms at 1 Mbps of continuous
+// answers; a full sync read is 315 bytes and the line is quiet between reads); a lag past that is
+// counted as `rx_overflow` and skipped. A UART error flag (ERRORSRC) could mean a byte counted and
+// not stored or the reverse, so the next flushInput() — the start of a read, the line quiet —
+// restarts reception and the count together.
+//
+// Transmit is the sketch's too (the peripheral is one): the bytes are copied to a RAM buffer
+// (EasyDMA reads only RAM) and sent with one STARTTX, blocking until ENDTX — 10 µs a byte, as
+// mbed's write blocked, without its two interrupts per byte. mbed's UARTE driver is never
+// constructed, so its interrupt handler is never installed or enabled for this UARTE.
+//
+// Resources: UARTE1 (mbed's serial driver is the only other user, and nothing constructs it —
+// unless COPROC_FEETECH_RX_DMA 0), TIMER3 and TIMER4 (unused by the core: TIMER0 and TIMER2 are
+// BLE's, TIMER1 the microsecond ticker's), one PPI channel; COPROC_FEETECH_UART_PROBE adds a second
+// channel and a channel group, for the first-byte stamp. PPI channels and groups come from nrfx's
+// allocator, which mbed's own drivers use. Should that fail, the port receives nothing and reports
+// no counts, and the driver counts timeouts.
+//
+// With COPROC_FEETECH_UART_PROBE (the default) `uart_rx_bytes` is TIMER4's count and `rx_bytes` the
+// bytes the port handed on, threw away in flushInput() or holds unread: here the two are equal
+// unless the ring overran (`rx_overflow`) or a restart threw bytes away. A one-shot PPI channel
+// stamps the first byte after each flushInput() into TIMER3's CC[2]: the answers' times, whatever
+// the loop was doing. `uart_overrun`, `uart_framing`, `uart_break` are ERRORSRC's flags, each
+// counted once per look that finds it.
+
+// TIMER3 as a 1 MHz clock and TIMER4 as a counter of the UARTE's RXDRDY, through PPI: both
+// receive paths. The PPI channels and the group come from nrfx's allocator.
+class UartCounter {
+ public:
+  // `firstStamp`: also the one-shot channel that stamps the first byte after arm() into CC[2].
+  // False if an allocation failed; nothing is started then.
+  bool start(NRF_UARTE_Type* uarte, bool firstStamp) {
+    // An allocation that fails leaves the out value as it was.
+    nrf_ppi_channel_t all = static_cast<nrf_ppi_channel_t>(0xFF);
+    nrf_ppi_channel_t first = static_cast<nrf_ppi_channel_t>(0xFF);
+    nrf_ppi_channel_group_t group = static_cast<nrf_ppi_channel_group_t>(0xFF);
+    nrfx_ppi_channel_alloc(&all);
+    if (all >= 20) return false;
+    if (firstStamp) {
+      nrfx_ppi_channel_alloc(&first);
+      nrfx_ppi_group_alloc(&group);
+      if (first >= 20 || first == all || group >= 6) return false;
+      chFirst_ = static_cast<uint32_t>(first);
+      group_ = static_cast<uint32_t>(group);
+    }
+    // TIMER3: a free-running 1 MHz clock (16 MHz / 2^4). TIMER4: a counter of received bytes.
+    NRF_TIMER3->TASKS_STOP = 1;
+    NRF_TIMER3->MODE = TIMER_MODE_MODE_Timer;
+    NRF_TIMER3->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
+    NRF_TIMER3->PRESCALER = 4;
+    NRF_TIMER3->TASKS_CLEAR = 1;
+    NRF_TIMER3->TASKS_START = 1;
+    NRF_TIMER4->TASKS_STOP = 1;
+    NRF_TIMER4->MODE = TIMER_MODE_MODE_Counter;
+    NRF_TIMER4->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
+    NRF_TIMER4->TASKS_CLEAR = 1;
+    NRF_TIMER4->TASKS_START = 1;
+    const uint32_t rxdrdy = reinterpret_cast<uint32_t>(&uarte->EVENTS_RXDRDY);
+    NRF_PPI->CH[all].EEP = rxdrdy;
+    NRF_PPI->CH[all].TEP = reinterpret_cast<uint32_t>(&NRF_TIMER4->TASKS_COUNT);
+    NRF_PPI->FORK[all].TEP = reinterpret_cast<uint32_t>(&NRF_TIMER3->TASKS_CAPTURE[1]);
+    if (firstStamp) {
+      NRF_PPI->CH[first].EEP = rxdrdy;
+      NRF_PPI->CH[first].TEP = reinterpret_cast<uint32_t>(&NRF_TIMER3->TASKS_CAPTURE[2]);
+      NRF_PPI->FORK[first].TEP = reinterpret_cast<uint32_t>(&NRF_PPI->TASKS_CHG[group].DIS);
+      NRF_PPI->CHG[group] = 1u << first;
+    }
+    NRF_PPI->CHENSET = 1u << all;
+    stamps_ = firstStamp;
+    return true;
+  }
+
+  uint32_t nowUs() {
+    NRF_TIMER3->TASKS_CAPTURE[0] = 1;
+    return NRF_TIMER3->CC[0];
+  }
+  uint32_t count() {
+    NRF_TIMER4->TASKS_CAPTURE[0] = 1;
+    return NRF_TIMER4->CC[0];
+  }
+  // When the newest byte was received (TIMER3's clock).
+  uint32_t newestUs() const { return NRF_TIMER3->CC[1]; }
+
+  // The next byte received is stamped in CC[2] and disables its channel.
+  void arm() {
+    if (!stamps_) return;
+    NRF_PPI->TASKS_CHG[group_].EN = 1;
+    armed_ = true;
+  }
+  bool times(uint32_t& firstUs, uint32_t& newestUs) {
+    // The one-shot's channel still enabled: no byte since it was armed.
+    if (!stamps_ || !armed_ || (NRF_PPI->CHEN & (1u << chFirst_))) return false;
+    firstUs = NRF_TIMER3->CC[2];
+    newestUs = NRF_TIMER3->CC[1];
+    return true;
+  }
+
+ private:
+  bool stamps_ = false;
+  bool armed_ = false;
+  uint32_t chFirst_ = 0;
+  uint32_t group_ = 0;
+};
+
+// ERRORSRC's flags stay set until written back; each is counted once per look that finds it. True
+// when one was set.
+struct UartErrors {
+  uint32_t overrun = 0;
+  uint32_t framing = 0;
+  uint32_t brk = 0;
+  bool check(NRF_UARTE_Type* uarte) {
+    uint32_t e = uarte->ERRORSRC;
+    if (e == 0) return false;
+    uarte->ERRORSRC = e;
+    if (e & UARTE_ERRORSRC_OVERRUN_Msk) ++overrun;
+    if (e & UARTE_ERRORSRC_FRAMING_Msk) ++framing;
+    if (e & UARTE_ERRORSRC_BREAK_Msk) ++brk;
+    return true;
+  }
+  void report(coproc::BusStats& out) const {
+    out.uartOverrun = overrun;
+    out.uartFraming = framing;
+    out.uartBreak = brk;
+  }
+};
+
+#if COPROC_FEETECH_RX_DMA
+class Serial1Port : public coproc::HalfDuplexPort {
+ public:
+  void begin() {
+    NRF_UARTE_Type* u = NRF_UARTE1;
+    if (!counter_.start(u, COPROC_FEETECH_UART_PROBE)) return;
+    const uint32_t tx = static_cast<uint32_t>(SERIAL1_TX);
+    const uint32_t rx = static_cast<uint32_t>(SERIAL1_RX);
+    // The pins as mbed's driver set them: TX an output idling high, RX an input with no pull.
+    NRF_GPIO_Type* txPort = tx >= 32 ? NRF_P1 : NRF_P0;
+    NRF_GPIO_Type* rxPort = rx >= 32 ? NRF_P1 : NRF_P0;
+    txPort->OUTSET = 1u << (tx & 31);
+    txPort->PIN_CNF[tx & 31] = (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
+                               (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos);
+    rxPort->PIN_CNF[rx & 31] = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
+                               (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) |
+                               (GPIO_PIN_CNF_PULL_Disabled << GPIO_PIN_CNF_PULL_Pos);
+    u->ENABLE = UARTE_ENABLE_ENABLE_Disabled;
+    u->INTENCLR = 0xFFFFFFFFu;  // no interrupt, ever: nothing here needs one
+    u->PSEL.TXD = tx;
+    u->PSEL.RXD = rx;
+    u->PSEL.RTS = 0xFFFFFFFFu;
+    u->PSEL.CTS = 0xFFFFFFFFu;
+    u->BAUDRATE = UARTE_BAUDRATE_BAUDRATE_Baud1M;  // coproc::feetech::DEFAULT_BAUD
+    u->CONFIG = 0;  // 8N1, no flow control
+    u->ENABLE = UARTE_ENABLE_ENABLE_Enabled;
+    uarte_ = u;
+    startRx();
+  }
+
+  // Blocks while the bytes go out: 10 µs each, 68 at most per packet (BusStats::pollMaxUs).
+  void write(const uint8_t* data, size_t len) override {
+    if (uarte_ == nullptr) return;
+    while (len > 0) {
+      size_t n = len < sizeof tx_ ? len : sizeof tx_;
+      memcpy(tx_, data, n);
+      uarte_->EVENTS_ENDTX = 0;
+      uarte_->TXD.PTR = reinterpret_cast<uint32_t>(tx_);
+      uarte_->TXD.MAXCNT = n;
+      uarte_->TASKS_STARTTX = 1;
+      // ENDTX comes when the last byte is sent; bounded all the same, at twice the line's time.
+      uint32_t start = counter_.nowUs();
+      uint32_t limit = static_cast<uint32_t>(n) * 20u + 100u;
+      while (!uarte_->EVENTS_ENDTX) {
+        if (counter_.nowUs() - start > limit) {
+          uarte_->TASKS_STOPTX = 1;
+          break;
+        }
+      }
+      uarte_->EVENTS_ENDTX = 0;
+      data += n;
+      len -= n;
+    }
+  }
+
+  size_t read(uint8_t* data, size_t max) override {
+    if (uarte_ == nullptr) return 0;
+    checkErrors();
+    uint32_t end = settled();
+    uint32_t avail = end - taken_;
+    size_t n = avail < max ? avail : max;
+    size_t at = static_cast<size_t>(taken_ - base_) & (kRing - 1);
+    size_t first = n < kRing - at ? n : kRing - at;
+    // The DMA wrote these behind the compiler's back: no load may move above the count's read.
+    __asm__ volatile("" ::: "memory");
+    memcpy(data, ring_ + at, first);
+    memcpy(data + first, ring_, n - first);
+    taken_ += static_cast<uint32_t>(n);
+    rxBytes_ += static_cast<uint32_t>(n);
+    return n;
+  }
+
+  size_t flushInput() override {
+    if (uarte_ == nullptr) return 0;
+    checkErrors();
+    uint32_t c = caughtUp(counter_.count());
+    uint32_t n = c - taken_;
+    taken_ = c;
+    rxBytes_ += n;
+    // An error flag since the last flush: the count may be off from where the DMA writes. The line
+    // is quiet now (the last read's quiet time is over), so start both again.
+    if (realign_) {
+      realign_ = false;
+      startRx();
+    }
+    counter_.arm();
+    return n;
+  }
+
+  uint32_t micros() override { return uarte_ != nullptr ? counter_.nowUs() : ::micros(); }
+
+  bool rxTimes(uint32_t& firstUs, uint32_t& newestUs) override {
+    return uarte_ != nullptr && counter_.times(firstUs, newestUs);
+  }
+
+  bool stats(coproc::BusStats& out) override {
+    if (uarte_ == nullptr) return false;
+    checkErrors();
+    uint32_t c = caughtUp(counter_.count());
+    out.portCounts = true;
+    out.rxBytes = rxBytes_ + (c - taken_);  // handed on, thrown away by a flush, or waiting
+    out.rxOverflow = overflow_;
+#if COPROC_FEETECH_UART_PROBE
+    out.uartCounts = true;
+    out.uartRxBytes = c;
+    errors_.report(out);
+#endif
+    return true;
+  }
+
+ private:
+  static constexpr size_t kRing = 1024;  // a power of two: positions are the count modulo it
+  static_assert((kRing & (kRing - 1)) == 0, "the ring's size must be a power of two");
+  static constexpr uint32_t kSettleUs = 2;
+
+  // Starts reception at the ring's start, the count's origin there. Stops it first if it runs; what
+  // it held is thrown away (the line is quiet whenever this is called).
+  void startRx() {
+    NRF_UARTE_Type* u = uarte_;
+    u->SHORTS = 0;
+    if (rxRunning_) {
+      u->EVENTS_RXTO = 0;
+      u->TASKS_STOPRX = 1;
+      uint32_t start = counter_.nowUs();
+      while (!u->EVENTS_RXTO && counter_.nowUs() - start < 200u) {
+      }
+      // Whatever the FIFO still holds goes to the ring's start and is overwritten below.
+      u->EVENTS_ENDRX = 0;
+      u->TASKS_FLUSHRX = 1;
+      start = counter_.nowUs();
+      while (!u->EVENTS_ENDRX && counter_.nowUs() - start < 200u) {
+      }
+    }
+    u->EVENTS_RXTO = 0;
+    u->EVENTS_ENDRX = 0;
+    u->EVENTS_RXSTARTED = 0;
+    u->EVENTS_ERROR = 0;
+    u->ERRORSRC = u->ERRORSRC;
+    u->RXD.PTR = reinterpret_cast<uint32_t>(ring_);
+    u->RXD.MAXCNT = kRing;
+    // A full ring starts over at its start by itself: RXD.PTR is never changed.
+    u->SHORTS = UARTE_SHORTS_ENDRX_STARTRX_Msk;
+    uint32_t c = counter_.count();
+    base_ = c;
+    taken_ = c;
+    u->TASKS_STARTRX = 1;
+    rxRunning_ = true;
+  }
+
+  // The count the DMA has written up to, without the newest byte while it may still be on its way
+  // to RAM; a lag past the ring's size skipped and counted.
+  uint32_t settled() {
+    uint32_t c = caughtUp(counter_.count());
+    if (c != taken_) {
+      // The clock after the count: a byte between the two reads makes CC[1] newer, which only
+      // holds back an older byte a little longer.
+      uint32_t now = counter_.nowUs();
+      if (now - counter_.newestUs() < kSettleUs) --c;
+    }
+    return c;
+  }
+
+  // Bytes the DMA has already written over: skipped, with a margin so a read does not race the
+  // write position, and counted.
+  uint32_t caughtUp(uint32_t c) {
+    if (c - taken_ > kRing) {
+      uint32_t to = c - (kRing - 64);
+      overflow_ += to - taken_;
+      taken_ = to;
+    }
+    return c;
+  }
+
+  void checkErrors() {
+    if (errors_.check(uarte_)) realign_ = true;
+  }
+
+  UartCounter counter_;
+  UartErrors errors_;
+  NRF_UARTE_Type* uarte_ = nullptr;
+  bool rxRunning_ = false;
+  bool realign_ = false;
+  uint32_t base_ = 0;   // the count at the ring's start
+  uint32_t taken_ = 0;  // the count up to which bytes were handed on or thrown away
+  uint32_t rxBytes_ = 0;
+  uint32_t overflow_ = 0;
+  // EasyDMA reaches RAM only: both buffers are static, not in flash.
+  static uint8_t ring_[kRing];
+  static uint8_t tx_[256];
+};
+uint8_t Serial1Port::ring_[Serial1Port::kRing];
+uint8_t Serial1Port::tx_[256];
+
+#else
+// COPROC_FEETECH_RX_DMA 0: the receive path of 0.11 and before, kept for an A/B on the bench. mbed's
+// UnbufferedSerial; its receive interrupt stores into a 1 KB ring (the core's `Serial1` would use
+// 256 bytes, less than one sync read's 315). It loses bytes as described above. With
+// COPROC_FEETECH_UART_PROBE, `uart_rx_bytes − rx_bytes` beyond the 32 bytes mbed's FIFO can hold
+// is that loss.
 class Serial1Port : public coproc::HalfDuplexPort {
  public:
   void begin() {
@@ -268,34 +654,74 @@ class Serial1Port : public coproc::HalfDuplexPort {
     static mbed::UnbufferedSerial serial(SERIAL1_TX, SERIAL1_RX, coproc::feetech::DEFAULT_BAUD);
     serial_ = &serial;
     serial.format(8, mbed::SerialBase::None, 1);
+#if COPROC_FEETECH_UART_PROBE
+    // The UARTE mbed gave Serial1: the enabled one whose RXD is Serial1's pin.
+    NRF_UARTE_Type* const candidates[] = {NRF_UARTE0, NRF_UARTE1};
+    const uint32_t rxPin = static_cast<uint32_t>(SERIAL1_RX);
+    for (NRF_UARTE_Type* u : candidates) {
+      if (u->ENABLE == UARTE_ENABLE_ENABLE_Enabled &&
+          (u->PSEL.RXD & (UARTE_PSEL_RXD_CONNECT_Msk | 0x3Fu)) == rxPin) {
+        uarte_ = u;
+      }
+    }
+    probe_ = uarte_ != nullptr && counter_.start(uarte_, true);
+#endif
     serial.attach(&Serial1Port::onRx, mbed::SerialBase::RxIrq);
   }
   // Blocks while the bytes go out: 10 µs each, 68 at most per packet (BusStats::pollMaxUs).
   void write(const uint8_t* data, size_t len) override { serial_->write(data, len); }
-  size_t read(uint8_t* data, size_t max) override { return rx_.read(data, max); }
-  void flushInput() override {
-    uint8_t sink[64];
-    while (rx_.read(sink, sizeof sink) > 0) {
-    }
+  size_t read(uint8_t* data, size_t max) override {
+    if (probe_) errors_.check(uarte_);
+    return rx_.read(data, max);
   }
-  uint32_t micros() override { return ::micros(); }
-  static uint32_t overflow() { return overflow_; }
+  size_t flushInput() override {
+    uint8_t sink[64];
+    size_t n = 0, got;
+    while ((got = rx_.read(sink, sizeof sink)) > 0) n += got;
+    if (probe_) counter_.arm();
+    return n;
+  }
+  uint32_t micros() override { return probe_ ? counter_.nowUs() : ::micros(); }
+  bool rxTimes(uint32_t& firstUs, uint32_t& newestUs) override {
+    return probe_ && counter_.times(firstUs, newestUs);
+  }
+  bool stats(coproc::BusStats& out) override {
+    out.portCounts = true;
+    out.rxBytes = rxBytes_;
+    out.rxOverflow = overflow_;
+    if (probe_) {
+      errors_.check(uarte_);
+      out.uartCounts = true;
+      out.uartRxBytes = counter_.count();
+      errors_.report(out);
+    }
+    return true;
+  }
 
  private:
   static void onRx() {
     while (serial_->readable()) {
       uint8_t c;
       serial_->read(&c, 1);
+      rxBytes_ = rxBytes_ + 1;
       if (rx_.write(&c, 1) == 0) overflow_ = overflow_ + 1;
     }
   }
+
   static mbed::UnbufferedSerial* serial_;
   static coproc::ByteRing<1024> rx_;
   static volatile uint32_t overflow_;
+  static volatile uint32_t rxBytes_;
+  UartCounter counter_;
+  UartErrors errors_;
+  NRF_UARTE_Type* uarte_ = nullptr;
+  bool probe_ = false;
 };
 mbed::UnbufferedSerial* Serial1Port::serial_ = nullptr;
 coproc::ByteRing<1024> Serial1Port::rx_;
 volatile uint32_t Serial1Port::overflow_ = 0;
+volatile uint32_t Serial1Port::rxBytes_ = 0;
+#endif
 
 Serial1Port busPort;
 
@@ -304,6 +730,9 @@ coproc::FeetechOptions makeBusOptions() {
   o.present = COPROC_FEETECH_PRESENT;
   o.readOnly = COPROC_FEETECH_READ_ONLY;
   o.echo = COPROC_FEETECH_ECHO;
+  o.cyclePeriodUs = COPROC_FEETECH_CYCLE_US;
+  o.replySlackUs = COPROC_FEETECH_REPLY_SLACK_US;
+  o.deadlineMarginUs = COPROC_FEETECH_DEADLINE_MARGIN_US;
   o.name = COPROC_FEETECH_READ_ONLY ? "feetech read-only" : "feetech";
   return o;
 }

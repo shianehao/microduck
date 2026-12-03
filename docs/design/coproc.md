@@ -2,7 +2,8 @@
 
 Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI270 by default;
 `bus.coproc`; the co-processor in `robot.health`; firmware 0.9: the fakes name themselves, §3.2.1;
-firmware 0.10: a hello answer that does not fit degrades, §6.1)
+firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: the bus driver's
+diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -175,7 +176,14 @@ corrected, §6.2), `connects`, and `fast_cmds`
 answer does not depend on which read it). Since firmware 0.6 a build with a real servo bus
 driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`, `timeouts`,
 `bad_checksum`, `bad_frames`, `echo_seen`, `queue_full`, `refused`, `reboots`, `cycle_max_us`,
-`poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.7 a build
+`poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.11 the Feetech
+driver adds its diagnosis of lost answers, whose meaning §6.5 owns: `bad_echo`, `bad_short`,
+`bad_long`, `bad_id`, `bad_len`, `bad_dup` (`bad_frames` by reason; they add up to it),
+`junk_bytes`, `cut`, `late_bytes`, `late_packets`, `late_us_max`, `deadline_us`, `first_us_min`,
+`first_us_max`, `first_us_hist` (six counts), `done_us_min`, `done_us_max`; and from the board's
+port `rx_bytes` and `rx_overflow`, then, when the port counts in hardware, `uart_rx_bytes`,
+`uart_overrun`, `uart_framing` and `uart_break` (a port that cannot count sends none of its members
+rather than zeros). Since firmware 0.7 a build
 with the BMI270 driver adds `imu` (§6.6): `driver`, `state` (`running`, `failed`, or the start-up
 step it is on), `last_error` (why the last start-up failed or running stopped), `ready`,
 `ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
@@ -394,7 +402,9 @@ The first firmware had to choose in places the list above leaves open. These are
   `out_overflow` that the larger ones cost. The request's own document gives the arena back before
   the answer is built. On the board's 8 KB arena the full answer fits with room (3.3 KB on the
   host's 64-bit build, the widest counters); the host build with a 4 KB arena runs the whole test
-  suite to keep it so.
+  suite to keep it so. `MAX_OUT_LINE` is 3072 since 0.11 (2048 before): the bus diagnosis (§6.5)
+  takes the full answer to about 2.05 KB with every counter at its widest, about 1.5 KB on a bench;
+  robotd reads lines up to 8 KB.
 - **A parse error is answered with `"id":null`**, the JSON-RPC convention, since there is no `id` to
   echo; the host logs and counts it like any error.
 - The firmware streams `state` at **100 Hz**: at exactly 50 Hz the stream beats against the loop's
@@ -511,7 +521,7 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
 `feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
 per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
-core (`test/test_feetech_bus.cpp`) and **has not yet run on a servo**. The sketch selects it with
+core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, none has had torque**. The sketch selects it with
 `COPROC_BUS_FEETECH=1`, off by default.
 
 **Sources.** The register map was checked against the replica repository
@@ -595,6 +605,99 @@ read as a packet from 0xFE, counted as `echo_seen` (the bench's sign to set it),
 behind it are still read. A missing answer is a `timeout`, a corrupted one `bad_checksum`; neither
 reading is used.
 
+**Diagnosing lost answers** (firmware 0.11). The first bench — one HD-1910 on the URT-2, read-only —
+got an answer to 43 % of reads, with `bad_frames` at 28 % of them and no bad checksum, while a PC
+on the same servo, adapter and wiring lost nothing: bytes lost on the board's side, or answers
+arriving after the read's deadline. The driver and the board's port count what tells the two apart;
+the README's bench step 3 has the recipe.
+
+- *What arrived wrong.* `bad_frames` by reason: `bad_echo` (a byte where the echo of our request
+  should have been, with `echo` on), `bad_short` and `bad_long` (a status packet whose LEN is below
+  2, or longer than any answer), `bad_id` (a whole packet from a servo this read did not ask),
+  `bad_len` (from a servo asked, with the wrong parameter count), `bad_dup` (a second answer from
+  one servo in one read). `junk_bytes` are bytes outside any packet, thrown away looking for FF FF.
+  With one servo a dropped byte shifts the packet: a lost ID or LEN byte reads as a short or long
+  LEN, a lost byte further in leaves the packet waiting for a byte that never comes.
+- *What ended early.* `cut`: reads that ended at their deadline in the middle of an answer — its
+  bytes were lost, or the rest was still coming.
+- *What came late.* When the next read starts, whatever is still in the input is counted as
+  `late_bytes` before it is thrown away, and fed on to the parser first, so an answer the deadline
+  cut is finished if all of it came: `late_packets`. `late_us_max` is how long after its read's
+  request the latest late byte arrived. A servo's answer to REBOOT also lands here.
+- *When answers arrive*, after the end of the request's transmission: `first_us_min`/`_max` and the
+  six-bucket `first_us_hist` (below 100, 200, 500, 1000, 2000 µs, and the rest) for the first answer
+  byte of a read, `done_us_min`/`_max` for the last answer complete, in reads that got every
+  answer; `deadline_us` is what the read allowed. The board stamps received bytes in hardware (next
+  item), so these are the servo's times whatever the loop was doing; without stamps (the host's
+  simulator can do either) they are the poll's.
+- *What the board's receive path dropped.* `rx_bytes` is what the port took from the UART and
+  `rx_overflow` what its ring could not hold. When the port counts in hardware, `uart_rx_bytes` is
+  every byte the UART received — PPI routes each RXDRDY to TIMER4 counting and to a capture of
+  TIMER3, a free-running 1 MHz clock that is also the port's `micros()`; a one-shot PPI channel
+  stamps the first byte after each flush — and `uart_overrun`, `uart_framing`, `uart_break` are the
+  UART's own error flags (ERRORSRC, read and cleared by the sketch, each counted once per look that
+  finds it). `uart_rx_bytes − rx_bytes` is loss on the board: 0 on 0.12's receive path (below);
+  through mbed's driver (a `mbedrx` build), beyond the 32 bytes its FIFO can hold.
+  `COPROC_FEETECH_UART_PROBE=0` drops the stamps and the `uart_*` members.
+- *Knobs* for the experiment, defaults unchanged: `COPROC_FEETECH_DEADLINE_MARGIN_US` (1000),
+  `COPROC_FEETECH_REPLY_SLACK_US` (100), `COPROC_FEETECH_CYCLE_US` (10000).
+
+**What the bench found** (firmware 0.11, one HD-1910, ID 12, 2022 reads in 20 s, PR #17): (a), loss
+on the board. The UART received every byte — `uart_rx_bytes` exactly 21 a read, no error flag —
+and 1.7–2.4 % of them never reached the port (`uart_rx_bytes − rx_bytes` 714–999 a run, the ring
+never full), so about half the reads lost a byte: `replies` 43–51 %, `bad_short` the bulk of
+`bad_frames`, about 10k `junk_bytes` a run as the parser hunted for the next header. Not late:
+`late_bytes` 0, the first answer byte 17–66 µs after the request and the last in by 220–268 µs,
+against a deadline of 1.25 ms; a 5 ms margin changed nothing. Idle and `--stream` lost alike.
+
+**The board's receive path: mbed's serial driver drops bytes at 1 Mbps.** In core 4.6.0's
+precompiled `serial_api.o` (libmbed.a, disassembled; offsets are within each function's section):
+
+- `nordic_nrf5_uart_configure_rx` sets the ENDRX→STARTRX short (+0x3e, SHORTS |= 0x20), RXD.PTR to
+  the first of two one-byte buffers (+0x4e) and RXD.MAXCNT to 1 (+0x54): one EasyDMA transfer per
+  byte, restarted by the hardware at once, on whatever RXD.PTR then holds.
+- `nordic_nrf5_uart_event_handler`, the UARTE interrupt at priority 0, on ENDRX copies the one byte
+  from the buffer it expects into a 32-byte FIFO and pends SWI0 (+0xae..+0x116); on RXSTARTED it
+  points RXD.PTR at the other buffer (+0x78) — but only when ENDRX is not set again (+0x52: `ldr
+  r3, [r5, #0x110]; cbnz`).
+- So the handler must run within one byte of every byte: 10 µs at 1 Mbps. When it is later, the
+  transfer after the next starts on the buffer the next byte is in; each byte is written over the
+  last, and the handler reads one per ENDRX it finds, however many there were. A byte lost per
+  byte of delay, and no flag: the DMA always had a buffer, so the UART saw no overrun.
+- Priority 0 does not help against a critical section, and mbed takes them freely:
+  `USBDevice::lock` is `core_util_critical_section_enter` → `sd_nvic_critical_region_enter`,
+  `cpsid i`, held across every USB callback (the sketch's receive callback alone measured 68–77 µs,
+  `rx_isr_max_us`). USB is busy whether a host sends or not — the board streams `state` at 100 Hz —
+  which is why idle lost as much as `--stream`. (The SWI0 FIFO, the other place a byte could go,
+  never filled: the ring and the callback kept up.)
+
+**The fix** (firmware 0.12, `COPROC_FEETECH_RX_DMA`, on by default; the sketch's `Serial1Port`).
+The sketch drives the UARTE (UARTE1, Serial1's pins) itself and mbed's serial driver is never
+constructed, so its interrupt is never installed or enabled. Reception is EasyDMA into a 1 KB ring
+that needs no software in time: RXD.PTR is the ring's start and RXD.MAXCNT its size, with the
+ENDRX→STARTRX short, and RXD.PTR is never changed — a full ring starts over at its start by itself,
+the bytes that arrive in that moment waiting in the UART's FIFO. No interrupt at all. The write
+position is the hardware count above (TIMER4, from RXDRDY by PPI; necessary now, not only a
+probe): `read()` copies from where it last read up to the count, holding back the newest byte for
+2 µs because RXDRDY may come before the byte's write to RAM. A lag past 1024 bytes is skipped and
+counted as `rx_overflow` (the line carries at most 315 bytes of answers a read and the loop reads
+every pass, so it is not expected); an error flag makes the next flush — the start of a read, the
+line quiet — restart reception and the count together. Transmit is EasyDMA from a RAM copy, one
+STARTTX a packet, blocking until ENDTX: the same 10 µs a byte the driver already budgets, without
+mbed's two interrupts per byte. Resources: UARTE1, TIMER3, TIMER4, one PPI channel, and a second
+channel and a group for the first-byte stamp with `COPROC_FEETECH_UART_PROBE` (the default).
+`COPROC_FEETECH_RX_DMA=0` builds mbed's path back, marked ` mbedrx` in hello's `firmware`, for an
+A/B on the bench only. **Confirmed on the bench** (2026-12-03, one HD-1910, ID 12, 5 V, read-only):
+on 0.12, 2021 of 2021 reads answered idle and 2022 of 2022 streaming, `uart_rx_bytes` = `rx_bytes`
+= 21 × `cycles`, and `bad_frames`, `junk_bytes`, `cut`, `rx_overflow` and the UART errors 0; 16742
+of 16742 over the whole session, `check` and a hand-turned horn included (4030 `state` frames with
+no `seq` gap). The A/B build (`mbedrx`) on the same board and wires lost 790 bytes and answered
+929 of 2022 — the 0.11 numbers — so the cause was mbed's receive path, and the ring fixes it.
+
+**The rule.** A receive path for the bus must not depend on interrupt latency: on this board a
+critical section of tens of microseconds is normal, and at 1 Mbps a byte is 10 µs. `uart_rx_bytes −
+rx_bytes` is the check, and it must stay 0.
+
 **Reboot.** `reboot` queues a torque-off for that servo then REBOOT 0x08 (no answer; ~800 ms; the
 manual asks for torque off first) and returns `Ok`; another reboot is `Busy` (code 2) until the
 servo answers a read again (or 2 s pass). While it restarts its last reading stands in for it and
@@ -610,8 +713,8 @@ but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, 
 
 **Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
 between the board's UART and the bus and whether it echoes; the speed and current units; the
-direction table; whether a missing servo in a sync read delays the ones after it; the receive
-interrupt's cost per byte at 1 Mbps; whether mode 4 honours the torque limit; the gain scale.
+direction table; whether a missing servo in a sync read delays the ones after it; whether the board's
+own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit; the gain scale.
 
 ### 6.6 The BMI270 and the fusion
 

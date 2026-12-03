@@ -58,11 +58,22 @@ class StatusParser {
     None,         // nothing finished with this byte
     Packet,       // id(), error(), params() hold a packet whose checksum matched
     BadChecksum,  // a whole packet arrived and its checksum did not match
-    Malformed,    // a length no status packet has; dropped
+    Malformed,    // a length no status packet has; dropped (`malformed()` says which way)
   };
+  // Why the last Malformed was: LEN below 2 (no room for ERR and CHK), or more parameters than
+  // MAX_STATUS_PARAMS.
+  enum class Bad : uint8_t { None, TooShort, TooLong };
 
   Event feed(uint8_t byte);
+  // Forget a packet in progress. `skipped()` is a count since construction and is kept.
   void reset() { state_ = State::Header1; }
+
+  Bad malformed() const { return bad_; }
+  // Bytes thrown away while looking for FF FF: a byte that is not FF, or a lone FF and the byte
+  // after it. Not counted: the bytes of a Malformed or BadChecksum packet.
+  uint32_t skipped() const { return skipped_; }
+  // Past FF FF and not yet finished: a byte more, or the end of a read, decides this packet.
+  bool midPacket() const { return state_ != State::Header1 && state_ != State::Header2; }
 
   uint8_t id() const { return id_; }
   uint8_t error() const { return err_; }
@@ -79,6 +90,8 @@ class StatusParser {
   size_t nparams_ = 0;
   size_t want_ = 0;
   uint8_t params_[MAX_STATUS_PARAMS] = {};
+  Bad bad_ = Bad::None;
+  uint32_t skipped_ = 0;
 };
 
 }  // namespace feetech
