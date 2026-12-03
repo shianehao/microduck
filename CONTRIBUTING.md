@@ -66,6 +66,10 @@ and executes 60 assertions — rollback, tampered-artifact refusal, boot-counter
 modes, peer-credential authorization, and everything `setup-board.sh` and `install.sh` do to a
 board — on Debian 13 (Trixie). `BOARD_IMAGES=` runs it against another.
 
+`coproc-firmware/` is checked by its own CI job, which runs the host tests, the conformance checker
+against the pty simulators (`coproc-firmware/tools/ci_check_pty.sh`), the `step` tests and the board
+cross-compiles; [`coproc-firmware/README.md`](coproc-firmware/README.md) has the same commands by hand.
+
 To run a change on a real robot without publishing it, `scripts/dev-push.sh <user@board>` builds
 here and installs there as an ordinary gated update. It cross-compiles with `cargo zigbuild` by
 default, or with `--docker` builds inside the board's userland instead, which needs no toolchain
