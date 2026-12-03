@@ -1110,8 +1110,8 @@ DIAG_MEANING = {
     "servo_in": "the servo read seen done",
     "release": "both reads in: the frame released",
     "taken": "readings taken: formatting starts",
-    "built": "the document built",
-    "stamped": "serialized and `age_us` stamped (= age_us.imu)",
+    "built": "the frame formatted, all but age_us",
+    "stamped": "`age_us` stamped (= age_us.imu)",
     "queued": "the line queued for USB",
 }
 

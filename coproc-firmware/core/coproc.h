@@ -15,6 +15,7 @@
 #include "frame_stages.h"
 #include "json_text.h"
 #include "line_framer.h"
+#include "state_text.h"
 
 namespace coproc {
 
@@ -47,7 +48,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.19";
+  const char* firmware = "microduck-coproc/0.20";
   // The longest a `stats` request waits for the slack after a frame (coproc.md §6.1) before it is
   // answered anyway: frames come every period, or at the latest every period plus the backstop,
   // so this is reached only when none is being emitted at all.
@@ -206,11 +207,12 @@ class Coproc {
   void sendError(uint64_t id, int code, const char* message);
   // Writes the document as one line, or nothing and counts `out_overflow`. True if it was written.
   bool sendDoc(ArduinoJson::JsonDocument& doc);
-  // A `state` document, written as sendDoc writes, with `age_us` (§3.3.1) added after the
-  // formatting — a frame's costliest part — so the ages are as of the line going to the link.
-  // `busUs` and `imuUs` are the core's clock when each reading was taken.
-  bool sendState(ArduinoJson::JsonDocument& doc, const JointSample& js, uint32_t busUs,
-                 const ImuSample& is, uint32_t imuUs);
+  // A `state` line (state_text.h), written whole or not at all as sendDoc writes, with `age_us`
+  // (§3.3.1) stamped once everything else is formatted, so the ages are as of the line going to
+  // the link. `busUs` and `imuUs` are the core's clock when each reading was taken; `slow` is null
+  // in a frame without the once-a-second readings. True if the line was written.
+  bool sendState(const JointSample& js, uint32_t busUs, const ImuSample& is, uint32_t imuUs,
+                 const SlowSample* slow);
 
   Bus& bus_;
   Imu& imu_;

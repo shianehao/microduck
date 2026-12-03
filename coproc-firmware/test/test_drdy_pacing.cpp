@@ -487,11 +487,13 @@ TEST(drdy_hello_reports_the_pacing) {
 // has just emitted a frame, and is written straight into the line at about a seventh of the cost.
 //
 // The cost model here is pessimistic on purpose: every line costs 4 µs a byte — the document-built
-// answer's ~200 instructions a byte at 64 MHz; a frame costs ~140, the 0.17 answer ~31 — so a
-// ~1 KB answer is ~4 ms of loop and a frame ~1.4 ms. With `stats` asked every 37 ms, sliding
-// across every phase of the 10 ms frames for 3 s (some 80 answers): every one answered whole and
-// alone on its line, each right behind a frame; no sample missed; every frame 10 ms after the
-// last, give or take a pass.
+// answer's ~200 instructions a byte at 64 MHz; a 0.19 frame cost ~140 and the 0.17 answer ~31, and
+// since 0.20, which writes both through its own formatter (json_text.h), ~13–16 and ~17 — so a
+// ~1 KB answer is ~4 ms of loop and a frame ~1.4 ms, the 0.19 frame's, about nine times what one
+// costs now. A schedule that holds under these costs holds under the real ones. With `stats` asked
+// every 37 ms, sliding across every phase of the 10 ms frames for 3 s (some 80 answers): every one
+// answered whole and alone on its line, each right behind a frame; no sample missed; every frame
+// 10 ms after the last, give or take a pass.
 TEST(drdy_stats_answers_cost_no_frame_and_no_sample) {
   BoardRig r;
   r.run(2000000);

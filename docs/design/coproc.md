@@ -382,7 +382,8 @@ sampler is noticed.
 `age_us` (protocol 3, firmware 0.14) is **relative to emission**, so no clock is shared: every
 number is a difference on one clock, and the host never compares the board's time with its own.
 It is the last member, added after the rest of the frame is formatted — the costliest part of a
-frame on the board — just before the line is queued for USB; what still lies ahead (the queue, USB,
+frame on the board (~1.4 ms through firmware 0.19, ~0.15 ms since 0.20, §6.6) — just before the
+line is queued for USB; what still lies ahead (the queue, USB,
 the host's reader) is the link's transit, which §4 bounds. Each part is a sum of two differences: the
 driver's account of its reading's age when the core took it, on the driver's own clock (the bus's
 TIMER3; the I2C port's `micros()`, which is that same TIMER3 since firmware 0.15 when the
@@ -719,8 +720,8 @@ about 2.8 KB, so `MAX_OUT_LINE` is 3584 since 0.18 (the sketch's USB queue is 4 
   (Cortex-M4F, the board's flags, instructions, not cycles) on a bench-sized answer of 1.6 KB:
   **316 k instructions** — 200 k to build the document (each member is looked up among its object's
   members before it is added, ~n²/2 key comparisons, and `bus` has over forty) and 110 k to
-  serialize it — where a `state` frame is 43 k (about 1 ms on the board); so 5–10 ms of loop in
-  one pass, longer than the BMI270's 5 ms sample period. Two changes, each sufficient on that
+  serialize it — where a `state` frame was 43 k (about 1.4 ms on the board; ~5 k since 0.20,
+  §6.6); so 5–10 ms of loop in one pass, longer than the BMI270's 5 ms sample period. Two changes, each sufficient on that
   measurement and together with margin:
   - **Where: `stats` is answered in the pass that has just emitted a frame**, not as it is read
     (§3.1.4). The frame is then ahead of the answer in the USB queue, the next paced read (the odd
@@ -732,7 +733,9 @@ about 2.8 KB, so `MAX_OUT_LINE` is 3584 since 0.18 (the sketch's USB queue is 4 
   - **How: both answers are written straight into the line** (`core/json_text.h`), member by
     member with ArduinoJson's own number and string formatting, instead of being built as a
     document: **51 k instructions** for the same 1.6 KB answer (keys copied, not escaped character
-    by character), about one `state` frame, and no arena.
+    by character), about one 0.19 `state` frame, and no arena. Since 0.20 the writer formats the
+    numbers itself (§6.6, "The frame written straight into the line"): **27 k** for the same
+    answer, about five of 0.20's frames.
   The cost is reported: `link.answer_us` / `answer_max_us` (µs of loop per answer) and the sketch's
   `tx_frame_max_us` (the longest a frame waited in the USB queue), §3.2.1. Host-tested on the
   simulated BMI270 and servo with a cost model that charges 4 µs of loop a byte written — the
@@ -1184,7 +1187,7 @@ IMU's read is in (`Imu::reading`), so it carries its own edge's sample, not the 
 `age_us.imu` was expected to be the bus time and a pass, ~0.6 ms where Wire1's blocking read made it
 ~1.3 ms; on the board it read 2.2 ms p50 with the TWIM and 2.3 ms with Wire1 (below) — the
 expectation left out the frame's formatting, which `age_us` includes by definition ("Where a frame's
-age goes", below). A read that fails ends at once and the frame leaves with the sample before, as a
+age goes", below), ~1.4 ms of it until firmware 0.20 cut it to ~0.15 ms: ~1.0 ms expected since. A read that fails ends at once and the frame leaves with the sample before, as a
 blocking failure did.
 
 The board's port is the nRF52840's **TWIM1, by EasyDMA, with no interrupt**, as the servo bus's
@@ -1250,8 +1253,41 @@ own edge's sample: what Wire1 added beyond the bus was ~0.1 ms typically (its 11
 and that is what the age lost. Ruled out by the code: the USB queue and drain (after the stamp), a
 sleep or the RTOS tick (the loop never sleeps), waiting on the fake servos (their read is done at
 once), the period backstop (a frame released by it would be ~10 ms old). Not in `age_us` by
-definition, and unchanged: the BMI270's filter delay. What would cut the 1.4 ms is a cheaper number
-formatter — a change to the frame's cost, not to what `age_us` means; not done yet.
+definition, and unchanged: the BMI270's filter delay. What would cut the 1.4 ms is a cheaper
+formatter — a change to the frame's cost, not to what `age_us` means: firmware 0.20, next.
+
+**The frame written straight into the line** (firmware 0.20, `core/state_text.h`). The frame is no
+longer an ArduinoJson document: its members are written in order into the output line by the
+writer the long answers use since 0.17 (`core/json_text.h`, §6.1), `age_us` stamped after the rest
+and written last, as §3.3.1 has it. The writer no longer goes through ArduinoJson's
+`TextFormatter`, whose output path checks for room and counts every byte through a call or two
+(~115 instructions for a four-digit integer, ~280 for a float, with the document gone still ~19 k
+of a bare board's frame): room is checked once per value or array, digits go two at a time from a
+table, and a float between the exponent thresholds (1e-5 < |x| < 1e7, every number a frame
+normally carries) is split by `decomposeFloat`'s own arithmetic, the same float operations in the
+same order; outside them `decomposeFloat` itself does it. **The wire is unchanged, byte for byte**
+(`test_state_text.cpp`: the 0.19 document path kept in the test as the reference, against a million
+generated floats of every class and a sweep of every 4093rd bit pattern, 200 k integers of every
+width, every string byte, 20 000 random frames with every combination of optional members, and the
+core's own frames on random fakes; the floats read back with a correctly rounding parser, as serde
+and Python do, are within half a unit of the last place written). Instruction counts (qemu,
+Cortex-M4F, `-Os`, `streamState` with the fakes' reads, ~0.3 k of it), 0.19 → 0.20:
+
+| frame | bytes | 0.19 | 0.20 |
+|---|---|---|---|
+| bare board: fake servos at 0, the IMU's numbers set | 374 | 44.7 k | 5.0 k |
+| the same with `slow` (once a second) | 505 | 64.3 k | 7.9 k |
+| positions and currents set, `applied` | 471 | 50.4 k | 7.2 k |
+| every number set (a walking robot's) | 652 | 53.7 k | 10.3 k |
+
+At the bench's ~2 cycles an instruction (45 k ≈ 1.40 ms), a bare board's frame is ~0.16 ms from the
+readings taken to the stamp, so `age_us.imu` p50 should fall by ~1.25 ms, 2.2 → ~1.0 ms, and the
+diagnostic build's `taken` → `stamped` from ~1.4 ms to ~0.15 ms, nearly all of it `taken` →
+`built` (`built` is now every member but `age_us` written; `stamped` follows at once). A robot's
+frame, every number set, ~0.3 ms. Flash +576 bytes (default build: 132608, RAM 71664 unchanged;
+diagnostic 133984 / 76928; Feetech read-only 138808 / 74512). ArduinoJson stays: it parses every
+request the scanner does not take (§6.4) and writes the short lines (the unprompted hello, errors,
+the empty result); the arena is the requests'.
 
 The **diagnostic build** checks this on the board stage by stage: `COPROC_DIAG_FRAME_STAGES=1`
 (`core/coproc_config.h`, default 0; `cross_compile.sh --define COPROC_DIAG_FRAME_STAGES=1`; hello's
@@ -1264,7 +1300,8 @@ driver's clock), `imu_in` (the sample taken and fused), `servo_in` (the servo re
 `diag` carries `frames` and each stage's `[min, p50, p95, max]` (20 µs buckets, exact min and max)
 since the last report, which starts a new window (`core/frame_stages.h`); `coproc_tool.py stats`
 prints them. The default build's code, wire and size are unchanged (132032 bytes flash, 71664 RAM,
-as 0.19); the diagnostic build is 133344 / 76928. The bench recipe is the README's.
+as 0.19); the diagnostic build is 133344 / 76928 (0.20: 132608 / 71664 and 133984 / 76928). The
+bench recipe is the README's.
 
 **Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
 load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
@@ -1390,7 +1427,9 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   under a robot's load. Why `age_us.imu` did not fall by the ~0.7 ms the shorter read suggested is
   accounted for from the bench's own numbers (§6.6, "Where a frame's age goes": ~1.4 ms of it is the
   frame's formatting); the diagnostic build that confirms it stage by stage is still to be run on
-  the board.
+  the board. Firmware 0.20 writes the frame straight into the line (§6.6: ~5 k instructions for a
+  bare board's frame against ~45 k; `age_us.imu` p50 expected ~1.0 ms against 2.2): host-tested
+  and cross-compiled, not yet on the board (README, "The frame written directly (0.20)").
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
   0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −

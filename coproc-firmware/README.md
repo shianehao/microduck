@@ -25,6 +25,8 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   coproc_hal.h          what the core needs from the board: Bus, Imu, Clock, Link
   coproc_config.h       the numbers shared with the host, and how ArduinoJson is built
   coproc_json.h         the fixed arena ArduinoJson allocates from
+  json_text.h           a line written member by member, numbers as ArduinoJson writes them: hello, `stats`, `state`
+  state_text.h          the `state` frame through json_text.h, `age_us` stamped last (0.20, coproc.md §6.6)
   line_framer.h         bytes to bounded lines
   cmd_scan.h            the host's every-tick `cmd`, read in place; any other line goes to ArduinoJson
   status_led.h          what the board's status LEDs show, decided where the tests can see it
@@ -1504,7 +1506,9 @@ torque:
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-diag --define COPROC_DIAG_FRAME_STAGES=1
    arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-diag
    ```
-   `coproc_tool.py stats --port $P` should say `microduck-coproc/0.19 usbfix diag`.
+   `coproc_tool.py stats --port $P` should say `microduck-coproc/0.19 usbfix diag` (built from
+   `cb0e38f`; the expectations below are 0.19's. Built from 0.20 on it says `0.20 usbfix diag`, and
+   the formatting stages are 0.20's: [The frame written directly](#the-frame-written-directly-020)).
 2. **The stages**, the board still:
    ```sh
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
@@ -1536,6 +1540,54 @@ torque:
 4. **Record** both outputs with the date and the firmware string in coproc.md §6.6, and say which
    hypothesis they confirm. Upload the plain build afterwards (step 1 of the 0.19 recipe): the
    diagnostic build is not a release.
+
+### The frame written directly (0.20)
+
+[`coproc.md`](../docs/design/coproc.md) §6.6 ("The frame written straight into the line") owns the
+change and the counts. In short: a `state` frame is no longer an ArduinoJson document built and
+serialized before `age_us` is stamped; it is written into the line as it goes, with the same bytes
+on the wire, ~5 k instructions for a bare board's frame where 0.19 took ~45 k (~1.4 ms on the
+board). Host-tested (`test/test_state_text.cpp`), cross-compiled, run against `coproc_pty`; not yet
+on the board. Nothing here enables torque: the bare board has the fake servos, and the Feetech
+build is read-only.
+
+1. **Bare board at 5 V over USB**, nothing wired (as the 0.19 recipe above):
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build
+   python3 coproc-firmware/tools/coproc_tool.py check --port $P
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
+   ```
+   Want `microduck-coproc/0.20 usbfix`, `check` passing, and from `ages`: ~2950 frames, no `seq`
+   gaps, `imu age at emission` p50 **~1.0 ms** (0.19: 2.21 ms; the ~1.25 ms saved is the
+   formatting), `|servo - imu|` p50 still ~0.8 ms (the fake servos: edge to release, unchanged).
+   From `stats`: `out_overflow` 0, `imu.missed` 0, the drdy report `paced`; the `cpu` busy figure
+   should drop from 0.19's 29.9 % to about 18 % (~1.25 ms of every 10 ms, in the `tick` stage).
+2. **The diagnostic build**, the same board:
+   ```sh
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-diag --define COPROC_DIAG_FRAME_STAGES=1
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-diag
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   ```
+   `… 0.20 usbfix diag`. Want `taken` → `built` ~0.15 ms (the frame's members written), `built` →
+   `stamped` a few µs, so `stamped` p50 ≈ `release` p50 + ~0.15 ms ≈ ~1.0 ms, and `ages`' `imu age
+   at emission` p50 the same within a bucket. A `taken` → `stamped` still near 1.4 ms would say the
+   board does not run what qemu counted: report it with both outputs.
+3. **The read-only Feetech build**, if the HD-1910 (ID 12, joint mask 0x1000) is on the bus as on
+   the one-servo bench:
+   ```sh
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-ft --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-ft
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
+   ```
+   `… 0.20 usbfix feetech-ro`: no `seq` gaps, `imu age at emission` p50 ~1.1 ms (0.19: 2.34 ms),
+   `|servo - imu|` p50 ~0.18 ms as before, every servo read answered (`bus.timeouts` not rising).
+4. **Record** the three runs with the date and firmware strings in coproc.md §6.6, beside 0.19's
+   table above, and upload the plain build last.
 
 ### Trying it on a bare board (a plan for the bench)
 
@@ -1633,8 +1685,10 @@ the signs of step 5, and the time of step 6.
 - **A `stats` answer that costs no frame** (0.17): host-tested, cross-compiled, run against
   `coproc_pty` and `robotd`; not yet on the board. The bench check is [below](#a-stats-answer-costs-no-frame-017).
 - **The BMI270 off the loop** (0.19): checked on the board on 2026-12-03
-  ([what it showed](#seen-on-the-board-2026-12-03)). Not yet seen: a robot's load, and why
-  `age_us.imu` did not fall as expected.
+  ([what it showed](#seen-on-the-board-2026-12-03)). Not yet seen: a robot's load. Why
+  `age_us.imu` did not fall as expected is the frame's formatting (coproc.md §6.6).
+- **The frame written directly** (0.20): host-tested, cross-compiled, run against `coproc_pty`;
+  not yet on the board. The bench check is [above](#the-frame-written-directly-020).
 - **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
   it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),

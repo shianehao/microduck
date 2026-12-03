@@ -31,6 +31,7 @@ set(COPROC_TEST_SOURCES
   test/test_cmd_scan.cpp
   test/test_byte_ring.cpp
   test/test_state_json.cpp
+  test/test_state_text.cpp
   test/test_memory.cpp
   test/test_status_led.cpp
   test/test_feetech_protocol.cpp

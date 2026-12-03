@@ -27,8 +27,8 @@ class FrameStages {
     ServoIn,   // the first pass that found the servo read done
     Release,   // both reads in: the frame released, streamState begins
     Taken,     // the servo and IMU readings taken by the core: the frame's formatting begins
-    Built,     // the JSON document built
-    Stamped,   // serialized; `age_us` stamped — this is `age_us.imu`
+    Built,     // every member but `age_us` written into the line (a document through 0.19)
+    Stamped,   // `age_us` stamped — this is `age_us.imu`
     Queued,    // the line handed to the link's queue
     UsbWait,   // not after the edge: queued → last byte handed to USB (the sketch's account)
     STAGES
