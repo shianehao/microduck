@@ -784,10 +784,16 @@ fn apply_servo_gate(
                 && let Some(path) = cfg.slot(slot)
                 && let Some(why) = servos_refusal(path, family)
             {
-                tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+                tracing::error!(
+                    slot = slot.as_str(),
+                    "{why}; this robot's own policy runs anyway"
+                );
             }
         } else if !Slot::SKILLS.contains(&slot) {
-            tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+            tracing::error!(
+                slot = slot.as_str(),
+                "{why}; this robot's own policy runs anyway"
+            );
         }
     }
     for skill in policy_params.resolved().skills {
@@ -11704,6 +11710,129 @@ mod tests {
         );
         let reason = errors.get(Slot::Walk).expect("the reason is kept");
         assert!(reason.contains("51"), "and it names the shape: {reason}");
+    }
+
+    /// A policy file in its own directory, with a manifest beside it that claims `servos` (or
+    /// says nothing about them). Own directory, because `manifest.json` is per directory.
+    fn policy_with_claim(
+        root: &std::path::Path,
+        name: &str,
+        servos: Option<&str>,
+    ) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = match servos {
+            Some(s) => format!(r#"{{"robot":{{"model":"microduck","servos":"{s}"}}}}"#),
+            None => r#"{"robot":{"model":"microduck"}}"#.to_owned(),
+        };
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        dir.join("policy.onnx")
+    }
+
+    /// **The servo gate at startup, for slots.** An override whose manifest names the other family
+    /// falls back to the robot's own and says why; a matching claim, an absent one and an unknown
+    /// bus keep it.
+    #[test]
+    fn a_slot_for_the_other_servos_falls_back_at_startup() {
+        use params::ServoFamily::{Hd1910, Xl330};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wrong = policy_with_claim(dir.path(), "wrong", Some("hd1910"));
+        let right = policy_with_claim(dir.path(), "right", Some("xl330"));
+        let silent = policy_with_claim(dir.path(), "silent", None);
+
+        let mut policy = params::PolicyParams::default();
+        policy.set_slot(Slot::Walk, Some(wrong.clone()));
+        policy.set_slot(Slot::Stand, Some(right.clone()));
+        policy.set_slot(Slot::SitStand, Some(silent.clone()));
+        policy.set_slot(Slot::Roulade, Some(wrong.clone()));
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut policy, &mut errors, Some(Xl330));
+
+        assert_eq!(*policy.slot(Slot::Walk), None, "mismatch falls back");
+        assert_eq!(*policy.slot(Slot::Roulade), None, "a skill slot too");
+        assert_eq!(*policy.slot(Slot::Stand), Some(right.clone()), "matching");
+        assert_eq!(*policy.slot(Slot::SitStand), Some(silent), "absent");
+        for slot in [Slot::Walk, Slot::Roulade] {
+            let why = errors.get(slot).expect("the reason is kept");
+            assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        }
+        assert!(errors.get(Slot::Stand).is_none() && errors.get(Slot::SitStand).is_none());
+        assert_eq!(
+            policy.resolved().walk,
+            PathBuf::from(params::POLICY_DIR).join("velstand.onnx")
+        );
+
+        // The other way round, on the same files.
+        let mut policy = params::PolicyParams::default();
+        policy.set_slot(Slot::Stand, Some(right));
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut policy, &mut errors, Some(Hd1910));
+        assert_eq!(*policy.slot(Slot::Stand), None);
+        assert!(errors.get(Slot::Stand).is_some());
+
+        // Unknown family: everything is kept.
+        let mut policy = params::PolicyParams::default();
+        policy.set_slot(Slot::Walk, Some(wrong.clone()));
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut policy, &mut errors, None);
+        assert_eq!(*policy.slot(Slot::Walk), Some(wrong));
+        assert!(errors.get(Slot::Walk).is_none());
+    }
+
+    /// A skill for the other servos is not offered, and `robot.do` refuses it with the gate's
+    /// message; one that matches, or says nothing, is offered. Nothing leaves the config.
+    #[test]
+    fn a_skill_for_the_other_servos_is_refused_when_started() {
+        use params::ServoFamily::Xl330;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill = |name: &str, path| params::SkillDef {
+            name: name.into(),
+            path: Some(path),
+            duration: 1.0,
+            ..Default::default()
+        };
+        let mut params = Params::default();
+        params.policy.skills = vec![
+            skill(
+                "wave",
+                policy_with_claim(dir.path(), "wave", Some("hd1910")),
+            ),
+            skill("bow", policy_with_claim(dir.path(), "bow", Some("xl330"))),
+            skill("nod", policy_with_claim(dir.path(), "nod", None)),
+        ];
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut params.policy, &mut errors, Some(Xl330));
+        assert_eq!(params.policy.skills.len(), 3, "nothing is deleted");
+        assert!(errors.0.is_empty(), "a skill is not a slot");
+
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        s.policies
+            .store(Arc::new(PolicyNames::of(&params.policy.resolved())));
+        s.homed.store(true, Ordering::Relaxed);
+        let intents = Arc::new(Intents::new());
+        intents.set_enabled(true);
+        let ask = |name: &str| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams { skill: name.into() }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let refused = ask("wave");
+        assert!(!refused.accepted);
+        let why = refused.reason.unwrap();
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert_eq!(intents.take_skills().skills, 0, "a refusal must not queue");
+        assert!(ask("bow").accepted);
+        assert!(ask("nod").accepted);
     }
 
     /// **Only overrides are dropped.** An official path that will not load is a broken release,

@@ -59,7 +59,7 @@ a policy only on a claim that is present and wrong.
 | `obs_len` | int | fetch | `61`, or `65` for the mouth family; refused if it is neither |
 | `action_len` | int | fetch | `14`, or `15` for the mouth family; refused if it is neither — and the pair must be `61`/`14` or `65`/`15` |
 | `robot.model` | str | fetch | `microduck`; refused if another robot |
-| `robot.servos` | str | fetch, load | `xl330` or `hd1910` (case-insensitive): the actuator it was trained for; refused if present and not the servo family on this robot's bus — see below |
+| `robot.servos` | str | fetch, load, startup, skills | `xl330` or `hd1910` (case-insensitive): the actuator it was trained for; refused if present and not the servo family on this robot's bus — see below |
 | `robot.hw_rev`, `robot.control_hz` | | display | `1`, `50` |
 | `name` | str | skills | what a client asks for; defaults to the file's stem |
 | `description` | str | display | one line, untrusted — what `policy search` shows under each hit, and `policy fetch` on the way in |
@@ -94,6 +94,14 @@ HD-1910-C001). `robotd` knows its bus's family: the Dynamixel bus is `xl330`; a 
   (`robotctl policy add` and `load`, in `updaterd`, beside `robot.model`) and at **load**
   (`robot.loadPolicy`, in `robotd`, from the `manifest.json` beside the file: the set's, or the
   one a fetch keeps next to what it downloaded).
+- **At startup, once the bus family is known**, `robotd` holds what the config and the installed set
+  name to the same rule (and again on every `[policy]` reload). A slot override that fails falls
+  back to the robot's own policy, the reason is in `robot.policies` and `robot.health` shows
+  degraded, and an ERROR names both families. A slot whose own (installed set) policy fails keeps
+  running, with the ERROR: there is nothing else to run. A **skill** that fails, whether from
+  `robotctl policy add`, a `[[policy.skill]]` entry or the installed set, is not offered and
+  `robot.do` refuses it with the same message. Nothing is deleted from disk or config, so it
+  returns on a bus it fits.
 - **Absent**: accepted. A policy that says nothing is not evidence, so every XL330 policy whose
   manifest omits it behaves as before. Words outside the vocabulary are a note for a person and
   read as absent.

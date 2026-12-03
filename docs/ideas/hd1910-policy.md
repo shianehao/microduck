@@ -85,7 +85,8 @@ that will (step 1 of §4) compares both, under both parameter sets.
    - `robotd` knows the servo family on its bus (Dynamixel `xl330`; a co-processor whose hello names
      a Feetech driver `hd1910`; fake servos unknown; `[bus] servos` overrides) and logs it at start.
    - `robot.servos` is checked ([`policy-manifest.md`](../policy-manifest.md)): present and
-     different from the bus is refused at fetch and at load, absent or an unknown bus is accepted.
+     different from the bus is refused at fetch, at load and at startup (config slots, skills and the
+     installed set), absent or an unknown bus is accepted.
    - An HD-1910 bus resolves `gain` 142 (P 5 through P = kp · 0.0353, with D 0 in the firmware) and
      `action_scale` 0.83 (the community policy's effective scale) when `[policy]` does not set
      them; an explicit value wins. **Both are provisional**, until step 1's step response measures
@@ -95,9 +96,8 @@ that will (step 1 of §4) compares both, under both parameter sets.
      action by nominal/measured — fits a Feetech servo at a fixed P is not known (§5).
 
    What remains: a policy trained for the HD-1910 (item 4) that says `robot.servos = "hd1910"`;
-   re-measuring both presets; the `hello` of a board that answers late (startup waits 0.5 s for it,
-   then calls the family unknown and accepts); and a set already installed on the board is not
-   re-checked when the bus changes under it.
+   re-measuring both presets; and the `hello` of a board that answers late (startup waits 0.5 s for
+   it, then calls the family unknown and accepts).
 6. **Power** before any of it walks: a battery or ≥ 10 A bus, a soft start, input capacitance
    (see the commissioning page).
 
