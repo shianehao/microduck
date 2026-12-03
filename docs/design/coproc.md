@@ -583,6 +583,14 @@ So servo and IMU are now one sampling instant to within the request's time (one 
 - One outlier of 1.5–2 ms per 30 s run (14 of 2955 frames between 0.5 and 1 ms while streaming).
 - The A/B's 0–3.9 ms (not 0.14's 0–7.8) is a phase: the two free schedules' offset at boot.
 
+**Age at use under 0.15** (2026-12-03, `robotd --no-policy` idle on the same bench, after PR #23):
+servo p50 8.7 ms, p95 13.3 ms; IMU p50 8.9 ms — about half 0.14's 16.1 ms, because a frame now
+leaves as soon as its read is in rather than up to a period later. That is **below the training's
+15–30 ms**: the policy has not seen observations this fresh. A retrain should widen the delay
+randomisation down to ~5 ms (`docs/ideas/hd1910-policy.md` §4); until then `robotd` could hold an
+observation back to land in the trained range, which is a choice for when a policy runs on these
+servos, not now.
+
 ## 5. The watchdog is the co-processor's
 
 With no acknowledgement on the critical path, only the co-processor can tell that commands have
