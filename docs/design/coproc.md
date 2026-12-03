@@ -241,7 +241,10 @@ succeeded), `init_attempts`, `init_failures`, `restarts`, `reads`, `samples`, `d
 `internal_status`, `cross_sense` and `bias` (rad/s, trunk frame); since firmware 0.15 also the
 pacing by its data-ready pin, whose meaning §6.6 owns: `drdy` (`"paced"`, `"waiting"`,
 `"free (no edge)"`, `"off"` in a build without pacing, `"no capture"`), `drdy_edges`,
-`drdy_mismatch` and `drdy_skew_us_max`. Since firmware 0.9 the fakes
+`drdy_mismatch` and `drdy_skew_us_max`; since firmware 0.19 the port the BMI270 is read through,
+whose meaning §6.6 owns: `i2c` (`"twim"`, `"twim unavailable"`, or `"wire"` for mbed's Wire1),
+`xfer_max_us`, and with the TWIM `twim_errors`, `twim_timeouts` and `twim_recoveries` — and
+`read_max_us` there means the loop's share of a read, not the read. Since firmware 0.9 the fakes
 report themselves too, with `driver` `"fake"`: the fake servo bus sends `bus` (`cycles` its joint
 reads, every other counter 0), the fake IMU sends `imu` (`state` `running`, `ready`, and `reads`
 and `samples` its reads). **`driver` is how a host tells a fake from hardware** — the firmware
@@ -453,9 +456,10 @@ measured 2.3 ms typically, 7.8 at most). `age_us` says how far apart they are.
 default; §6.6 owns the pin, its capture and the fallback). The chip makes a sample every 5 ms on its
 own clock and raises INT1; the board stamps the edge in hardware. On every second edge
 (`IMU_SAMPLES_PER_STATE` = 2: 200 Hz over a 100 Hz stream) the loop, seeing it, first starts the
-servo sync read — before the IMU's own ~0.6–1.3 ms I2C read, while the servos answer into the
-receive ring by themselves — then reads the IMU sample, and the frame for that instant is emitted
-once the servo answers are in or the read's deadline has passed. So:
+servo sync read — before the IMU's own ~0.6 ms I2C read, while the servos answer into the
+receive ring by themselves — then starts the IMU's read (since 0.19 on the bus by itself while the
+loop runs; Wire1 blocked for ~1.3 ms), and the frame for that instant is emitted once the servo
+answers are in or the read's deadline has passed and the IMU's sample is in. So:
 
 - **The IMU's instant is the edge's captured time** (the data-ready marks the sample; nothing is
   subtracted), in place of 0.14's account from the sensor time's phase — which the firmware still
@@ -1086,9 +1090,10 @@ chip (`test/sim_bmi270.h`) alone and under the real core, and on synthetic motio
 on a bare board (below), and since firmware 0.8 it is **the default** (`COPROC_IMU_BMI270`, 1);
 `COPROC_IMU_BMI270=0` builds the fake IMU instead, and the firmware string then ends in `fakeimu`.
 
-**The chip.** The Nano 33 BLE Sense Rev2's BMI270 is on the board's internal I2C (`Wire1`, P0.14
-and P0.15) at 0x68, behind a switched supply and switched pull-ups that the board core turns on
-before the sketch starts (the sketch's comment cites the variant). Its start-up is Bosch's Sensor
+**The chip.** The Nano 33 BLE Sense Rev2's BMI270 is on the board's internal I2C (P0.14 SDA and
+P0.15 SCL: the core's `Wire1`, which since firmware 0.19 the sketch drives on its own, below) at
+0x68, behind a switched supply and switched pull-ups that the board core turns on before the sketch
+starts (the sketch's comment cites the variant). Its start-up is Bosch's Sensor
 API's (`bmi2.c` v2.71.8, cited per step in `bmi270_regs.h`): CHIP_ID 0x24, a soft reset, advanced
 power save off, Bosch's 8 KB configuration file uploaded in 64-byte chunks with INIT_CTRL 0 then
 1, INTERNAL_STATUS read until init_ok (first at 140 ms, as Bosch waits), the gyro's cross-axis
@@ -1152,9 +1157,61 @@ registers on the sensor time's tick — at 200 Hz, as bit 7 of the 25.6 kHz coun
 sample stands for — paced or not. A loop that stalls loses samples (`missed`) but not time. Should the BMI270's
 updates not line up with bit 7, an edge read counts a period too few or too many and the next
 corrects it, so the total stays right (on the bare board, 3 missed in a minute at rest). A read
-is ~0.6 ms of I2C at 400 kHz by count and blocks the loop for up to ~1.3 ms on the real bus
-(`read_max_us`), every 4 ms (paced, every 5 ms); a start-up step ~2 ms at most (`step_max_us`), so even a restart
-mid-walk never holds the loop for longer, and a start-up takes about 0.5 s.
+is ~0.6 ms of I2C at 400 kHz by count; through Wire1 it blocked the loop for up to ~1.3 ms on the
+real bus (`read_max_us`), every 4 ms (paced, every 5 ms) — since firmware 0.19 it is on the bus
+while the loop runs (below). A start-up step is ~2 ms at most (`step_max_us`; its transactions still
+block), so even a restart mid-walk never holds the loop for longer, and a start-up takes about 0.5 s.
+
+**The bus, without blocking the loop** (firmware 0.19, `COPROC_IMU_TWIM_DMA`, 1 by default). The
+data read is split: one loop pass starts it, a later one takes the sample once the bus is done, and
+the time between is the loop's. The driver asks its `I2cPort` for `startRead` and then `pollRead`
+until it is no longer pending; a port that can only block (Wire1, the tests' simulated chip) runs the
+read inside `startRead` and hands it over at once, so the driver has one path and the sample is the
+same either way — its data, its periods, its instant. The times the sample is reckoned from are the
+read's own (its start, the bus's end, the pass that started it), never the pass that took it: paced,
+the sample's instant stays the edge's captured time; unpaced, the sensor time's phase is counted
+back from the bus's end, which the board stamps in hardware. An edge that comes after the bus's end
+but before the pass that takes the sample is not the read's (it is the next sample's), so it does
+not unstamp it. The core waits for it: a paced frame leaves once the servo read is done **and** the
+IMU's read is in (`Imu::reading`), so it carries its own edge's sample, not the one 5 ms before, and
+`age_us.imu` is the bus time and a pass — ~0.6 ms where Wire1's blocking read made it ~1.3 ms. A
+read that fails ends at once and the frame leaves with the sample before, as a blocking failure did.
+
+The board's port is the nRF52840's **TWIM1, by EasyDMA, with no interrupt**, as the servo bus's
+UARTE (0.12): the register address out, a repeated start, the 24 bytes in (the LASTTX_STARTRX and
+LASTRX_STOP shorts) into the port's own RAM buffer; the loop polls STOPPED, and a PPI channel stamps
+it into TIMER3 (CC[4], the driver's clock). Wire1 is mbed's legacy TWI driver, which has no EasyDMA,
+on instance 0; mbed hands TWI/SPI instances out first free first and the sketch builds no mbed I2C
+or SPI, so instance 1 is the one nothing else would take, and the port refuses it (`i2c` `"twim
+unavailable"`) if anything has enabled it. The sketch's comment has the disassembly and the rest.
+Two errata apply: **219** (the 400 kHz setting's SCL low period, ~1.25 µs, is under fast mode's
+1.3 µs), so 400 kHz is written as Nordic's 390 kHz value, 0x06200000 — a read is 27 bytes, ~623 µs;
+and **89** (a disabled TWIM can draw ~400 µA while GPIOTE is in use, as the data-ready's channel
+is), so the one place the port disables it power-cycles it too. The logic is portable and
+host-tested (`core/twim_port.h`, `test/test_twim.cpp`, on a simulated TWIM, `test/sim_twim.h`):
+
+- **ERROR** (ERRORSRC: a NACK of the address or of a byte, an overrun) does not end a transfer; the
+  port sends RESUME and STOP, as nrfx does, and the read fails when STOPPED comes (`twim_errors`;
+  STOPPED with fewer bytes moved than asked counts there too).
+- **A transfer not stopped by its deadline** — its bytes' time twice over and 0.3 ms, ~1.5 ms for
+  the data read; a slave stretching SCL, or holding SDA — is sent STOP and fails (`twim_timeouts`).
+  The deadline is noticed by a later pass, not waited out.
+- **A STOP that does not end it within 0.1 ms** means the bus is held: the peripheral is disabled,
+  power-cycled, the bus cleared — SCL clocked up to nine times until SDA is released, then a stop
+  condition — and enabled again (`twim_recoveries`). That ~0.1 ms is the only time a data read holds
+  the loop on this port.
+- The driver sees each as a failed read (`i2c_errors`): ten in a row restart the chip, as before. A
+  bus that no clear frees fails every start-up, and the driver ends `failed`; no pass is held longer
+  than a blocking transaction's deadline and a recovery (~2 ms, the start-up's own cost).
+
+`read_max_us` is, since 0.19, **the loop's share of a data read** — the longest single half of it
+(starting the transfer, or taking its result) with the TWIM, a few µs; the whole read with Wire1, as
+before. `xfer_max_us` is the longest read on the bus, from its start to the bus's end (~623 µs with
+the TWIM). `COPROC_IMU_TWIM_DMA=0` builds Wire1 back, marked `wire1`, for the bench's A/B. The
+start-up (the 8 KB configuration, the settings) still blocks on either port: each transaction is
+started and polled to its end. **Not yet run on the board**: the repeated start, which the board
+has not sent this chip before (Wire1 sent a stop between the register and the read, as Arduino's
+library does), the bus time and `read_max_us` on the real bus, and the CPU it returns.
 
 **Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
 load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
@@ -1259,7 +1316,7 @@ stage's time — `rx_isr_us` says how much of it was the USB receive callback, a
 own interrupt work around that callback is not counted anywhere separately. A wait that spins
 counts as busy, which is right for headroom (the CPU can do nothing else then): the Feetech
 driver's transmit blocks 10 µs a byte inside `bus`, and Wire1's BMI270 read (~1.3 ms every 4 ms,
-§6.6) blocks inside `imu`. Time the CPU slept is not in wall at all — the cycle counter stops in
+§6.6) blocked inside `imu` until firmware 0.19 put it on the TWIM (still so in a `wire1` build). Time the CPU slept is not in wall at all — the cycle counter stops in
 WFI — and only the loop blocking in an RTOS wait (a Wire transfer that waits on a semaphore rather
 than spinning, say) would let mbed's idle thread run; `os_idle_us` over the run says whether that
 happened and how much, and the tool sets the meter's wall beside mbed's uptime. The cheapest
@@ -1276,6 +1333,10 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   firmware 0.8, not yet under a robot's servo load. The default build runs on a bare board with
   fake servos and the board's own BMI270. `coproc-firmware/README.md` tracks them.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
+- The BMI270's read on the TWIM (firmware 0.19, §6.6) is host-tested, cross-compiled and run against
+  `coproc_pty --bmi270 --twim`, not yet on the board: the repeated start, the bus time, the CPU it
+  returns, and `twim_errors`/`twim_timeouts` staying 0 are the bench's to see
+  (`coproc-firmware/README.md`, "The BMI270 off the loop").
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
   0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −

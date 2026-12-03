@@ -148,7 +148,13 @@
 // (core/bmi270.h). It is on the board itself, so this needs no wiring; checked on a bare board
 // (coproc.md §6.6). 0: the fake IMU, upright, still and always ready, as every default build
 // before 0.8 — `--define COPROC_IMU_BMI270=0` with tools/cross_compile.sh, as for the bus.
-//   COPROC_IMU_I2C_HZ 400000   the internal bus's clock. 100000 if `imu.i2c_errors` climbs.
+//   COPROC_IMU_I2C_HZ 400000   the internal bus's clock. 100000 if `imu.i2c_errors` climbs. With the
+//                              TWIM (below), 400000 is written as 390 kHz (nRF52840 errata 219).
+//   COPROC_IMU_TWIM_DMA 1      the sketch drives the TWIM itself (firmware 0.19, coproc.md §6.6): the
+//                              periodic data read goes by EasyDMA while the loop runs on, polled to
+//                              its end, no interrupt (Twim1, below). 0 puts back mbed's Wire1, whose
+//                              every read blocks the loop for ~1.3 ms — for an A/B on the bench
+//                              only; hello's `firmware` then ends in " wire1".
 //
 // What the core 4.6.0 variant shows (variants/ARDUINO_NANO33BLE/):
 // - The sensors sit on the internal I2C, `Wire1`: PIN_WIRE_SDA1 30 / PIN_WIRE_SCL1 31
@@ -167,6 +173,10 @@
 #ifndef COPROC_IMU_I2C_HZ
 #define COPROC_IMU_I2C_HZ 400000
 #endif
+#ifndef COPROC_IMU_TWIM_DMA
+#define COPROC_IMU_TWIM_DMA 1
+#endif
+#define COPROC_TWIM (COPROC_IMU_BMI270 && COPROC_IMU_TWIM_DMA)
 
 // ---------------------------------------------------------------------------------------------
 // Pacing by the BMI270's data-ready (firmware 0.15, coproc.md §4 and §6.6, README "Pacing by the
@@ -227,14 +237,18 @@
 #endif
 #include <feetech_bus.h>
 #endif
-#if COPROC_BUS_FEETECH || COPROC_DRDY
+#if COPROC_BUS_FEETECH || COPROC_DRDY || COPROC_TWIM
 extern "C" {
 #include "nrfx_ppi.h"
 }
 #endif
 #if COPROC_IMU_BMI270
-#include <Wire.h>
 #include <bmi270.h>
+#if COPROC_TWIM
+#include <twim_port.h>
+#else
+#include <Wire.h>
+#endif
 #endif
 #if COPROC_DRDY
 extern "C" {
@@ -248,11 +262,12 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.18 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.19 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
 // which 0.7 marked "bmi270" while it was the switch); "nodrdy" the BMI270 not paced by its
-// data-ready (default: paced, 0.15). They are for a person: what a program needs
+// data-ready (default: paced, 0.15); "wire1" the BMI270 read through mbed's Wire1, blocking
+// (default: the sketch's own TWIM transfers, 0.19). They are for a person: what a program needs
 // to know — whether the servos or the IMU are fakes — the hello result says in `bus.driver` and
 // `imu.driver` (since 0.9, coproc.md §3.2.1).
 #if !COPROC_BUS_FEETECH
@@ -274,8 +289,13 @@ extern "C" {
 #else
 #define COPROC_IMU_NAME ""
 #endif
+#if COPROC_IMU_BMI270 && !COPROC_IMU_TWIM_DMA
+#define COPROC_I2C_NAME " wire1"
+#else
+#define COPROC_I2C_NAME ""
+#endif
 #define COPROC_FIRMWARE \
-  "microduck-coproc/0.18 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
+  "microduck-coproc/0.19 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME
 
 namespace {
 
@@ -412,11 +432,12 @@ class UsbLink : public coproc::Link {
 };
 constexpr char UsbLink::kState[];
 
-#if COPROC_BUS_FEETECH || COPROC_DRDY
+#if COPROC_BUS_FEETECH || COPROC_DRDY || COPROC_TWIM
 // ---------------------------------------------------------------------------------------------
 // TIMER3 as a free-running 1 MHz clock (16 MHz / 2^4), 32 bits, wrapping as micros() does: the
 // Feetech port's micros() and its byte stamps (CC[0] the time now, CC[1] the newest byte, CC[2] the
-// first after a flush) and the data-ready's edge stamp (CC[3]), so all of them are on one clock.
+// first after a flush), the data-ready's edge stamp (CC[3]) and the TWIM's end of transfer (CC[4];
+// TIMER3 has six), so all of them are on one clock.
 // Started once, by whichever needs it first, and never cleared after. Only the loop captures CC[0].
 bool usTimerStarted = false;
 void usTimerStart() {
@@ -875,8 +896,211 @@ coproc::FakeBus bus;
 #endif
 
 #if COPROC_IMU_BMI270
-// Wire1, the internal I2C, as the driver's I2cPort. One transaction a call, blocking until done;
-// false on a NACK or a bus error (endTransmission's non-zero, a short requestFrom).
+#if COPROC_TWIM
+// ---------------------------------------------------------------------------------------------
+// The internal I2C on the TWIM, by EasyDMA, polled (firmware 0.19, coproc.md §6.6). The logic —
+// deadlines, a NACK, a held bus, the counters — is core/twim_port.h's, host-tested on a simulated
+// peripheral; this class is its register pokes, and decides nothing.
+//
+// Why not Wire1: mbed's I2C on this board is nrfx's legacy TWI driver (core 4.6.0's libmbed.a:
+// i2c_api.o calls nrfx_twi_init/nrfx_twi_xfer, never nrfx_twim; disassembled as for the USB bug,
+// coproc.md §6.2) — the TWI without EasyDMA, a byte at a time — and Wire1 waits for the whole
+// transaction, the register write and the read as two: a 24-byte data read measured ~1.3 ms of the
+// loop (`imu.read_max_us`) for ~0.6 ms of bus, every 5 ms when paced.
+// The TWIM moves the register address out, makes a repeated start and moves the burst in by itself
+// (the LASTTX_STARTRX and LASTRX_STOP shorts), so the loop starts it and comes back for the bytes.
+//
+// Which instance, and why it is ours: the nRF52840 has two TWI-capable instances, each sharing its
+// ID and registers with an SPI master/slave (0x40003000: SPIM0/SPIS0/TWIM0/TWIS0/SPI0/TWI0;
+// 0x40004000: the same with 1). mbed hands them out per driver object, first free first (core 4.6.0's
+// pinmap_ex.o, `pin_instance_i2c`/`pin_instance_spi`, one table for both: the variant's PinMap_I2C
+// and PinMap_SPI are empty, so no pin pair is tied to an instance). Wire1, in a build that uses it,
+// therefore gets instance 0; a library that began Wire or SPI would too. This build constructs no
+// mbed I2C or SPI at all (Wire.h is not even included), and takes instance 1, the one mbed would hand
+// out last; begin() refuses it if anything has enabled it (its ENABLE register, shared by all six,
+// non-zero), and then `imu.i2c` reads "twim unavailable" and the BMI270 is reported as not answering.
+// Its interrupt stays off (INTEN 0, and nothing enables its NVIC line: mbed's i2c_init, which would,
+// is never run).
+//
+// Errata (nRF52840 errata sheet), and what this does about each:
+// - 219, "TWIM: I2C timing spec is violated at 400 kHz": the SCL low period at the 400 kHz setting is
+//   ~1.25 µs where the I2C fast mode requires 1.3 µs (the BMI270's datasheet too). The workaround is
+//   the FREQUENCY value 0x06200000, ~390 kHz: used for COPROC_IMU_I2C_HZ 400000. A data read is then
+//   27 bytes × 9 bits / 390 kHz ≈ 623 µs on the bus.
+// - 89, "TWI: Static 400 µA current while using GPIOTE": with GPIOTE in use (the data-ready's IN
+//   channel is) a TWIM that has been disabled can keep drawing ~400 µA until it is power-cycled
+//   through its undocumented POWER register at offset 0xFFC (write 0, read, write 1). Current is not
+//   this USB-powered board's concern, but the only place this disables the TWIM is recover(), and it
+//   power-cycles there — which also resets the peripheral whole, as a recovery wants (every register
+//   is written again after).
+// - 109 (TWIM and EasyDMA with the CPU in WFE) is the nRF52832's, not the nRF52840's.
+//
+// Resources: TWIM1; P0.14 (SDA) and P0.15 (SCL), as Wire1 had them (the variant's I2C_SDA1/SCL1);
+// TIMER3's CC[4] and one PPI channel from nrfx's allocator (STOPPED → TIMER3 CAPTURE[4]: the
+// transfer's end in hardware, the sample's clock when it is not paced). Without the channel the port
+// uses the time it saw STOPPED.
+class Twim1 : public coproc::TwimHw {
+ public:
+  bool begin() {
+    usTimerStart();
+    NRF_TWIM_Type* t = NRF_TWIM1;
+    if (t->ENABLE != 0) return false;  // mbed's I2C or SPI, or a library, has instance 1
+    sda_ = static_cast<uint32_t>(I2C_SDA1);
+    scl_ = static_cast<uint32_t>(I2C_SCL1);
+    if (sda_ >= 32 || scl_ >= 32) return false;  // P0 only, below
+    nrf_ppi_channel_t ch = static_cast<nrf_ppi_channel_t>(0xFF);
+    nrfx_ppi_channel_alloc(&ch);
+    if (ch < 20) {
+      NRF_PPI->CH[ch].EEP = reinterpret_cast<uint32_t>(&t->EVENTS_STOPPED);
+      NRF_PPI->CH[ch].TEP = reinterpret_cast<uint32_t>(&NRF_TIMER3->TASKS_CAPTURE[4]);
+      NRF_PPI->CHENSET = 1u << ch;
+      stamps_ = true;
+    }
+    twim_ = t;
+    configure();
+    return true;
+  }
+
+  bool ready() override { return twim_ != nullptr; }
+
+  void start(uint8_t addr, const uint8_t* tx, size_t txLen, uint8_t* rx, size_t rxLen) override {
+    NRF_TWIM_Type* t = twim_;
+    t->SHORTS = 0;
+    t->EVENTS_STOPPED = 0;
+    t->EVENTS_ERROR = 0;
+    t->EVENTS_SUSPENDED = 0;
+    t->EVENTS_LASTTX = 0;
+    t->EVENTS_LASTRX = 0;
+    t->ERRORSRC = t->ERRORSRC;  // write 1 to clear
+    t->ADDRESS = addr;
+    t->TXD.PTR = reinterpret_cast<uint32_t>(tx);
+    t->TXD.MAXCNT = txLen;
+    if (rxLen > 0) {
+      t->RXD.PTR = reinterpret_cast<uint32_t>(rx);
+      t->RXD.MAXCNT = rxLen;
+      t->SHORTS = TWIM_SHORTS_LASTTX_STARTRX_Msk | TWIM_SHORTS_LASTRX_STOP_Msk;
+    } else {
+      t->SHORTS = TWIM_SHORTS_LASTTX_STOP_Msk;
+    }
+    t->TASKS_STARTTX = 1;
+  }
+
+  bool stopped() override { return twim_->EVENTS_STOPPED != 0; }
+
+  uint32_t takeError() override {
+    NRF_TWIM_Type* t = twim_;
+    if (!t->EVENTS_ERROR) return 0;
+    t->EVENTS_ERROR = 0;
+    uint32_t e = t->ERRORSRC;
+    t->ERRORSRC = e;
+    return e != 0 ? e : 0x80000000u;  // the event without a source: an error all the same
+  }
+
+  void stop() override {
+    twim_->TASKS_RESUME = 1;
+    twim_->TASKS_STOP = 1;
+  }
+
+  size_t txAmount() override { return twim_->TXD.AMOUNT; }
+  size_t rxAmount() override { return twim_->RXD.AMOUNT; }
+
+  // Disabled and power-cycled (errata 89), the bus cleared as the I2C specification's §3.1.16 has it
+  // — SCL clocked, up to nine times, until the slave lets SDA go, then a stop condition — and the
+  // TWIM set up again. ~0.1 ms, the one place this port holds the loop.
+  bool recover() override {
+    NRF_TWIM_Type* t = twim_;
+    t->ENABLE = TWIM_ENABLE_ENABLE_Disabled;
+    volatile uint32_t* power = reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uint32_t>(t) + 0xFFC);
+    *power = 0;
+    (void)*power;
+    *power = 1;
+    // Both lines open-drain outputs released high (the board's pull-ups and the pins' own), inputs
+    // connected so SDA can be read.
+    NRF_P0->OUTSET = (1u << scl_) | (1u << sda_);
+    const uint32_t od = (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
+                        (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) |
+                        (GPIO_PIN_CNF_PULL_Pullup << GPIO_PIN_CNF_PULL_Pos) |
+                        (GPIO_PIN_CNF_DRIVE_S0D1 << GPIO_PIN_CNF_DRIVE_Pos);
+    NRF_P0->PIN_CNF[scl_] = od;
+    NRF_P0->PIN_CNF[sda_] = od;
+    pause(5);
+    for (int i = 0; i < 9 && !sdaHigh(); ++i) {
+      NRF_P0->OUTCLR = 1u << scl_;
+      pause(5);
+      NRF_P0->OUTSET = 1u << scl_;
+      pause(5);
+    }
+    // A stop: SDA low while SCL is low, SCL high, then SDA high.
+    NRF_P0->OUTCLR = 1u << scl_;
+    pause(5);
+    NRF_P0->OUTCLR = 1u << sda_;
+    pause(5);
+    NRF_P0->OUTSET = 1u << scl_;
+    pause(5);
+    NRF_P0->OUTSET = 1u << sda_;
+    pause(5);
+    bool free = sdaHigh();
+    configure();
+    return free;
+  }
+
+  bool stoppedAt(uint32_t& us) override {
+    if (!stamps_) return false;
+    us = NRF_TIMER3->CC[4];
+    return true;
+  }
+
+  uint32_t micros() override { return usTimerNow(); }
+
+ private:
+  // The pins as nrfx's TWIM driver sets them (input, connected, pull-up, standard-0 disconnect-1:
+  // open drain), the instance's registers from scratch, no interrupt, enabled.
+  void configure() {
+    NRF_TWIM_Type* t = twim_;
+    const uint32_t pin = (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
+                         (GPIO_PIN_CNF_INPUT_Connect << GPIO_PIN_CNF_INPUT_Pos) |
+                         (GPIO_PIN_CNF_PULL_Pullup << GPIO_PIN_CNF_PULL_Pos) |
+                         (GPIO_PIN_CNF_DRIVE_S0D1 << GPIO_PIN_CNF_DRIVE_Pos);
+    NRF_P0->PIN_CNF[scl_] = pin;
+    NRF_P0->PIN_CNF[sda_] = pin;
+    t->ENABLE = TWIM_ENABLE_ENABLE_Disabled;
+    t->INTENCLR = 0xFFFFFFFFu;  // no interrupt, ever: the loop polls
+    t->SHORTS = 0;
+    t->PSEL.SCL = scl_;
+    t->PSEL.SDA = sda_;
+    t->TXD.LIST = 0;
+    t->RXD.LIST = 0;
+#if COPROC_IMU_I2C_HZ >= 400000
+    t->FREQUENCY = 0x06200000u;  // ~390 kHz: errata 219's workaround for the 400 kHz setting
+#elif COPROC_IMU_I2C_HZ >= 250000
+    t->FREQUENCY = TWIM_FREQUENCY_FREQUENCY_K250;
+#else
+    t->FREQUENCY = TWIM_FREQUENCY_FREQUENCY_K100;
+#endif
+    t->ENABLE = TWIM_ENABLE_ENABLE_Enabled;
+  }
+  bool sdaHigh() const { return (NRF_P0->IN >> sda_) & 1u; }
+  static void pause(uint32_t us) {
+    uint32_t start = usTimerNow();
+    while (usTimerNow() - start < us) {
+    }
+  }
+
+  NRF_TWIM_Type* twim_ = nullptr;
+  uint32_t sda_ = 0;
+  uint32_t scl_ = 0;
+  bool stamps_ = false;
+};
+
+Twim1 twim1;
+// A global, so its EasyDMA buffers (members) are in RAM.
+coproc::TwimPort imuPort(twim1);
+void beginImuBus() { twim1.begin(); }
+#else
+// COPROC_IMU_TWIM_DMA 0: Wire1, the internal I2C, as the driver's I2cPort, as before 0.19. One
+// transaction a call, blocking until done (the data read included: the driver's split read runs
+// whole inside startRead); false on a NACK or a bus error (endTransmission's non-zero, a short
+// requestFrom).
 class Wire1Port : public coproc::I2cPort {
  public:
   void begin() {
@@ -912,6 +1136,8 @@ class Wire1Port : public coproc::I2cPort {
 };
 
 Wire1Port imuPort;
+void beginImuBus() { imuPort.begin(); }
+#endif
 
 #if COPROC_DRDY
 // The BMI270's INT1 on COPROC_IMU_DRDY_PIN, captured in hardware (the switch's comment, at the top,
@@ -1218,7 +1444,7 @@ void setup() {
 #if COPROC_IMU_BMI270
   // Only the bus: the chip's start-up runs from the loop, a step a pass (coproc.md §6.6), so the
   // watchdog and the link run from power-on while it does.
-  imuPort.begin();
+  beginImuBus();
 #if COPROC_DRDY
   // The data-ready's capture; if it cannot be had, the driver reads on its own schedule.
   drdyPin.begin(COPROC_IMU_DRDY_PIN);
@@ -1269,8 +1495,10 @@ void loop() {
 #if COPROC_IMU_BMI270
   // The IMU's: a start-up step, or a data read and the fusion (coproc.md §6.6) — on each data-ready
   // edge when paced, first telling the core, which starts the servo read there (inside this stage:
-  // the request's ~0.1 ms of transmit is counted as `imu`, not `bus`); else every 4 ms. Timed inside
-  // `tick` too; its own longest step is `imu.step_max_us`.
+  // the request's ~0.1 ms of transmit is counted as `imu`, not `bus`); else every 4 ms. Since 0.19
+  // the read is started by one pass and its sample taken and fused by a later one, once the TWIM is
+  // done (the paced frame in `tick` waits for it); with Wire1 both in one. Timed inside `tick` too;
+  // its own longest step is `imu.step_max_us`, the read's share of the loop `imu.read_max_us`.
   imu.poll();
 #endif
   meter.mark(coproc::CpuMeter::Imu, meterNow());

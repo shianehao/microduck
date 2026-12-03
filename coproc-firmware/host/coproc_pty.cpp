@@ -8,7 +8,10 @@
 // 1.4 s after start, as on a bare board. Its INT1 is captured as the board captures it, so the
 // frames are paced by its data-ready (firmware 0.15, coproc.md §4) unless `--no-drdy` (the build
 // without pacing) or `--drdy-unwired` (a pin that never moves: the fallback). `--paced` paces the
-// fake IMU instead, on a simulated 200 Hz data-ready.
+// fake IMU instead, on a simulated 200 Hz data-ready. `--twim` (with `--bmi270`) puts the board's
+// non-blocking path between the driver and the chip (firmware 0.19, coproc.md §6.6): the TWIM port
+// (core/twim_port.h) on the tests' simulated peripheral (test/sim_twim.h), its transfers taking their
+// bus time at 390 kHz while the loop runs on.
 //
 // The fake IMU stays this tool's default although the board's build now runs the BMI270: what is
 // run against the pty is the host (`robotd`, the checker), and a fake that is ready at once keeps
@@ -34,6 +37,8 @@
 #include "coproc.h"
 #include "fake_hal.h"
 #include "sim_bmi270.h"
+#include "sim_twim.h"
+#include "twim_port.h"
 
 namespace {
 
@@ -101,6 +106,7 @@ int main(int argc, char** argv) {
   bool paced = false;
   bool noDrdy = false;
   bool unwired = false;
+  bool twim = false;
   coproc::Config config;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--link") == 0 && i + 1 < argc) {
@@ -115,9 +121,11 @@ int main(int argc, char** argv) {
       noDrdy = true;
     } else if (strcmp(argv[i], "--drdy-unwired") == 0) {
       unwired = true;
+    } else if (strcmp(argv[i], "--twim") == 0) {
+      twim = true;
     } else {
       fprintf(stderr,
-              "usage: %s [--link PATH] [--interval-ms N] [--paced | --bmi270 [--no-drdy | "
+              "usage: %s [--link PATH] [--interval-ms N] [--paced | --bmi270 [--twim] [--no-drdy | "
               "--drdy-unwired]]\n",
               argv[0]);
       return 2;
@@ -162,12 +170,19 @@ int main(int argc, char** argv) {
   chip.intWired = !unwired;
   coproc::Bmi270ImuOptions bmiOptions;
   if (!noDrdy) bmiOptions.sensor.drdy = &chip.int1;
-  static coproc::Bmi270Imu bmiImu(chip, bmiOptions);
+  static sim::Twim simTwim(chip);
+  static coproc::TwimPort twimPort(simTwim);
+  static coproc::Bmi270Imu bmiImu(twim ? static_cast<coproc::I2cPort&>(twimPort)
+                                       : static_cast<coproc::I2cPort&>(chip),
+                                  bmiOptions);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  config.firmware = bmi270 ? (noDrdy ? "microduck-coproc/0.18 pty bmi270-sim nodrdy"
-                                     : "microduck-coproc/0.18 pty bmi270-sim")
-                    : (fakeImu.paced ? "microduck-coproc/0.18 pty fakeimu paced"
-                                     : "microduck-coproc/0.18 pty fakeimu");
+  config.firmware =
+      bmi270 ? (twim ? (noDrdy ? "microduck-coproc/0.19 pty bmi270-sim twim nodrdy"
+                               : "microduck-coproc/0.19 pty bmi270-sim twim")
+                     : (noDrdy ? "microduck-coproc/0.19 pty bmi270-sim nodrdy"
+                               : "microduck-coproc/0.19 pty bmi270-sim"))
+             : (fakeImu.paced ? "microduck-coproc/0.19 pty fakeimu paced"
+                              : "microduck-coproc/0.19 pty fakeimu");
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();
@@ -200,7 +215,9 @@ int main(int argc, char** argv) {
     }
     meter.mark(coproc::CpuMeter::Drain, meterNow());
     if (bmi270) {
-      chip.t_us = 1000000 + (monotonicUs() - startUs);
+      // Never back: a blocking transfer on the simulated TWIM moved it on by its bus time.
+      uint64_t real = 1000000 + (monotonicUs() - startUs);
+      if (real > chip.t_us) chip.t_us = real;
       bmiImu.poll();
     } else {
       fakeImu.poll();

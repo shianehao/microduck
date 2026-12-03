@@ -10,7 +10,10 @@
 //   more than a start-up does. Running, it reads one 24-byte burst (status, data, sensor time)
 //   every `readPeriodUs`: faster than the 200 Hz samples, so none is missed while the loop keeps
 //   up; the drdy bit says whether a read found a new one, and the sensor time how many sample
-//   periods passed since the last.
+//   periods passed since the last. Since firmware 0.19 that read is split, through the port's
+//   startRead/pollRead: one poll starts it, a later one takes the sample once the bus is done, so a
+//   port that transfers by DMA (the board's TWIM) holds the loop for neither half; a port that
+//   blocks finishes it in the same poll, and the sample is the same either way.
 // - **Failures**: a start-up that fails is retried `maxInitAttempts` times, then the driver stays
 //   `failed` — `ready` false for good, the reason in `last_error`. A failed data read is not a
 //   sample (the frame is skipped if no sample is fresh); `maxReadFailures` in a row, or no new
@@ -40,6 +43,12 @@ namespace coproc {
 
 // One I2C bus, as the driver needs it. Each call is one transaction and may block until it is
 // done (at 400 kHz, 22.5 µs a byte: the driver's longest, a config chunk, is ~1.6 ms).
+//
+// Since firmware 0.19 a port may also run the periodic data read without blocking (coproc.md
+// §6.6): `startRead` begins it and returns, `pollRead` says later whether it is done. The defaults
+// run the blocking `read` inside `startRead` and hand its result to the first `pollRead`, so a port
+// that only blocks (Wire1, the tests' simulated chip) needs nothing more, and the driver takes the
+// same path either way.
 class I2cPort {
  public:
   virtual ~I2cPort() = default;
@@ -50,6 +59,39 @@ class I2cPort {
   virtual bool read(uint8_t addr, uint8_t reg, uint8_t* data, size_t len) = 0;
   // Microseconds from an arbitrary origin, wrapping at 2^32 like Arduino's micros().
   virtual uint32_t micros() = 0;
+
+  enum class Xfer : uint8_t {
+    Pending,  // still on the bus
+    Done,     // `data` holds what was read
+    Failed,   // a NACK, a bus error, a timeout, or no read started
+  };
+  // Begins what read() does, without waiting: `data` must stay valid until pollRead() has said Done
+  // or Failed, and nothing else may use the port before then. False: not started (the port is busy
+  // or cannot); the caller counts it as a failed read.
+  virtual bool startRead(uint8_t addr, uint8_t reg, uint8_t* data, size_t len) {
+    splitOk_ = read(addr, reg, data, len);
+    splitEndUs_ = micros();
+    splitPending_ = true;
+    return true;
+  }
+  // Where the read startRead() began stands. Never waits. Done or Failed end it, with `endUs` the
+  // moment the bus finished on micros() — as near as the port can say: a port that stamps the end in
+  // hardware gives that, not the time it was asked.
+  virtual Xfer pollRead(uint32_t& endUs) {
+    if (!splitPending_) return Xfer::Failed;
+    splitPending_ = false;
+    endUs = splitEndUs_;
+    return splitOk_ ? Xfer::Done : Xfer::Failed;
+  }
+  // The port's own counters for hello's `imu` (ImuStats' `i2c` and `twim*` members); none by default.
+  virtual void stats(ImuStats& out) { (void)out; }
+
+ private:
+  // The default split read: done inside startRead(), handed over by pollRead(). (Inline, as every
+  // member here: the class has no key function, so the tests, built with RTTI, get its typeinfo.)
+  bool splitPending_ = false;
+  bool splitOk_ = false;
+  uint32_t splitEndUs_ = 0;
 };
 
 // The BMI270's INT1 as the board captures it (coproc.md §6.6): rising edges counted and the newest
@@ -151,6 +193,9 @@ class Bmi270 {
 
   State state() const { return state_; }
   bool running() const { return state_ == State::Running; }
+  // A data read is on the bus (started by one poll, to be finished by a later one): its sample is
+  // not taken yet. Only with a port that reads without blocking (I2cPort::startRead).
+  bool reading() const { return reading_; }
   static const char* stateName(State s);
   // Fills the driver's part of `out`.
   void stats(ImuStats& out) const;
@@ -165,7 +210,12 @@ class Bmi270 {
   void fail(uint32_t now, const char* why);
   void restart(uint32_t now);
   void step(uint32_t now);
+  // A data read, in two halves: readData decides whether one is due and starts it (and finishes it
+  // at once when the port has already read it, as a blocking port has); finishData takes the
+  // sample once the port says the read is done. Either half alone is one poll.
   bool readData(uint32_t now, Bmi270Sample& out);
+  bool finishData(Bmi270Sample& out);
+  bool readFailed(uint32_t now);
   void startPacing(uint32_t now);
 
   I2cPort& port_;
@@ -192,6 +242,14 @@ class Bmi270 {
   uint32_t lastNewUs_ = 0;
   bool haveDataRead_ = false;
   uint32_t lastDataReadUs_ = 0;  // when the last successful data read began
+  // The data read on the bus (`reading_`): what readData knew when it started it.
+  bool reading_ = false;
+  bool rdOnEdge_ = false;   // started on a data-ready edge
+  uint32_t rdEdges_ = 0;    // the capture's count then, and the edge's time
+  uint32_t rdEdgeUs_ = 0;
+  uint32_t rdNowUs_ = 0;    // the poll that started it
+  uint32_t rdStartUs_ = 0;  // just before the port was asked
+  uint8_t rdBuf_[24];       // bmi270::BURST_LEN; the port fills it
 
   // Stats.
   const char* lastError_ = "";
@@ -199,7 +257,7 @@ class Bmi270 {
   uint8_t internalStatus_ = 0;
   uint32_t initAttempts_ = 0, initFailures_ = 0, restarts_ = 0, reads_ = 0, samples_ = 0,
            duplicates_ = 0, missed_ = 0, i2cErrors_ = 0, saturated_ = 0, readMaxUs_ = 0,
-           stepMaxUs_ = 0, initMs_ = 0;
+           xferMaxUs_ = 0, stepMaxUs_ = 0, initMs_ = 0;
   uint32_t drdyEdges_ = 0, drdyMismatch_ = 0, drdySkewUsMax_ = 0;
 };
 
@@ -224,6 +282,7 @@ class Bmi270Imu : public Imu {
   bool read(ImuSample& out) override;
   bool stats(ImuStats& out) override;
   void setDrdyListener(DrdyListener* listener) override { sensor_.setListener(listener); }
+  bool reading() override { return sensor_.reading(); }
 
   const Bmi270& sensor() const { return sensor_; }
   const ImuFusion& fusion() const { return fusion_; }

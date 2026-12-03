@@ -119,8 +119,10 @@ void Coproc::tick() {
   if (framePending_) {
     // A paced frame waits for the servo read its edge started — without holding anything up: the
     // watchdog above has run and a `cmd` is applied as it arrives. The bus's own deadline ends a
-    // read whose answers do not all come; a period is the most this waits even so.
-    if (!bus_.readDone(frameToken_) &&
+    // read whose answers do not all come; a period is the most this waits even so. Since 0.19 it
+    // waits for the IMU's read of the edge's sample too, which is on the bus while the loop runs
+    // (coproc.md §6.6): without it the frame would carry the sample before, 5 ms older.
+    if ((!bus_.readDone(frameToken_) || imu_.reading()) &&
         since(clock_.nowUs(), frameAtUs_) < static_cast<int32_t>(cfg_.stateIntervalMs * 1000u)) {
       return;
     }
@@ -879,6 +881,16 @@ void Coproc::writeCounters(JsonText& t, bool full) {
     t.u32("still_windows", ims.stillWindows);
     t.u32("read_max_us", ims.readMaxUs);
     t.u32("step_max_us", ims.stepMaxUs);
+    // Since 0.19, the port and the transfer's own time (coproc.md §6.6).
+    if (ims.i2c != nullptr && ims.i2c[0] != '\0') {
+      t.string("i2c", ims.i2c);
+      t.u32("xfer_max_us", ims.xferMaxUs);
+    }
+    if (ims.twim) {
+      t.u32("twim_errors", ims.twimErrors);
+      t.u32("twim_timeouts", ims.twimTimeouts);
+      t.u32("twim_recoveries", ims.twimRecoveries);
+    }
     t.u32("chip_id", ims.chipId);
     t.u32("internal_status", ims.internalStatus);
     t.i32("cross_sense", ims.crossSense);
