@@ -912,8 +912,9 @@ torque, has not been done, and needs the owner's go-ahead**, given at the bench 
    `late_bytes` 0, every answer in by 268 µs, and the 5 ms margin changed nothing. mbed's driver
    needs its interrupt within 10 µs of every byte and the board's critical sections are longer.
    Firmware 0.12 receives by EasyDMA into a ring the hardware refills by itself
-   (`COPROC_FEETECH_RX_DMA`, on by default). **To confirm on the bench** (not yet done), build and
-   upload 0.12, then the same two runs:
+   (`COPROC_FEETECH_RX_DMA`, on by default). **Confirmed on the bench** (2026-12-03): 2021/2021 idle,
+   2022/2022 streaming, 0 bytes lost, every error counter 0; the `mbedrx` A/B lost 790 bytes and
+   answered 929/2022. To repeat it, build and upload 0.12, then the same two runs:
    ```sh
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
      --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000

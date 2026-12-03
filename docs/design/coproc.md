@@ -687,8 +687,12 @@ STARTTX a packet, blocking until ENDTX: the same 10 µs a byte the driver alread
 mbed's two interrupts per byte. Resources: UARTE1, TIMER3, TIMER4, one PPI channel, and a second
 channel and a group for the first-byte stamp with `COPROC_FEETECH_UART_PROBE` (the default).
 `COPROC_FEETECH_RX_DMA=0` builds mbed's path back, marked ` mbedrx` in hello's `firmware`, for an
-A/B on the bench only. **Pending the bench**: on 0.12, `replies` = `cycles`, `uart_rx_bytes` =
-`rx_bytes`, and `bad_frames`, `junk_bytes`, `cut` 0, idle and streaming (the README's step 3).
+A/B on the bench only. **Confirmed on the bench** (2026-12-03, one HD-1910, ID 12, 5 V, read-only):
+on 0.12, 2021 of 2021 reads answered idle and 2022 of 2022 streaming, `uart_rx_bytes` = `rx_bytes`
+= 21 × `cycles`, and `bad_frames`, `junk_bytes`, `cut`, `rx_overflow` and the UART errors 0; 16742
+of 16742 over the whole session, `check` and a hand-turned horn included (4030 `state` frames with
+no `seq` gap). The A/B build (`mbedrx`) on the same board and wires lost 790 bytes and answered
+929 of 2022 — the 0.11 numbers — so the cause was mbed's receive path, and the ring fixes it.
 
 **The rule.** A receive path for the bus must not depend on interrupt latency: on this board a
 critical section of tens of microseconds is normal, and at 1 Mbps a byte is 10 µs. `uart_rx_bytes −
