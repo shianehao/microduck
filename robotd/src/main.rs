@@ -535,6 +535,9 @@ struct PolicyNames {
     /// The ones of those that start seated — the only skills a seated robot will start, and the
     /// ones a standing robot will not. See [`params::EntryPose`].
     seated: Vec<String>,
+    /// Skills this robot has but will not offer, with why: their manifest names the other servo
+    /// family. `robot.do` answers a request for one with the reason.
+    refused: Vec<(String, String)>,
 }
 
 impl PolicyNames {
@@ -556,6 +559,7 @@ impl PolicyNames {
                 .filter(|s| s.entry_pose == params::EntryPose::Seated)
                 .map(|s| s.name.clone())
                 .collect(),
+            refused: policy.refused_skills.clone(),
         }
     }
 }
@@ -733,6 +737,67 @@ fn slot_report(
 /// configuration because a dylib was not installed. `docs/design/policy-channel-design.md` §5.
 fn drop_unloadable_overrides(policy_params: &mut params::PolicyParams, errors: &mut SlotErrors) {
     drop_unloadable_overrides_with(policy_params, errors, duck_control::policy::validate)
+}
+
+/// Hold the policies `policy_params` names to the servo family on the bus, once it is known
+/// (`docs/policy-manifest.md`, `robot.servos`; `docs/ideas/hd1910-policy.md` §4 item 5).
+///
+/// The same [`servos_refusal`] `robot.loadPolicy` applies, so a config written before the bus
+/// changed, a skill added with `robotctl policy add` and an installed set are held to it too:
+///
+/// - a slot **override** that fails costs its slot, like an unloadable one: it falls back to
+///   the robot's own, the reason lands in `errors`, and an ERROR names both families;
+/// - a slot whose **own** policy fails (the installed set's, for a bus it was not trained for) is
+///   left running, with an ERROR — a robot with no walking network has nothing to run;
+/// - a **skill** that fails is left out of the skills on offer and refused when asked for
+///   (`PolicyParams::refused_skills`), whichever file or table entry it came from.
+///
+/// Nothing is deleted. An unknown family accepts everything, and so does an absent claim.
+fn apply_servo_gate(
+    policy_params: &mut params::PolicyParams,
+    errors: &mut SlotErrors,
+    family: Option<params::ServoFamily>,
+) {
+    policy_params.refused_skills.clear();
+    if family.is_none() || !policy_params.enabled {
+        return;
+    }
+    for slot in Slot::ALL {
+        let cfg = policy_params.resolved();
+        let Some(path) = cfg.slot(slot) else {
+            continue;
+        };
+        let Some(why) = servos_refusal(path, family) else {
+            continue;
+        };
+        if policy_params.slot(slot).is_some() {
+            tracing::error!(
+                slot = slot.as_str(),
+                path = %path.display(),
+                "{why}; falling back to this slot's default"
+            );
+            errors.set(slot, why);
+            policy_params.set_slot(slot, None);
+            // The default it fell back to is held to the same rule below.
+            let cfg = policy_params.resolved();
+            if !Slot::SKILLS.contains(&slot)
+                && let Some(path) = cfg.slot(slot)
+                && let Some(why) = servos_refusal(path, family)
+            {
+                tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+            }
+        } else if !Slot::SKILLS.contains(&slot) {
+            tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+        }
+    }
+    for skill in policy_params.resolved().skills {
+        if let Some(path) = skill.resolved_path()
+            && let Some(why) = servos_refusal(&path, family)
+        {
+            tracing::error!(skill = %skill.name, "{why}; the skill is not offered");
+            policy_params.refused_skills.push((skill.name, why));
+        }
+    }
 }
 
 /// Where the mouth is wanted, as a servo angle — the one answer a mouth-family policy's command
@@ -2973,6 +3038,7 @@ async fn control_loop<T: RobotIo>(
             ),
         }
         policy_params.bus_servos = family;
+        apply_servo_gate(&mut policy_params, &mut slot_errors, family);
         policy_cfg = policy_params.resolved();
         state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
         state.policy_slots.store(Arc::new(slot_report(
@@ -6780,6 +6846,14 @@ fn dispatch(
                 proto::IntentResult::refused(reason)
             } else if queue_skill(state, intents, &p.skill) {
                 proto::IntentResult::accepted()
+            } else if let Some((_, why)) = state
+                .policies
+                .load()
+                .refused
+                .iter()
+                .find(|(name, _)| *name == p.skill)
+            {
+                proto::IntentResult::refused(why.clone())
             } else {
                 let known = do_names(&state.policies.load(), &state.emotions);
                 proto::IntentResult::refused(if known.is_empty() {

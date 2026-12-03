@@ -2412,6 +2412,12 @@ pub struct PolicyParams {
     /// `gain` and `action_scale` presets in [`Self::resolved_with`].
     #[serde(skip)]
     pub bus_servos: Option<ServoFamily>,
+    /// Skills `robotd` will not offer on this bus, as `(name, reason)`: their manifest names the
+    /// other servo family. Set by `robotd` once the family is known, never read from the file,
+    /// and dropped from [`Self::resolved_skills`] — nothing is deleted from disk or from
+    /// `[[policy.skill]]`, so the entry comes back on a bus it fits.
+    #[serde(skip)]
+    pub refused_skills: Vec<(String, String)>,
     /// First-order low-pass on the head joint targets, `1.0` = pass-through. Default 0.5
     /// in both modes — the value the alpha policies are *trained* with, so it must match
     /// or transfer degrades. (The roller preset used to ship it off; the prototype rebased
@@ -3104,6 +3110,9 @@ pub struct ResolvedPolicy {
     pub sitstand_ramp_s: f64,
     /// The one-shot skills, config merged over the built-ins, in priority order.
     pub skills: Vec<SkillDef>,
+    /// Skills left out of `skills` because their manifest names the other servo family, with the
+    /// reason each is refused by when asked for.
+    pub refused_skills: Vec<(String, String)>,
     pub voltage_adapt: bool,
     pub nominal_voltage: f64,
 }
@@ -3196,6 +3205,8 @@ impl PolicyParams {
         // A skill whose path is the `"none"` sentinel is switched off, which is how a built-in is
         // removed without a second mechanism for it.
         resolved.retain(|s| s.resolved_path().is_some());
+        // A skill whose manifest names the other servo family is not offered on this bus.
+        resolved.retain(|s| self.refused_skills.iter().all(|(name, _)| *name != s.name));
         resolved
     }
 
@@ -3360,6 +3371,7 @@ impl PolicyParams {
             sitstand_rise_s: seat.map_or(DEFAULT_SITSTAND_RISE_S, |t| t.rise_s),
             sitstand_ramp_s: seat.map_or(DEFAULT_SITSTAND_RAMP_S, |t| t.ramp_s),
             skills,
+            refused_skills: self.refused_skills.clone(),
             voltage_adapt: self.voltage_adapt,
             nominal_voltage: self.nominal_voltage,
         }
@@ -3459,6 +3471,7 @@ impl Default for PolicyParams {
             standing_gain_ratio: 0.8,
             gain: None,
             bus_servos: None,
+            refused_skills: Vec::new(),
             head_lowpass: None,
             legs_lowpass: None,
             ground_pick_period: None,
