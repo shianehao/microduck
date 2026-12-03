@@ -978,7 +978,7 @@ robot.
 
 | method | answer |
 |---|---|
-| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1; its counters live since API 76, from a periodic `stats`, §3.2.3), with how old the readings the loop used were (`coproc.ages`, §4) |
+| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1; its counters live since API 76, from a periodic `stats`, §3.2.3), with how old the readings the loop used were (`coproc.ages`, §4) and, since API 77, the torque the servos read back (`coproc.torque_read`, §3.2.1; reported, never judged) |
 | `robot.safeToRestart` | false while the policy is enabled and the robot is moving |
 | `robot.modelApi` | constant |
 

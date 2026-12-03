@@ -297,6 +297,20 @@ pub struct BusCounters {
     /// Absent on an older firmware: the joints that are not on the bus are then only guessable
     /// from a reading of exactly 0.
     pub present: Option<u32>,
+    /// What the driver reads back of the servos' control registers, since protocol 5 (firmware
+    /// 0.18; coproc.md §6.5): the read-back transactions and their answers.
+    pub ctl_reads: Option<u64>,
+    pub ctl_replies: Option<u64>,
+    /// A bit per joint (`JOINT_NAMES` order) read back since the last control write, and the
+    /// subset of those holding torque on.
+    pub ctl_known: Option<u32>,
+    pub torque_read: Option<u32>,
+    /// A bit per joint whose Kp, Kd, Ki, torque limit or torque differs from what was last sent.
+    pub ctl_mismatch: Option<u32>,
+    /// The first known joint's registers 50, 51 and 48, as that servo holds them.
+    pub kp_read: Option<u32>,
+    pub kd_read: Option<u32>,
+    pub limit_read: Option<u32>,
 }
 
 /// The IMU driver's counters (coproc.md §6.6).
@@ -362,9 +376,21 @@ pub struct CoprocStatus {
     /// How old the readings the loop used were, on this link (coproc.md §4). `None` before the
     /// link has opened.
     pub ages: Option<AgeReport>,
+    /// Torque as the servos hold it, a bit per joint in `JOINT_NAMES` order, from the newest `slow`
+    /// that carried it (protocol 5), and how long ago that `slow` arrived. `None`: unknown.
+    pub torque_read: Option<u32>,
+    pub torque_read_age: Option<Duration>,
+    /// Torque as the board's latch last reported it, which `torque_read` is compared with.
+    pub torque: Option<bool>,
 }
 
 impl CoprocStatus {
+    /// Whether the servos' read-back torque agrees with the board's latch: a mask with any joint
+    /// on reads as on, as in the log line. `None` when either is unknown.
+    pub fn torque_read_agrees(&self) -> Option<bool> {
+        Some((self.torque_read? != 0) == self.torque?)
+    }
+
     /// The joints the board's bus driver reads, a bit per joint in `JOINT_NAMES` order, when the
     /// firmware says (0.16): from the newest `stats`, else from `hello`, since a mask does not
     /// change within a run and a `stats` answer that was cut down may not carry it. `None`: the
@@ -661,6 +687,8 @@ struct Latest {
     /// Torque as the servos hold it, a bit per joint, from the last `slow` (protocol 5); `None`
     /// when that `slow` did not carry it.
     torque_read: Option<u32>,
+    /// When the `slow` that carried `torque_read` arrived.
+    torque_read_at: Option<Instant>,
     /// Consecutive `slow`s whose `torque_read` disagreed with `torque`.
     torque_read_disagreements: u32,
     /// The answer to this link's `hello`, and when it arrived.
@@ -859,6 +887,9 @@ impl CoprocIo {
             ages: self
                 .opened
                 .map(|opened| self.ages().report(opened.elapsed())),
+            torque_read: latest.torque_read,
+            torque_read_age: latest.torque_read_at.map(|at| at.elapsed()),
+            torque: latest.torque,
         }
     }
 
@@ -1586,6 +1617,7 @@ fn take_state(state: StateFrame, shared: &Shared) {
             .torque_read
             .and_then(|v| v.as_u64())
             .and_then(|m| u32::try_from(m).ok());
+        latest.torque_read_at = latest.torque_read.map(|_| Instant::now());
         // Judged once per `slow`, against the latch in the same frame.
         latest.torque_read_disagreements = match (torque, latest.torque_read) {
             (Some(on), Some(mask)) if (mask != 0) != on => {
@@ -2241,6 +2273,11 @@ mod tests {
         settle(&mut io).expect("a state");
         assert!(eventually(|| io.read_back_torque() == Some(0x1000)));
         assert!(!io.torque_read_disagrees);
+        // Health's view: the mask, how long ago it arrived, and that it agrees with the latch.
+        let status = io.status();
+        assert_eq!(status.torque_read, Some(0x1000));
+        assert!(status.torque_read_age.is_some());
+        assert_eq!(status.torque_read_agrees(), Some(true));
         // The servo dropped torque: one slow is not enough, two are.
         for seq in 2..4 {
             mcu.write_all(state_with(seq, 0.0, &slow("true", Some(0))).as_bytes())
@@ -2258,6 +2295,7 @@ mod tests {
             .unwrap();
         assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(5)));
         assert_eq!(io.read_back_torque(), None);
+        assert_eq!(io.status().torque_read_agrees(), None, "unknown, not off");
         mcu.write_all(state_with(6, 0.0, &slow("true", Some(0x1000))).as_bytes())
             .unwrap();
         assert!(eventually(|| io.lock().state.map(|s| s.seq) == Some(6)));
@@ -2821,5 +2859,26 @@ mod tests {
         assert_eq!(bus.present, Some(0x7FFF));
         let old: BusCounters = serde_json::from_str(r#"{"driver":"fake"}"#).unwrap();
         assert_eq!(old.present, None);
+    }
+
+    /// Protocol 5's read-back members of `bus` are read when sent and absent when not.
+    #[test]
+    fn the_bus_read_back_members_are_read_when_sent() {
+        let bus: BusCounters = serde_json::from_str(
+            r#"{"driver":"feetech","ctl_reads":900,"ctl_replies":897,"ctl_known":4096,"torque_read":4096,"ctl_mismatch":0,"kp_read":32,"kd_read":24,"limit_read":1000}"#,
+        )
+        .unwrap();
+        assert_eq!((bus.ctl_reads, bus.ctl_replies), (Some(900), Some(897)));
+        assert_eq!((bus.ctl_known, bus.torque_read), (Some(4096), Some(4096)));
+        assert_eq!(bus.ctl_mismatch, Some(0));
+        assert_eq!(
+            (bus.kp_read, bus.kd_read, bus.limit_read),
+            (Some(32), Some(24), Some(1000))
+        );
+        let old: BusCounters = serde_json::from_str(r#"{"driver":"feetech"}"#).unwrap();
+        assert_eq!(
+            (old.ctl_reads, old.torque_read, old.kp_read),
+            (None, None, None)
+        );
     }
 }

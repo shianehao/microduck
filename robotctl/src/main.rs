@@ -3184,6 +3184,14 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
             ),
         );
     }
+    if let Some(b) = &c.bus
+        && let Some(line) = render_ctl_read_back(b)
+    {
+        more(&mut out, line);
+    }
+    if let Some(line) = render_torque_read(c) {
+        more(&mut out, line);
+    }
     if counters {
         more(
             &mut out,
@@ -3214,6 +3222,59 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
         more(&mut out, format!("check: {}", concerns.join("; ")));
     }
     out
+}
+
+/// The bus' read-back of the servos' control registers (`coproc.md` §6.5, firmware 0.18): the
+/// transactions and answers, the joints read back and those whose settings differ from what was
+/// sent, and the first known joint's gains and limit. `None` when the firmware sends none of it.
+fn render_ctl_read_back(b: &proto::CoprocBusCounters) -> Option<String> {
+    if b.ctl_reads.is_none()
+        && b.ctl_replies.is_none()
+        && b.ctl_known.is_none()
+        && b.ctl_mismatch.is_none()
+        && b.kp_read.is_none()
+    {
+        return None;
+    }
+    let n = |v: Option<u64>| v.map_or_else(|| "?".to_owned(), |v| v.to_string());
+    let mask = |v: Option<u32>| v.map_or_else(|| "?".to_owned(), |v| format!("{v:#06x}"));
+    let mut line = format!(
+        "ctl   {} read-backs · {} answered · known {} · mismatch {}",
+        n(b.ctl_reads),
+        n(b.ctl_replies),
+        mask(b.ctl_known),
+        mask(b.ctl_mismatch),
+    );
+    if let (Some(kp), Some(kd), Some(limit)) = (b.kp_read, b.kd_read, b.limit_read) {
+        line.push_str(&format!(
+            " · first known joint Kp {kp} Kd {kd} limit {limit}"
+        ));
+    }
+    Some(line)
+}
+
+/// The torque the servos read back (`coproc.md` §3.3.1, §6.5; firmware 0.18) and whether it agrees
+/// with the board's latch. Reported, never judged. `None` when the firmware sends no read-back, or
+/// has not read every present joint since its last control write: unknown, not off.
+fn render_torque_read(c: &proto::CoprocHealth) -> Option<String> {
+    let mask = c.torque_read?;
+    let ago = c
+        .torque_read_age_ms
+        .map(|ms| format!("{:.1} s ago", ms as f64 / 1000.0));
+    let detail = match (c.torque_read_agrees, ago) {
+        (Some(true), Some(ago)) => format!(" (agrees, {ago})"),
+        (Some(true), None) => " (agrees)".to_owned(),
+        (Some(false), Some(ago)) => {
+            format!(" (DISAGREES with the torque the board reports, {ago})")
+        }
+        (Some(false), None) => " (DISAGREES with the torque the board reports)".to_owned(),
+        (None, Some(ago)) => format!(" ({ago})"),
+        (None, None) => String::new(),
+    };
+    Some(format!(
+        "torque read back: {} {mask:#06x}{detail}",
+        if mask != 0 { "on" } else { "off" },
+    ))
 }
 
 /// The co-processor's ages lines (`coproc.md` §4): how old the servo and IMU readings were when
@@ -8700,6 +8761,56 @@ mod tests {
         assert!(
             with_coproc(c).contains("as it reported when the link opened (11 s ago)"),
             "rendered"
+        );
+    }
+
+    /// The torque the servos read back is one line, saying plainly when it disagrees, and nothing
+    /// when the firmware does not send it; the `ctl` line follows the bus line.
+    #[test]
+    fn health_shows_the_torque_the_servos_read_back() {
+        let mut c = a_coproc();
+        let out = with_coproc(c.clone());
+        assert!(!out.contains("torque read back"), "{out}");
+        assert!(!out.contains("ctl "), "{out}");
+
+        c.bus = Some(proto::CoprocBusCounters {
+            driver: Some("feetech".into()),
+            ctl_reads: Some(900),
+            ctl_replies: Some(897),
+            ctl_known: Some(0x1000),
+            torque_read: Some(0x1000),
+            ctl_mismatch: Some(0),
+            kp_read: Some(32),
+            kd_read: Some(24),
+            limit_read: Some(1000),
+            ..Default::default()
+        });
+        c.torque_read = Some(0x1000);
+        c.torque_read_age_ms = Some(300);
+        c.torque_read_agrees = Some(true);
+        let out = with_coproc(c.clone());
+        assert!(
+            out.contains("torque read back: on 0x1000 (agrees, 0.3 s ago)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "ctl   900 read-backs · 897 answered · known 0x1000 · mismatch 0x0000 · \
+                 first known joint Kp 32 Kd 24 limit 1000\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("check:"), "reported, never judged: {out}");
+
+        c.torque_read = Some(0);
+        c.torque_read_agrees = Some(false);
+        let out = with_coproc(c);
+        assert!(
+            out.contains(
+                "torque read back: off 0x0000 (DISAGREES with the torque the board reports, \
+                 0.3 s ago)\n"
+            ),
+            "{out}"
         );
     }
 

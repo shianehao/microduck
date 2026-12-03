@@ -769,7 +769,23 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// 0.16 answers `stats` with method-not-found, `robotd` says so once and keeps showing the
 /// connect-time snapshot, and the motor-temperature mean falls back to leaving out readings of
 /// exactly 0.0 where `present` is absent. Nothing is refused in either direction.
-pub const API_VERSION: u32 = 76;
+///
+/// # v77 — the torque the servos read back
+///
+/// [`CoprocHealth::torque_read`], [`CoprocHealth::torque_read_age_ms`],
+/// [`CoprocHealth::torque_read_agrees`] and the `ctl_*` / `torque_read` / `kp_read` / `kd_read` /
+/// `limit_read` members of [`CoprocBusCounters`]: what the co-processor's firmware reads back of
+/// the servos' control registers (`coproc.md` §3.3.1, §6.5; protocol 5, firmware 0.18), so
+/// `robotctl health` shows the torque the servos hold rather than only the torque that was sent.
+/// Reported, never judged: `torque_read_agrees` says whether the mask agrees with the board's
+/// latch, `robotctl health` says so plainly, and neither it nor a mismatch reaches `healthy`, nor
+/// does anything act on one. All are optional, so a v76 client reading a v77 robot ignores them
+/// and a v77 client reading a v76 robot shows nothing for them. **Install consequence:** the data
+/// needs this `robotd` and a v77 `robotctl` together with firmware 0.18 on the co-processor
+/// (`coproc-firmware/`); a firmware before 0.18 sends no read-back and the fields stay absent. A
+/// board that has not yet read every present joint back since its last control write also leaves
+/// `torque_read` absent: unknown, not off. Nothing is refused in either direction.
+pub const API_VERSION: u32 = 77;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -5440,6 +5456,19 @@ pub struct CoprocHealth {
     /// the link opened.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ages: Option<CoprocAges>,
+    /// Torque as the servos hold it, read back from them: a bit per joint ([`JOINT_NAMES`] order)
+    /// holding torque on (v77, firmware 0.18). Unlike the counters above it is the newest `slow`'s,
+    /// and [`Self::torque_read_age_ms`] says how long ago that arrived. Absent: the firmware does
+    /// not say, or has not read every present joint back since its last control write — unknown,
+    /// not off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torque_read: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torque_read_age_ms: Option<u64>,
+    /// Whether [`Self::torque_read`] agrees with the torque the board's latch reports (a mask with
+    /// any joint on reads as on). Reported, never judged. Absent when either is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torque_read_agrees: Option<bool>,
 }
 
 /// One distribution of durations in µs. Percentiles are read from a histogram with 0.1 ms buckets
@@ -5549,6 +5578,28 @@ pub struct CoprocBusCounters {
     /// reading of exactly 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub present: Option<u32>,
+    /// What the driver reads back of the servos' control registers (v77, firmware 0.18;
+    /// `coproc.md` §6.5): transactions and answers, and a bit per joint ([`JOINT_NAMES`] order)
+    /// read back since the last control write (`ctl_known`), holding torque on (`torque_read`) and
+    /// whose settings differ from what was sent (`ctl_mismatch`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctl_reads: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctl_replies: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctl_known: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torque_read: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctl_mismatch: Option<u32>,
+    /// The first known joint's registers 50, 51 and 48 as that servo holds them; absent until one
+    /// joint is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kp_read: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kd_read: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_read: Option<u32>,
 }
 
 /// The co-processor's IMU driver (`coproc.md` §6.6), from its boot.
@@ -9520,6 +9571,57 @@ mod tests {
             ..fake
         };
         assert!(half.bus_is_fake() && !half.imu_is_fake());
+    }
+
+    /// v77: the read-back members are absent from a v76 robot's report and stay absent when
+    /// serialised again; set, they round-trip, and none of them is a concern.
+    #[test]
+    fn the_torque_read_back_is_optional_and_round_trips() {
+        let old: CoprocHealth = serde_json::from_str(
+            r#"{"connected":true,"links":1,"restarts":0,"garbled":0,"refused":0,
+                "counters_live":true,"bus":{"driver":"feetech","cycles":1,"present":4096}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                old.torque_read,
+                old.torque_read_age_ms,
+                old.torque_read_agrees
+            ),
+            (None, None, None)
+        );
+        let bus = old.bus.as_ref().unwrap();
+        assert_eq!(
+            (bus.ctl_reads, bus.torque_read, bus.kp_read),
+            (None, None, None)
+        );
+        let text = serde_json::to_string(&old).unwrap();
+        for member in ["torque_read", "ctl_", "kp_read", "kd_read", "limit_read"] {
+            assert!(!text.contains(member), "{member} in {text}");
+        }
+
+        let new = CoprocHealth {
+            connected: true,
+            bus: Some(CoprocBusCounters {
+                ctl_reads: Some(900),
+                ctl_replies: Some(897),
+                ctl_known: Some(0x1000),
+                torque_read: Some(0x1000),
+                ctl_mismatch: Some(0),
+                kp_read: Some(32),
+                kd_read: Some(32),
+                limit_read: Some(1000),
+                ..Default::default()
+            }),
+            torque_read: Some(0x1000),
+            torque_read_age_ms: Some(300),
+            torque_read_agrees: Some(false),
+            ..Default::default()
+        };
+        let back: CoprocHealth =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+        assert!(back.concerns().is_empty(), "reported, never judged");
     }
 
     /// v76: `counters_live` and `bus.present` are absent from a v75 robot's report and default to

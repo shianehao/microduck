@@ -1677,6 +1677,9 @@ impl CoprocSample {
         let mut health = self.health.clone();
         let since = self.at.elapsed().as_millis() as u64;
         health.counters_age_ms = health.counters_age_ms.map(|age| age.saturating_add(since));
+        health.torque_read_age_ms = health
+            .torque_read_age_ms
+            .map(|age| age.saturating_add(since));
         health
     }
 }
@@ -1738,6 +1741,14 @@ fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHe
             refused: b.refused,
             stale: b.stale,
             present: b.present.or(present),
+            ctl_reads: b.ctl_reads,
+            ctl_replies: b.ctl_replies,
+            ctl_known: b.ctl_known,
+            torque_read: b.torque_read,
+            ctl_mismatch: b.ctl_mismatch,
+            kp_read: b.kp_read,
+            kd_read: b.kd_read,
+            limit_read: b.limit_read,
         }),
         imu: imu.map(|m| proto::CoprocImuCounters {
             driver: m.driver.clone(),
@@ -1751,6 +1762,14 @@ fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHe
             restarts: m.restarts,
             saturated: m.saturated,
         }),
+        // The newest `slow`'s read-back, with its age (moved on in `CoprocSample::now`): reported,
+        // never judged.
+        torque_read: status.torque_read,
+        torque_read_age_ms: status
+            .torque_read
+            .and(status.torque_read_age)
+            .map(|age| age.as_millis() as u64),
+        torque_read_agrees: status.torque_read_agrees(),
         // Live, unlike the counters above: sampled with the rest of the slow sensors, once a
         // second, so at most that much behind when health is asked.
         ages: status.ages.as_ref().map(|a| {
@@ -9050,6 +9069,76 @@ mod tests {
         );
     }
 
+    /// The servos' read-back torque and the bus' `ctl_*` members are carried as the board sent
+    /// them; a disagreement with the latch is said, an unknown one is not, and the age moves on.
+    #[test]
+    fn coproc_health_carries_the_torque_read_back() {
+        use duck_control::coproc::{BoardCounters, BusCounters, CoprocStatus};
+        let mut status = CoprocStatus {
+            connected: true,
+            links: 1,
+            stats: Some(BoardCounters {
+                bus: Some(BusCounters {
+                    ctl_reads: Some(900),
+                    ctl_replies: Some(897),
+                    ctl_known: Some(0x1000),
+                    torque_read: Some(0x1000),
+                    ctl_mismatch: Some(0),
+                    kp_read: Some(32),
+                    kd_read: Some(24),
+                    limit_read: Some(1000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            stats_age: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
+        let none = coproc_health(&status);
+        assert_eq!(
+            (
+                none.torque_read,
+                none.torque_read_age_ms,
+                none.torque_read_agrees
+            ),
+            (None, None, None),
+            "unknown, not off"
+        );
+        let bus = none.bus.unwrap();
+        assert_eq!((bus.ctl_reads, bus.ctl_replies), (Some(900), Some(897)));
+        assert_eq!(
+            (bus.ctl_known, bus.torque_read, bus.ctl_mismatch),
+            (Some(0x1000), Some(0x1000), Some(0))
+        );
+        assert_eq!(
+            (bus.kp_read, bus.kd_read, bus.limit_read),
+            (Some(32), Some(24), Some(1000))
+        );
+
+        // Read back as on while the latch says on: agrees; the age is the sample's, moved on by
+        // `CoprocSample::now`.
+        status.torque_read = Some(0x1000);
+        status.torque_read_age = Some(Duration::from_millis(300));
+        status.torque = Some(true);
+        let sample = CoprocSample {
+            health: coproc_health(&status),
+            at: Instant::now() - Duration::from_millis(200),
+        };
+        let health = sample.now();
+        assert_eq!(health.torque_read, Some(0x1000));
+        assert_eq!(health.torque_read_agrees, Some(true));
+        assert!(health.torque_read_age_ms.unwrap() >= 500);
+        // Off in every servo while the latch says on: disagrees, and is still only reported.
+        status.torque_read = Some(0);
+        let health = coproc_health(&status);
+        assert_eq!(health.torque_read, Some(0));
+        assert_eq!(health.torque_read_agrees, Some(false));
+        assert!(health.concerns().is_empty());
+        // The latch not known: nothing to compare with.
+        status.torque = None;
+        assert_eq!(coproc_health(&status).torque_read_agrees, None);
+    }
+
     /// `robot.rest` on a robot that cannot sit (no policy driving) is what is left of a rest: a
     /// servo reboot, every servo, here and now — and no power-off. The sit-first path needs a
     /// policy and therefore ONNX Runtime, so it is exercised on a board rather than here.
@@ -10823,7 +10912,7 @@ mod tests {
             for seq in 1..=20 {
                 std::thread::sleep(Duration::from_millis(5));
                 let line = format!(
-                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok","age_us":{{"servo":6000,"imu":1500}}}}}}"#
+                    r#"{{"method":"state","params":{{"seq":{seq},"positions":{zeros},"velocities":{zeros},"imu":{{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}},"watchdog":"ok","torque":true,"slow":{{"volts":7.4,"temps_c":{zeros},"torque_read":4096}},"age_us":{{"servo":6000,"imu":1500}}}}}}"#
                 ) + "\n";
                 if mcu.write_all(line.as_bytes()).is_err() {
                     break;
@@ -10839,6 +10928,11 @@ mod tests {
         .expect("adopted");
 
         let health = s.health().coproc.expect("published with the pose");
+        // Protocol 5's read-back reaches health, with its age and whether it agrees with the latch.
+        assert_eq!(health.torque_read, Some(0x1000));
+        assert_eq!(health.torque_read_agrees, Some(true));
+        assert!(health.torque_read_age_ms.is_some());
+        assert!(health.concerns().is_empty(), "reported, never judged");
         assert!(health.connected);
         assert_eq!(health.links, 1);
         assert_eq!(health.host_protocol, Some(duck_control::coproc::PROTOCOL));
