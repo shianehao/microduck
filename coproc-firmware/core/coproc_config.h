@@ -41,8 +41,9 @@
 namespace coproc {
 
 // The wire version (`coproc::PROTOCOL` on the host). 2 added `torque` to `state`; 3 added
-// `age_us` (coproc.md §3.3.1, §4).
-constexpr uint32_t PROTOCOL = 3;
+// `age_us` (coproc.md §3.3.1, §4); 4 added
+// the `stats` request and `bus.present` (§3.1, §3.2.1).
+constexpr uint32_t PROTOCOL = 4;
 
 // Joints in `duck_ipc_proto::JOINT_NAMES` order; every array on the wire has this many.
 constexpr size_t NUM_JOINTS = 15;

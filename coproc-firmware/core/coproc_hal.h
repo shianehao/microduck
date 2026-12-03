@@ -71,6 +71,10 @@ struct BusStats {
   uint32_t cycleMaxUs = 0;    // the longest read transaction, request to last answer
   uint32_t pollMaxUs = 0;     // the longest the driver held the loop in one step
   uint16_t stale = 0;         // a bit per joint (JOINT_IDS order) with no fresh reading now
+  // Since firmware 0.16: the joints the driver reads, a bit per joint in JOINT_IDS order (the fake
+  // has all of them). Reported as `bus.present` only by a driver that sets `hasPresent`.
+  bool hasPresent = false;
+  uint16_t present = 0;
 
   // Since firmware 0.11, the diagnosis of a line that loses answers (coproc.md §6.5): where the
   // bad frames came from, when answers arrive, what arrived too late, and what the board's

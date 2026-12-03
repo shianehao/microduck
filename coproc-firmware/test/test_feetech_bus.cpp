@@ -793,6 +793,23 @@ TEST(feetech_a_readings_age_runs_from_the_end_of_its_request) {
   CHECK_EQ(js.ageUs, r.line.now - txEnd);
 }
 
+// `bus.present` (0.16) is the mask the driver was given, so the host need not guess an absent
+// joint from a reading of 0.
+TEST(feetech_stats_report_the_present_mask) {
+  {
+    BusRig r(only(JOINT_12));
+    coproc::BusStats s;
+    CHECK(r.bus->stats(s));
+    CHECK(s.hasPresent);
+    CHECK_EQ(s.present, JOINT_12);
+  }
+  BusRig all;
+  coproc::BusStats s;
+  CHECK(all.bus->stats(s));
+  CHECK(s.hasPresent);
+  CHECK_EQ(s.present, uint16_t(0x7FFF));
+}
+
 // Fifteen servos: the oldest joint's age, and every joint of one read shares its request.
 TEST(feetech_the_age_is_the_oldest_joints) {
   BusRig r;

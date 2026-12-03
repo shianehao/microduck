@@ -7,7 +7,8 @@
     coproc_tool.py check --port PATH      the host's side, checking a co-processor against §3/§5
     coproc_tool.py check                  starts `fake` itself and checks that
     coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
-    coproc_tool.py stats --port PATH      the link, bus, imu and cpu counters a co-processor reports in hello
+    coproc_tool.py stats --port PATH      the link, bus, imu and cpu counters a co-processor reports (the
+                                          `stats` request, firmware 0.16; `hello` before that)
                                           (--seconds N [--stream]: over a run, idle or under traffic;
                                           the CPU's busy share and each loop stage's, firmware 0.13;
                                           the IMU's data-ready pacing and edges vs samples, 0.15)
@@ -42,8 +43,9 @@ import threading
 import time
 import tty
 
-# 2 added `torque` to `state`; 3 added `age_us` (coproc.md §3.3.1, §4).
-PROTOCOL = 3
+# 2 added `torque` to `state`; 3 added `age_us` (coproc.md §3.3.1, §4); 4 added the `stats` request and
+# `bus.present` (§3.1, §3.2.1).
+PROTOCOL = 4
 NUM_JOINTS = 15
 JOINT_IDS = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
 GOAL_PWM_MAX = 885
@@ -124,7 +126,8 @@ class Fake:
             params = {}
         if not isinstance(params, dict):
             return self.error(rid, -32602, "params must be an object")
-        handler = {"hello": self.hello, "cmd": self.cmd, "reboot": self.reboot}.get(method)
+        handler = {"hello": self.hello, "cmd": self.cmd, "reboot": self.reboot,
+                   "stats": self.stats}.get(method)
         if handler is None:
             return self.error(rid, -32601, "method not found")
         handler(rid, params)
@@ -143,7 +146,12 @@ class Fake:
         self.hold_ms, self.limp_ms = hold, limp
         # Fake servos and a fake IMU, and it says so as the firmware's fakes do (coproc.md §3.2.1).
         self.send({"id": rid, "result": {"protocol": PROTOCOL, "firmware": "coproc_tool.py fake",
-                                         "bus": {"driver": "fake"},
+                                         "bus": {"driver": "fake", "present": (1 << NUM_JOINTS) - 1},
+                                         "imu": {"driver": "fake", "state": "running", "ready": True}}})
+
+    def stats(self, rid, p):
+        # The same objects as hello's, no identity, and nothing changed (coproc.md §3.2).
+        self.send({"id": rid, "result": {"bus": {"driver": "fake", "present": (1 << NUM_JOINTS) - 1},
                                          "imu": {"driver": "fake", "state": "running", "ready": True}}})
 
     def cmd(self, rid, p):
@@ -702,6 +710,21 @@ def run_check(args) -> int:
     a = h.answer(rid)
     ok(code_of(a) == -32601, "an unknown method is answered -32601 with its id", json.dumps(a))
 
+    # `stats` (protocol 4): hello's counters, changing nothing; a firmware before 0.16 says -32601.
+    rid, t = h.request("stats", {})
+    a = h.answer(rid)
+    res = (a or {}).get("result")
+    ok(isinstance(res, dict) or code_of(a) == -32601,
+       "stats is answered with a result (or -32601 on a firmware before 0.16)", json.dumps(a))
+    if isinstance(res, dict):
+        ok("protocol" not in res and all(isinstance(res.get(k), dict) for k in ("bus", "imu")
+                                          if k in res),
+           "a stats result carries counter objects and no identity", json.dumps(res)[:200])
+        bus = res.get("bus")
+        if isinstance(bus, dict) and "present" in bus:
+            ok(isinstance(bus["present"], int) and 0 <= bus["present"] < (1 << NUM_JOINTS),
+               "bus.present is a bitmask of the joints", f"{bus['present']}")
+
     before = (h.latest() or {}).get("applied")
     rid, t = h.cmd(targets=pose[:-1])
     a = h.answer(rid)
@@ -815,6 +838,32 @@ def hello_result(h: Host) -> dict | None:
     return result if isinstance(result, dict) else None
 
 
+def counters_result(h: Host, quiet: bool = False) -> dict | None:
+    """The board's counters: the `stats` answer's result (firmware 0.16, coproc.md §3.2), which
+    changes nothing, or — a firmware that answers method-not-found — the hello answer's, which says
+    so on stderr once unless `quiet`. `None` when neither answers."""
+    rid, _ = h.request("stats", {})
+    a = h.answer(rid, timeout=1.0)
+    result = (a or {}).get("result")
+    if isinstance(result, dict):
+        return result
+    err = (a or {}).get("error")
+    if isinstance(err, dict) and err.get("code") == -32601:
+        if not quiet:
+            log("note: no `stats` request on this firmware (before 0.16); reading the counters "
+                "from hello, which is only as new as this hello")
+        return hello_result(h)
+    return hello_result(h) if a is None else None
+
+
+def present_line(mask) -> str:
+    """`bus.present` in words: the mask, and which joints it names."""
+    if not isinstance(mask, int) or isinstance(mask, bool):
+        return "present: not reported (a firmware before 0.16)"
+    joints = [str(i) for i in range(NUM_JOINTS) if mask >> i & 1]
+    return f"present {mask:#06x}: joints {', '.join(joints) if joints else 'none'} (JOINT_IDS order)"
+
+
 def link_stats(h: Host) -> dict | None:
     """The `link` counters from a hello answer."""
     result = hello_result(h)
@@ -823,7 +872,7 @@ def link_stats(h: Host) -> dict | None:
 
 # `bus` members that are maxima, minima or the last value rather than counts (coproc.md §6.5): over
 # a run they are reported as they stand, not as a difference.
-BUS_NOT_COUNTS = {"driver", "stale", "cycle_max_us", "poll_max_us", "late_us_max", "deadline_us",
+BUS_NOT_COUNTS = {"driver", "stale", "present", "cycle_max_us", "poll_max_us", "late_us_max", "deadline_us",
                   "first_us_min", "first_us_max", "done_us_min", "done_us_max"}
 
 
@@ -991,10 +1040,10 @@ def drdy_report(imu: dict | None, before_imu: dict | None, link: dict | None,
 def run_stats(args) -> int:
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
-    result = hello_result(h)
+    result = counters_result(h)
     stats = result.get("link") if result else None
     if stats is None:
-        print("no `link` in the hello answer: a co-processor without the counters, or no answer")
+        print("no `link` in the answer: a co-processor without the counters, or no answer")
         return 1
     before_bus = result.get("bus") if isinstance(result.get("bus"), dict) else None
     before_imu = result.get("imu") if isinstance(result.get("imu"), dict) else None
@@ -1019,7 +1068,7 @@ def run_stats(args) -> int:
             time.sleep(max(0.0, nxt - time.monotonic()))
         time.sleep(0.2)
         t_after = time.monotonic()
-        result = hello_result(h) or result
+        result = counters_result(h, quiet=True) or result
         stats = result.get("link") or stats
         if args.stream:
             with h.cv:
@@ -1031,6 +1080,7 @@ def run_stats(args) -> int:
     if isinstance(result.get("bus"), dict):
         bus = bus_delta(result["bus"], before_bus) if args.seconds > 0 else result["bus"]
         print(("bus over the run " if args.seconds > 0 else "bus ") + json.dumps(bus))
+        print("bus " + present_line(result["bus"].get("present")))
         for line in bus_diagnosis(bus):
             print("bus " + line)
     # The IMU driver's (firmware 0.7 with the BMI270 driver built in; since 0.9 the fake's too).

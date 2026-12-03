@@ -525,6 +525,8 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
       o.cycles = o.replies = o.timeouts = o.badChecksum = o.badFrames = o.echoSeen = o.queueFull =
           o.refused = o.reboots = o.cycleMaxUs = o.pollMaxUs = 4294967295u;
       o.stale = 0x7FFF;
+      o.hasPresent = true;  // 0.16
+      o.present = 0x7FFF;
       // And the Feetech driver's diagnosis with both of the board port's counters (0.11).
       o.diag = o.portCounts = o.uartCounts = true;
       o.badEcho = o.badShort = o.badLong = o.badId = o.badLen = o.badDup = o.junkBytes = o.cut =
@@ -557,7 +559,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.15 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
+  config.firmware = "microduck-coproc/0.16 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
@@ -586,6 +588,21 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   // at 0 here; at their widest they would add at most 10 × 9 digits. `cpu.passes` likewise, 9 more.
   CHECK(!rig::parse(link.lines.back())["result"]["cpu"].isNull());
   CHECK(!rig::parse(link.lines.back())["result"]["imu"]["drdy_skew_us_max"].isNull());
+  // And `stats` carries the same objects without protocol and firmware, so it is the shorter line.
+  {
+    size_t helloLen = link.lines.back().size();
+    link.lines.clear();
+    std::string sreq = R"({"id":18446744073709551615,"method":"stats"})";
+    sreq += "\n";
+    core.receive(reinterpret_cast<const uint8_t*>(sreq.data()), sreq.size());
+    CHECK_EQ(core.counters().outOverflow, uint32_t(0));
+    CHECK_EQ(core.arena().failures(), uint32_t(0));
+    auto a = rig::parse(link.lines.back());
+    CHECK(!a["result"]["cpu"].isNull());
+    CHECK(!a["result"]["bus"]["present"].isNull());
+    CHECK(a["result"]["protocol"].isNull());
+    CHECK(link.lines.back().size() < helloLen);
+  }
   longest += 90 + 9;
   std::printf("    widest hello result: %zu of %zu bytes; arena high water %zu of %zu\n", longest,
               coproc::MAX_OUT_LINE, core.arena().highWater(), core.arena().capacity());

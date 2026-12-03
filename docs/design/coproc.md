@@ -6,7 +6,8 @@ firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: 
 diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5;
 firmware 0.13: the CPU meter, §6.7; Updated: 2026-12-03, protocol 3 and firmware 0.14: `state`'s
 `age_us` and the age measurement, §3.3.1 and §4; firmware 0.15: frames paced by the BMI270's
-data-ready, servos and IMU at one instant, §4 and §6.6)
+data-ready, servos and IMU at one instant, §4 and §6.6; Updated: 2026-12-03, protocol 4 and firmware
+0.16: the `stats` request and `bus.present`, §3.1.4 and §3.2.1)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -78,7 +79,9 @@ Every message the link carries, in one table:
 | [`hello`](#311-hello) | request | once per link, on open | — |
 | [`cmd`](#312-cmd) | request | every tick (`write`), and at once on a gain, torque or PWM change | — |
 | [`reboot`](#313-reboot) | request | when `robotd` reboots a servo to clear a latched error | — |
+| [`stats`](#314-stats) | request | every 5 s, from the first second of a link | — |
 | [`hello` result](#321-hello-result) | answer | to `hello` | records the protocol; logs a mismatch; keeps the rest for `robot.health` |
+| [`stats` result](#323-stats-result) | answer | to `stats` | keeps the newest, with when it arrived, for `robot.health` |
 | [error](#322-error) | answer | to any request it cannot honour | logs it with a running count |
 | [`state`](#331-state) | notification | ≥ 50 Hz, continuously | keeps the newest; `read` returns it |
 | [`hello`](#332-hello-notification) | notification | when the co-processor starts | logs a restart; records the protocol |
@@ -98,12 +101,12 @@ Sent once on every new link, before anything else — and only then: the host ne
 refresh what the answer reports (§3.2.1).
 
 ```json
-{"id":1,"method":"hello","params":{"protocol":3,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+{"id":1,"method":"hello","params":{"protocol":4,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
 ```
 
 | param | type | meaning |
 |---|---|---|
-| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 3) |
+| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 4) |
 | `joints` | integer | how many joints every array carries (15) |
 | `watchdog_hold_ms` | integer | §5: hold after this long without a `cmd` |
 | `watchdog_limp_ms` | integer | §5: torque off after this long without a `cmd` |
@@ -148,6 +151,28 @@ The one event rather than state: sent once, never repeated. The servo comes back
 settings at their defaults; the next `cmd` carries the gain and torque it should have, so nothing
 more is needed. Answer: optional `result` `{}`, or an error such as `-32602` for an unknown servo.
 
+#### 3.1.4 `stats`
+
+The board's counters, now: the same `link`, `bus`, `imu` and `cpu` objects as `hello`'s result
+(§3.2.1), and nothing else. Since protocol 4, firmware 0.16.
+
+```json
+{"id":91,"method":"stats"}
+```
+
+`params` is not read: absent, `{}` or anything an object. **It changes nothing.** Unlike `hello` it
+adopts no watchdog duration, records no host protocol and does not touch the input; the watchdog,
+`applied`, the desired state and the torque latch are what they were. It is also a reading that
+costs the loop: the answer is the longest line the firmware writes (1.5–2.5 KB, formatted between
+two `state` frames), so a host sends it rarely. `robotd` sends it every **5 s** (first one a second
+after the link opens): a counter a few seconds behind is as useful to a person as a live one, and
+one answer in 5 s is some 0.5 KB/s of a link that carries ~70 KB/s of `state` already. It is a
+request with an `id` like any other, so the answer is optional and late (§3), the host never waits
+for it, and a lost one is made up by the next. Answer: [§3.2.3](#323-stats-result). A firmware
+before 0.16 answers `-32601` (§3.4), which the host reads as "this board has no `stats`": it says so
+once at `info`, asks no more on that link (an unprompted `hello` — a restart, maybe new firmware —
+makes it ask again), keeps showing the `hello` snapshot, and counts that answer as no refusal.
+
 ### 3.2 Answers (co-processor → host)
 
 Optional, and as late as the co-processor likes. The host never waits for one and acts on none of
@@ -156,7 +181,7 @@ them except to log.
 #### 3.2.1 `hello` result
 
 ```json
-{"id":1,"result":{"protocol":3}}
+{"id":1,"result":{"protocol":4}}
 ```
 
 | member | type | meaning |
@@ -180,7 +205,13 @@ answer does not depend on which read it), and since firmware 0.15 `frames_paced`
 those the IMU's data-ready started, §4). Since firmware 0.6 a build with a real servo bus
 driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`, `timeouts`,
 `bad_checksum`, `bad_frames`, `echo_seen`, `queue_full`, `refused`, `reboots`, `cycle_max_us`,
-`poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.11 the Feetech
+`poll_max_us`, and `stale` (a bit per joint with no fresh reading); since firmware 0.16 also
+`present`, the joints the driver reads, a bit per joint in `JOINT_IDS` order (the fake servos have
+all fifteen, `0x7FFF`; the Feetech driver has `COPROC_FEETECH_PRESENT`, which is `0x1000` on the
+one-servo bench). A host that wants a per-joint figure — a temperature mean, a hottest joint —
+counts only these, and a joint that is not present reports 0.0 in `state`, which is not a reading.
+A firmware that sends no `present` leaves the host guessing from a reading of exactly 0.0, which
+it keeps as the fallback. Since firmware 0.11 the Feetech
 driver adds its diagnosis of lost answers, whose meaning §6.5 owns: `bad_echo`, `bad_short`,
 `bad_long`, `bad_id`, `bad_len`, `bad_dup` (`bad_frames` by reason; they add up to it),
 `junk_bytes`, `cut`, `late_bytes`, `late_packets`, `late_us_max`, `deadline_us`, `first_us_min`,
@@ -218,7 +249,8 @@ and `PROTOCOL` did not move for it: an added member of this result is ignored by
 `connects`; `bus`'s `driver`, `cycles`, `timeouts`, `bad_checksum`, `bad_frames`, `queue_full`,
 `refused`, `stale`; `imu`'s `driver`, `state`, `last_error`, `ready`, `samples`, `missed`,
 `i2c_errors`, `init_failures`, `restarts`, `saturated` — with when they arrived, and `robot.health`
-carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70; API 71 added §4's `ages`) beside what the host counts on
+carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 70; API 71 added §4's `ages`; API 73
+the live counters and `present`) beside what the host counts on
 the link itself: lines it could not read, refusals, unprompted `hello`s, links opened. Each member
 is read on its own and every field is optional: a firmware without them, or with a member whose
 shape changed, costs that member and nothing else. `robotctl health` prints them and says, in a
@@ -228,19 +260,20 @@ shape changed, costs that member and nothing else. `robotctl health` prints them
 is not a fault, and the verdict does not change. The snapshot's age is told to the second under a
 minute (`just now` only for the first two).
 
-**They are the answer to this link's `hello`, and are not refreshed.** Counted from the
-co-processor's boot, read once when the link opened, and reported with their age. Re-sending
-`hello` would change nothing on today's firmware — the same durations, all or nothing (§6.1) — but
-§3.1.1 says once per link, a co-processor may take a `hello` as a new host, its result is the
-longest line the firmware writes, formatted inside the loop that runs the watchdog, and
-`robot.health` is polled by whoever likes, as often as they like. A live view of the board's
-counters needs a method of its own (a `stats` request, a protocol bump), not a `hello`; until
-then, `coproc_tool.py stats` reads them with `robotd` stopped. Protocol 2 added
+**The `hello` answer is a snapshot, and is never refreshed by another `hello`.** Counted from the
+co-processor's boot, read once when the link opened. Re-sending `hello` would change nothing on
+today's firmware — the same durations, all or nothing (§6.1) — but §3.1.1 says once per link, a
+co-processor may take a `hello` as a new host, its result is the longest line the firmware writes,
+formatted inside the loop that runs the watchdog, and `robot.health` is polled by whoever likes, as
+often as they like. The live counters are the `stats` request's (§3.1.4, §3.2.3); this snapshot is
+what health shows only on a firmware before 0.16, or before the first answer. Protocol 2 added
 `torque` to `state`; a co-processor on 1 omits it, which the host reads as unknown. Protocol 3
 (firmware 0.14) added `age_us` to `state` (§3.3.1); a co-processor on 2 omits it, and the host
 then measures only its own part of §4's ages. A host on 2 ignores `age_us`. A protocol that
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
-changed fails to parse on its own and says which.
+changed fails to parse on its own and says which. Protocol 4 (firmware 0.16) added the `stats`
+request and `bus.present`; a co-processor on 3 answers `stats` with `-32601` and sends no `present`,
+and a host on 3 never sends `stats` and ignores `present`.
 
 #### 3.2.2 error
 
@@ -257,6 +290,29 @@ Logged with the request `id` and a running count (the first, then each power of 
 co-processor refusing every tick does not flood the journal). An error answer is an answer whatever
 its `id`: one with `"id":null` (a parse error, or a request with no usable id, §3.4) or with no `id`
 at all is logged and counted the same, without an id.
+
+#### 3.2.3 `stats` result
+
+```json
+{"id":91,"result":{"link":{…},"bus":{…,"present":4096},"imu":{…},"cpu":{…}}}
+```
+
+The members §3.2.1 describes — `link`, `bus`, `imu`, `cpu`, each present as in a `hello` result
+from the same build at the same moment — and no `protocol` or `firmware`: the host has those from
+`hello`, and every byte saved is a byte the loop does not format. It degrades as `hello`'s answer
+does (§6.1) — without `bus`, `imu` and `cpu` if the line would not fit, then without anything,
+`{}` — and is never written cut; the smaller answer's `link.out_overflow` counts what did not fit.
+
+**What the host does with it: shows it.** It keeps the newest `stats` result's `link`, `bus` and
+`imu` (the same subset §3.2.1 lists) with the time it arrived, and `robot.health` carries them
+instead of the `hello` snapshot: `coproc.counters_live` is `true` and `counters_age_ms` is the
+newest answer's age (at most a few seconds, one `stats` period plus the link and the 1 s health
+sample). The three sections come from one source, never a mixture whose age would be neither's;
+only `bus.present`, which does not change within a run, may fall back to `hello`'s when a cut-down
+answer omits it. `robotctl health` says `live from the board (as of 3 s ago)` where it said `as it
+reported when the link opened (N minutes ago)`, which it still says for the snapshot. An unprompted
+`hello` (a restart) resets the board's counters: the next answer shows them counting from the new
+boot, and health says the board restarted.
 
 ### 3.3 Notifications (co-processor → host)
 
@@ -313,7 +369,7 @@ is 0 µs old when taken, so their ages are the core's time to emission.
 #### 3.3.2 `hello` notification
 
 ```json
-{"method":"hello","params":{"protocol":3}}
+{"method":"hello","params":{"protocol":4}}
 ```
 
 Sent unprompted when the co-processor starts — reset, brown-out, plugged in. It has lost the
@@ -338,13 +394,15 @@ same — it logs — so a firmware may add its own without a host change.
 ### 3.5 A session
 
 ```text
-host → {"id":1,"method":"hello","params":{"protocol":3,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
-mcu  ← {"id":1,"result":{"protocol":3}}
+host → {"id":1,"method":"hello","params":{"protocol":4,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+mcu  ← {"id":1,"result":{"protocol":4}}
 mcu  ← {"method":"state","params":{"seq":1, …,"imu_ready":false,"watchdog":"ok"}}
 host → {"id":2,"method":"cmd","params":{"kp":120,"torque":null,"pwm":null}}          set_gain
 host → {"id":3,"method":"cmd","params":{"kp":120,"torque":true,"pwm":null}}          set_torque
 host → {"id":4,"method":"cmd","params":{"targets":[…],"kp":120,"torque":true,"pwm":null}}   write, every tick
 mcu  ← {"method":"state","params":{"seq":2, …,"imu_ready":true,"applied":4,"watchdog":"ok"}}
+host → {"id":5,"method":"stats"}                                                     every 5 s
+mcu  ← {"id":5,"result":{"link":{…},"bus":{…,"present":4096},"imu":{…},"cpu":{…}}}   late is fine
    …   host stops — robotd restarting
 mcu  ← {"method":"state","params":{"seq":9, …,"applied":4,"watchdog":"hold"}}        after 100 ms
 mcu  ← {"method":"state","params":{"seq":98, …,"applied":4,"watchdog":"limp"}}       after 2 s
@@ -587,7 +645,8 @@ The first firmware had to choose in places the list above leaves open. These are
   writes, and a line that does not fit `MAX_OUT_LINE` or the JSON arena is never written cut —
   it is dropped and counted in `out_overflow`. For hello the firmware then tries again smaller:
   without `bus` and `imu`, then `protocol` and `firmware` alone; the answer that fits carries the
-  `out_overflow` that the larger ones cost. The request's own document gives the arena back before
+  `out_overflow` that the larger ones cost. The `stats` answer (§3.2.3) is the same without
+  `protocol` and `firmware`, and degrades the same way, to `{}` at the last. The request's own document gives the arena back before
   the answer is built. On the board's 8 KB arena the full answer fits with room (3.7 KB on the
   host's 64-bit build, the widest counters, since 0.13); the host build with a 4 KB arena runs the whole test
   suite to keep it so. `MAX_OUT_LINE` is 3072 since 0.11 (2048 before): the bus diagnosis (§6.5)
@@ -1112,8 +1171,6 @@ the one after is not.
   servo; the BMI270 driver and fusion (§6.6) have run on a bare board and are the default since
   firmware 0.8, not yet under a robot's servo load. The default build runs on a bare board with
   fake servos and the board's own BMI270. `coproc-firmware/README.md` tracks them.
-- The co-processor's counters in `robot.health` are the connect-time snapshot (§3.2.1); a `stats`
-  request would make them live.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware

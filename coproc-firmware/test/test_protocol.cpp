@@ -10,7 +10,7 @@ using rig::pose;
 TEST(begin_announces_itself_with_an_unprompted_hello) {
   auto r = make();
   CHECK(!r->link.lines.empty());
-  CHECK_EQ(r->link.lines.front(), std::string("{\"method\":\"hello\",\"params\":{\"protocol\":3}}\n"));
+  CHECK_EQ(r->link.lines.front(), std::string("{\"method\":\"hello\",\"params\":{\"protocol\":4}}\n"));
 }
 
 // The host records the protocol from this answer and matches it to its request by id.
@@ -374,4 +374,136 @@ TEST(nothing_touches_the_bus_until_a_cmd_says_so) {
   CHECK_EQ(r->bus.goalWrites, uint32_t(0));
   CHECK_EQ(r->bus.torqueWrites, uint32_t(0));
   CHECK_EQ(r->bus.contractBreaches(), uint32_t(0));
+}
+
+// --- `stats` (coproc.md §3.2, 0.16) ---------------------------------------------------------
+
+namespace {
+
+std::string dump(ArduinoJson::JsonVariantConst v) {
+  char buf[4096];
+  size_t n = ArduinoJson::serializeJson(v, buf, sizeof buf);
+  return std::string(buf, n);
+}
+
+}  // namespace
+
+// The answer is hello's link, bus, imu and cpu objects, under the request's id, and says nothing
+// of the protocol or firmware, which hello owns.
+TEST(stats_answers_with_hellos_objects) {
+  auto r = make();
+  r->send(cmd(1, pose(0.0f)));
+  r->clear();
+  r->send(R"({"id":10,"method":"hello","params":{"protocol":4}})");
+  r->send(R"({"id":11,"method":"stats"})");
+  auto a = r->answers();
+  CHECK_EQ(a.size(), size_t(2));
+  CHECK_EQ(a[1]["id"].as<uint64_t>(), uint64_t(11));
+  CHECK(a[1]["error"].isNull());
+  ArduinoJson::JsonObjectConst h = a[0]["result"];
+  ArduinoJson::JsonObjectConst s = a[1]["result"];
+  CHECK(s["protocol"].isNull());
+  CHECK(s["firmware"].isNull());
+  CHECK(s["link"].is<ArduinoJson::JsonObjectConst>());
+  CHECK(s["bus"].is<ArduinoJson::JsonObjectConst>());
+  CHECK(s["imu"].is<ArduinoJson::JsonObjectConst>());
+  // The bus and imu objects are the same (nothing counted between the two requests but lines).
+  CHECK_EQ(dump(s["bus"]), dump(h["bus"]));
+  CHECK_EQ(dump(s["imu"]), dump(h["imu"]));
+  // link differs only where the two requests themselves are counted.
+  CHECK_EQ(s["link"]["lines"].as<uint32_t>(), h["link"]["lines"].as<uint32_t>() + 1);
+  CHECK_EQ(s["link"]["rx_bytes"].as<uint32_t>() > h["link"]["rx_bytes"].as<uint32_t>(), true);
+  // A stats request may carry params and ignores them.
+  r->clear();
+  r->send(R"({"id":12,"method":"stats","params":{"joints":3,"watchdog_hold_ms":1}})");
+  CHECK_EQ(r->answers().size(), size_t(1));
+  CHECK_EQ(r->core.holdMs(), uint32_t(coproc::DEFAULT_WATCHDOG_HOLD_MS));
+}
+
+// `stats` is a reading: the watchdog, `applied`, the desired state and the hello's adopted
+// durations stay where they were, and it feeds nothing.
+TEST(stats_changes_nothing) {
+  auto r = make();
+  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":4,\"joints\":15,"
+          "\"watchdog_hold_ms\":40,\"watchdog_limp_ms\":300}}");
+  r->send(cmd(5, pose(0.1f)));
+  CHECK_EQ(r->core.applied(), uint64_t(5));
+  // The watchdog is running: stats at 30 ms must not restart its clock.
+  r->advance(30);
+  r->send(R"({"id":6,"method":"stats"})");
+  r->advance(15);
+  CHECK(r->core.watchdog() == coproc::Watchdog::Hold);
+  r->send(R"({"id":7,"method":"stats"})");
+  r->advance(300);
+  CHECK(r->core.watchdog() == coproc::Watchdog::Limp);
+  CHECK(r->core.torqueLatchedOff());
+  CHECK_EQ(r->core.applied(), uint64_t(5));
+  CHECK_EQ(r->core.holdMs(), uint32_t(40));
+  CHECK_EQ(r->core.limpMs(), uint32_t(300));
+  CHECK_EQ(r->core.hostProtocol(), uint32_t(4));
+  CHECK_EQ(r->core.cmdsApplied(), uint32_t(1));
+  // Nor does it wake a limp robot or take torque back: still off, still latched.
+  r->send(R"({"id":8,"method":"stats"})");
+  CHECK(r->core.torque() == coproc::Torque::Off);
+  CHECK(r->core.torqueLatchedOff());
+  // Without an id it is not a request.
+  r->clear();
+  r->send(R"({"method":"stats"})");
+  auto a = r->answers();
+  CHECK_EQ(a.size(), size_t(1));
+  CHECK(!a[0]["error"].isNull());
+}
+
+// The fakes report all fifteen joints as present.
+TEST(bus_present_is_reported_by_hello_and_stats) {
+  auto r = make();
+  r->clear();
+  r->send(R"({"id":1,"method":"hello","params":{"protocol":4}})");
+  r->send(R"({"id":2,"method":"stats"})");
+  auto a = r->answers();
+  CHECK_EQ(a.size(), size_t(2));
+  CHECK_EQ(a[0]["result"]["bus"]["present"].as<uint32_t>(), uint32_t(0x7FFF));
+  CHECK_EQ(a[1]["result"]["bus"]["present"].as<uint32_t>(), uint32_t(0x7FFF));
+}
+
+// A stats answer that does not fit degrades as hello's does — without `bus` and `imu`, the
+// overflow counted and reported by the smaller answer — and is never written cut.
+TEST(a_stats_answer_too_long_for_the_line_degrades_and_says_so) {
+  struct LongNameBus : coproc::FakeBus {
+    std::string name;
+    bool stats(coproc::BusStats& o) override {
+      if (!coproc::FakeBus::stats(o)) return false;
+      o.driver = name.c_str();
+      return true;
+    }
+  };
+  struct LongRig {
+    coproc::FakeClock clock;
+    LongNameBus bus;
+    coproc::FakeImu imu;
+    rig::CaptureLink link;
+    std::unique_ptr<coproc::Coproc> core;
+    explicit LongRig(size_t n) {
+      bus.name.assign(n, 'd');
+      core.reset(new coproc::Coproc(bus, imu, clock, link));
+      core->begin();
+      link.lines.clear();
+    }
+  };
+  {
+    LongRig r(coproc::MAX_OUT_LINE - 300);
+    std::string req = "{\"id\":5,\"method\":\"stats\"}\n";
+    r.core->receive(reinterpret_cast<const uint8_t*>(req.data()), req.size());
+    CHECK_EQ(r.link.lines.size(), size_t(1));
+    CHECK(r.link.lines[0].size() <= coproc::MAX_OUT_LINE);
+    CHECK(r.link.lines[0].back() == '\n');
+    auto a = rig::parse(r.link.lines[0]);
+    CHECK_EQ(a["id"].as<uint64_t>(), uint64_t(5));
+    CHECK(a["result"]["link"].is<ArduinoJson::JsonObjectConst>());
+    CHECK(a["result"]["bus"].isNull());
+    CHECK(a["result"]["imu"].isNull());
+    CHECK_EQ(a["result"]["link"]["out_overflow"].as<uint32_t>(), uint32_t(1));
+    CHECK_EQ(r.core->counters().outOverflow, uint32_t(1));
+    CHECK_EQ(r.core->arena().inUse(), size_t(0));
+  }
 }

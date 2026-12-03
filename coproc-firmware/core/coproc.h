@@ -45,7 +45,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.15";
+  const char* firmware = "microduck-coproc/0.16";
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;
@@ -155,6 +155,8 @@ class Coproc {
   // Checks and applies a hello's settings, answering an error itself; true when the caller is to
   // answer with sendHelloResult, once the request's document has given back the arena.
   bool handleHello(uint64_t id, ArduinoJson::JsonObjectConst params);
+  // `stats`: the hello answer's link, bus, imu and cpu objects, changing nothing (coproc.md §3.2).
+  void handleStats(uint64_t id);
   void handleCmd(uint64_t id, ArduinoJson::JsonObjectConst params);
   void handleReboot(uint64_t id, ArduinoJson::JsonObjectConst params);
   // Everything after a `cmd` has been read and its types checked, by either reader.
@@ -166,8 +168,10 @@ class Coproc {
 
   // How much of the hello answer to build; see sendHelloResult.
   enum class HelloDetail { Full, Link, Bare };
-  void sendHelloResult(uint64_t id);
-  void fillHello(ArduinoJson::JsonDocument& doc, uint64_t id, HelloDetail detail);
+  // `stats` is false for hello, which also names the protocol and firmware, true for the `stats`
+  // answer, which carries only the counters.
+  void sendHelloResult(uint64_t id, bool stats = false);
+  void fillHello(ArduinoJson::JsonDocument& doc, uint64_t id, HelloDetail detail, bool stats);
   void sendEmptyResult(uint64_t id);
   // `id` 0 is written as `null`: the request had no usable id (a parse error, say).
   void sendError(uint64_t id, int code, const char* message);

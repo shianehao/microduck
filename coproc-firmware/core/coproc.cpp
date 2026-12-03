@@ -229,6 +229,11 @@ void Coproc::handleLine(char* line, size_t len) {
       doc.clear();
       sendHelloResult(id);
     }
+  } else if (strcmp(name, "stats") == 0) {
+    // Nothing in params is read, nothing is changed: the request's document gives the arena back
+    // to the answer, as hello's does.
+    doc.clear();
+    handleStats(id);
   } else if (strcmp(name, "reboot") == 0) {
     handleReboot(id, params);
   } else {
@@ -276,6 +281,8 @@ bool Coproc::handleHello(uint64_t id, JsonObjectConst params) {
   hostProtocol_ = protocol.is<uint32_t>() ? protocol.as<uint32_t>() : 0;
   return true;
 }
+
+void Coproc::handleStats(uint64_t id) { sendHelloResult(id, true); }
 
 void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
   // Validate everything before applying anything: a rejected `cmd` changes nothing, not even the
@@ -666,26 +673,30 @@ bool Coproc::sendState(JsonDocument& doc, const JointSample& js, uint32_t busUs,
 // ---------------------------------------------------------------------------------------------
 // Answers (§3.2)
 
-// The hello answer, in three sizes: everything; `protocol`, `firmware` and `link`; and the first
+// The hello answer (and, with `stats`, the answer to `stats`, which is the same objects without the
+// identity), in three sizes: everything; `protocol`, `firmware` and `link`; and the first
 // two alone. The full answer needs up to 3.7 KB of the 8 KB arena on the host (less on the board's
 // 32-bit slots), so on a smaller arena — or a line past MAX_OUT_LINE — it degrades instead of going
 // unanswered: a host that gets no answer to hello cannot tell a full arena from a dead link.
 // Every size that did not fit is counted in `out_overflow`, which the smaller answer then carries.
-void Coproc::sendHelloResult(uint64_t id) {
+void Coproc::sendHelloResult(uint64_t id, bool stats) {
   // An array, not a braced list: the board's toolchain has no <initializer_list> in scope here.
   static const HelloDetail sizes[] = {HelloDetail::Full, HelloDetail::Link, HelloDetail::Bare};
   for (HelloDetail detail : sizes) {
     JsonDocument doc(&arena_);
-    fillHello(doc, id, detail);
+    fillHello(doc, id, detail, stats);
     if (sendDoc(doc)) return;
   }
 }
 
-void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
+void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail, bool stats) {
   doc["id"] = id;
   JsonObject result = doc["result"].to<JsonObject>();
-  result["protocol"] = PROTOCOL;
-  result["firmware"] = cfg_.firmware;
+  // A `stats` answer is the counters alone; the host has the identity from hello.
+  if (!stats) {
+    result["protocol"] = PROTOCOL;
+    result["firmware"] = cfg_.firmware;
+  }
   if (detail == HelloDetail::Bare) return;
   // §3.2.1 lets a result carry more than `protocol`, and the host ignores the rest: the link's
   // counters, so a person can read what the link has been through off a board with no other port.
@@ -731,6 +742,9 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
     b["cycle_max_us"] = bs.cycleMaxUs;
     b["poll_max_us"] = bs.pollMaxUs;
     b["stale"] = bs.stale;
+    // Since 0.16: the joints the driver reads, so the host need not guess an absent one from a
+    // 0.0 reading.
+    if (bs.hasPresent) b["present"] = bs.present;
     // Since 0.11, a real driver's diagnosis of lost answers (coproc.md §6.5); the fake has none.
     if (bs.diag) {
       b["bad_echo"] = bs.badEcho;
