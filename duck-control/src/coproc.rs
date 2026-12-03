@@ -63,14 +63,17 @@
 //! optional, so an older firmware without them, or one whose member has changed shape, costs only
 //! that member — never the link (a version skew is logged and served).
 //!
-//! **Only the connect-time snapshot, never a `hello` to refresh it.** A `hello` changes nothing
-//! on today's firmware when repeated with the same durations, but the wire says it is sent once
-//! per link, before anything else (coproc.md §3.1.1), a co-processor may take it as a new host,
-//! and its result is the largest line the firmware writes — formatted inside the loop that runs
-//! the watchdog. Health is asked by whoever polls it, as often as they like; the control link is
-//! not where that should land. So the counters are the co-processor's at the moment this link
-//! opened, counted from its own boot, and are reported with their age; what has happened since is
-//! this host's counts (lines it could not read, refusals, restarts the co-processor announced).
+//! **Live counters from `stats`, never a `hello` to refresh them.** A `hello` is once per link:
+//! it carries the watchdog durations, a co-processor may take a second one as a new host, and its
+//! result is the largest line the firmware writes. So the counters are asked for with `stats`
+//! (protocol 4, firmware 0.16), which is the same `link`, `bus`, `imu` and `cpu` objects and
+//! changes nothing. It is sent every [`STATS_EVERY`] from the read that runs the loop, as an
+//! ordinary request: the answer is optional and late, the reader thread keeps the newest with its
+//! arrival time, and nothing here waits for it. Health reads that, "as of N s ago". A firmware that
+//! answers method-not-found (before 0.16) is asked no more on that link — said once, at info —
+//! and health keeps the `hello` snapshot, which then reports its age since the link opened, as it
+//! always did. What has happened on this host's side — lines it could not read, refusals, restarts
+//! the co-processor announced — is counted here either way.
 //!
 //! ## How old the readings are that the loop uses
 //!
@@ -90,6 +93,7 @@
 //! Plus how regular it is: the frames' inter-arrival times. All of it in fixed histograms, a few
 //! additions a read, so it costs the 50 Hz loop nothing.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -107,8 +111,10 @@ use crate::model::NUM_JOINTS;
 ///
 /// 2 added `torque` to `state`. A co-processor on 1 omits it, which reads as unknown. 3 added
 /// `age_us` to `state` (coproc.md §3.3.1, §4); on 2 or 1 it is absent and the board's part of a
-/// reading's age reads as unknown — the host's own parts are still measured.
-pub const PROTOCOL: u32 = 3;
+/// reading's age reads as unknown — the host's own parts are still measured. 4 added the `stats`
+/// request and `bus.present` (coproc.md §3.1, §3.2.1); a firmware on 3 answers `stats` with
+/// method-not-found, which the host reads as "keep the connect-time counters", and omits `present`.
+pub const PROTOCOL: u32 = 4;
 
 /// The longest line the reader keeps waiting for its newline. The firmware's longest is 3 KB
 /// (`MAX_OUT_LINE` in `coproc-firmware/core/coproc_config.h`); past four times that, what is
@@ -173,6 +179,24 @@ struct RpcError {
     message: String,
 }
 
+/// How often [`CoprocIo`] asks the board for its counters. 5 s: a counter a few seconds behind is as
+/// useful to a person as a live one, and the answer is the 1.5-2.5 KB line the firmware formats
+/// inside the loop that runs the watchdog. One such line in 250 control ticks is 0.5 KB/s of a
+/// 1 Mbps link and one costly pass in a few hundred, where every second would be the board's
+/// costliest line twelve times a minute.
+pub const STATS_EVERY: Duration = Duration::from_secs(5);
+
+/// The first `stats` of a link goes this long after it opens (or one [`STATS_EVERY`] if that is
+/// shorter), so it does not land on the start-up `hello`, the first frames and the first `cmd`s.
+const FIRST_STATS_AFTER: Duration = Duration::from_secs(1);
+
+/// JSON-RPC's code for a method the peer does not have (coproc.md §3.4).
+const METHOD_NOT_FOUND: i64 = -32601;
+
+/// How many unanswered `stats` ids are remembered: answers are optional, and a board that never
+/// answers must not grow this.
+const STATS_PENDING_KEPT: usize = 8;
+
 #[derive(Debug, Deserialize)]
 struct HelloParams {
     protocol: u32,
@@ -193,6 +217,38 @@ pub struct HelloReport {
     pub bus: Option<BusCounters>,
     /// From a build with a real IMU driver, and since 0.9 from the fake IMU (`"fake"`) too.
     pub imu: Option<ImuCounters>,
+}
+
+/// What a `stats` answer says: the same `link`, `bus` and `imu` objects as `hello`'s, from the
+/// board's boot, as of when the answer arrived (coproc.md §3.2).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoardCounters {
+    pub link: Option<LinkCounters>,
+    pub bus: Option<BusCounters>,
+    pub imu: Option<ImuCounters>,
+}
+
+/// A member of a result, parsed on its own: absent, null or of a shape this host cannot read is
+/// `None`, the last said at debug.
+fn member<T: serde::de::DeserializeOwned>(result: &Value, name: &str) -> Option<T> {
+    let value = result.get(name).filter(|v| !v.is_null())?;
+    match serde_json::from_value(value.clone()) {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            tracing::debug!(member = name, %error, "a result member this host cannot read; ignored");
+            None
+        }
+    }
+}
+
+impl BoardCounters {
+    fn from_result(result: &Value) -> Self {
+        Self {
+            link: member(result, "link"),
+            bus: member(result, "bus"),
+            imu: member(result, "imu"),
+        }
+    }
 }
 
 /// The serial link as the co-processor saw it, counted from its boot (coproc.md §3.2.1).
@@ -234,6 +290,10 @@ pub struct BusCounters {
     pub refused: Option<u64>,
     /// A bit per joint (`JOINT_NAMES` order) with no fresh reading.
     pub stale: Option<u32>,
+    /// A bit per joint (`JOINT_NAMES` order) the driver reads, since protocol 4 (firmware 0.16).
+    /// Absent on an older firmware: the joints that are not on the bus are then only guessable
+    /// from a reading of exactly 0.
+    pub present: Option<u32>,
 }
 
 /// The IMU driver's counters (coproc.md §6.6).
@@ -262,16 +322,6 @@ impl HelloReport {
         let protocol = serde_json::from_value::<HelloParams>(result.clone())
             .ok()?
             .protocol;
-        fn member<T: serde::de::DeserializeOwned>(result: &Value, name: &str) -> Option<T> {
-            let value = result.get(name).filter(|v| !v.is_null())?;
-            match serde_json::from_value(value.clone()) {
-                Ok(parsed) => Some(parsed),
-                Err(error) => {
-                    tracing::debug!(member = name, %error, "a hello member this host cannot read; ignored");
-                    None
-                }
-            }
-        }
         Some(Self {
             protocol,
             firmware: member(result, "firmware"),
@@ -294,6 +344,11 @@ pub struct CoprocStatus {
     /// What the co-processor said in its answer to this link's `hello`, and how long ago.
     pub hello: Option<HelloReport>,
     pub hello_age: Option<Duration>,
+    /// The newest `stats` answer on this link and how long ago it arrived: the board's counters as
+    /// of then, not as of the link opening. `None` until one has arrived, and for good on a
+    /// firmware that has no `stats` (before 0.16), where [`Self::hello`] is all there is.
+    pub stats: Option<BoardCounters>,
+    pub stats_age: Option<Duration>,
     /// Unprompted `hello`s on this link: the co-processor restarted under a host that kept the
     /// port, so [`Self::hello`]'s counters are from before that.
     pub restarts: u64,
@@ -304,6 +359,18 @@ pub struct CoprocStatus {
     /// How old the readings the loop used were, on this link (coproc.md §4). `None` before the
     /// link has opened.
     pub ages: Option<AgeReport>,
+}
+
+impl CoprocStatus {
+    /// The joints the board's bus driver reads, a bit per joint in `JOINT_NAMES` order, when the
+    /// firmware says (0.16): from the newest `stats`, else from `hello`, since a mask does not
+    /// change within a run and a `stats` answer that was cut down may not carry it. `None`: the
+    /// firmware does not say, and an absent joint can only be guessed from a reading of 0.
+    pub fn present(&self) -> Option<u32> {
+        let from = |counters: &Option<BusCounters>| counters.as_ref().and_then(|b| b.present);
+        from(&self.stats.as_ref().and_then(|s| s.bus.clone()))
+            .or_else(|| from(&self.hello.as_ref().and_then(|h| h.bus.clone())))
+    }
 }
 
 /// One distribution of durations, µs: what [`AgeReport`] holds. Percentiles come from a histogram
@@ -585,6 +652,13 @@ struct Latest {
     torque: Option<bool>,
     /// The answer to this link's `hello`, and when it arrived.
     hello: Option<(HelloReport, Instant)>,
+    /// The newest answer to a `stats`, and when it arrived.
+    stats: Option<(BoardCounters, Instant)>,
+    /// The `id`s of `stats` requests not yet answered, oldest first, so an answer is told from
+    /// `hello`'s and a method-not-found from a refusal.
+    stats_pending: VecDeque<u64>,
+    /// The board said it has no `stats`: not asked again on this link.
+    stats_unsupported: bool,
     /// Unprompted `hello`s: the co-processor restarting.
     restarts: u64,
 }
@@ -659,6 +733,9 @@ pub struct CoprocIo {
     /// Until when the first read on this link may wait for the first `state` — see
     /// [`FIRST_STATE_WAIT`]. Set by `hello`, cleared by the first read, so no later read waits.
     first_state_by: Option<Instant>,
+    /// How often to ask for `stats`, and when next.
+    stats_every: Duration,
+    next_stats: Option<Instant>,
     /// Links opened, for [`CoprocStatus::links`].
     links: u64,
     /// When this link opened: the window [`AgeReport`] covers.
@@ -703,6 +780,8 @@ impl CoprocIo {
             torque_disagrees: false,
             complained: false,
             first_state_by: None,
+            stats_every: STATS_EVERY,
+            next_stats: None,
             links: 0,
             opened: None,
         }
@@ -718,6 +797,17 @@ impl CoprocIo {
         self
     }
 
+    /// How often the board is asked for its counters ([`STATS_EVERY`] by default).
+    pub fn with_stats_every(mut self, every: Duration) -> Self {
+        self.stats_every = every;
+        self.next_stats = self.next_stats.map(|_| Instant::now() + self.first_stats());
+        self
+    }
+
+    fn first_stats(&self) -> Duration {
+        self.stats_every.min(FIRST_STATS_AFTER)
+    }
+
     /// The `id` of the last `cmd` the co-processor reported applying.
     pub fn applied(&self) -> Option<u64> {
         self.lock().applied
@@ -729,7 +819,7 @@ impl CoprocIo {
     }
 
     /// The co-processor and this link, for a person reading health. Reads what the reader thread
-    /// has kept; sends nothing (see the module doc on why no `hello` refreshes it).
+    /// has kept; sends nothing (the counters are refreshed by `stats`, asked from `read`).
     pub fn status(&self) -> CoprocStatus {
         let connected = self.tx.is_some() && !self.shared.dead.load(Ordering::Relaxed);
         let latest = self.lock();
@@ -739,6 +829,8 @@ impl CoprocIo {
             links: self.links,
             hello: latest.hello.as_ref().map(|(report, _)| report.clone()),
             hello_age: latest.hello.as_ref().map(|(_, at)| at.elapsed()),
+            stats: latest.stats.as_ref().map(|(counters, _)| counters.clone()),
+            stats_age: latest.stats.as_ref().map(|(_, at)| at.elapsed()),
             restarts: latest.restarts,
             garbled: self.shared.garbled.load(Ordering::Relaxed),
             refused: self.shared.refused.load(Ordering::Relaxed),
@@ -803,6 +895,7 @@ impl CoprocIo {
         self.last_seq = None;
         self.last_cmd = None;
         self.first_state_by = Some(Instant::now() + FIRST_STATE_WAIT);
+        self.next_stats = Some(Instant::now() + self.first_stats());
         let hello = json!({
             "protocol": PROTOCOL,
             "joints": NUM_JOINTS,
@@ -882,6 +975,18 @@ impl CoprocIo {
         };
         self.next_id += 1;
         let id = self.next_id;
+        if method == "stats" {
+            // Before the write, so an answer cannot beat the reader to knowing what it answers.
+            let mut latest = self
+                .shared
+                .latest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if latest.stats_pending.len() >= STATS_PENDING_KEPT {
+                latest.stats_pending.pop_front();
+            }
+            latest.stats_pending.push_back(id);
+        }
         let mut line = serde_json::to_string(&json!({
             "id": id,
             "method": method,
@@ -908,6 +1013,23 @@ impl CoprocIo {
             ages.sent.push_back((id, at));
         }
         Ok(id)
+    }
+
+    /// Ask the board for its counters when [`Self::stats_every`] has passed: a request with an id,
+    /// written and forgotten. Nothing waits for the answer, and a failure to send is the next
+    /// `cmd`'s to report. Not asked of a board that has said it has no `stats`.
+    fn poll_stats(&mut self) {
+        let Some(due) = self.next_stats else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due || self.lock().stats_unsupported {
+            return;
+        }
+        self.next_stats = Some(now + self.stats_every);
+        if let Err(error) = self.request("stats", json!({})) {
+            tracing::debug!(%error, "stats request not sent");
+        }
     }
 
     /// Send the whole desired state now.
@@ -1217,6 +1339,21 @@ fn take(line: &str, shared: &Shared) {
     // answered with `"id":null` (JSON-RPC's convention), which would otherwise read as a
     // notification and be dropped unlogged.
     if let Some(error) = incoming.error {
+        // A board without `stats` answers method-not-found: not a refusal of anything the robot
+        // asked for, so not counted — said once, and the connect-time counters stay.
+        if stats_answered(shared, incoming.id) && error.code == METHOD_NOT_FOUND {
+            let mut latest = shared
+                .latest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !latest.stats_unsupported {
+                latest.stats_unsupported = true;
+                tracing::info!(
+                    "co-processor has no stats request (firmware before 0.16); health keeps the                      counters from when the link opened"
+                );
+            }
+            return;
+        }
         let n = shared.refused.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
             tracing::warn!(
@@ -1234,6 +1371,15 @@ fn take(line: &str, shared: &Shared) {
     // An answer to one of our requests.
     if incoming.id.is_some() {
         if let Some(result) = incoming.result {
+            if stats_answered(shared, incoming.id) {
+                let counters = BoardCounters::from_result(&result);
+                let mut latest = shared
+                    .latest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                latest.stats = Some((counters, Instant::now()));
+                return;
+            }
             // The only answer with content the host keeps is hello's: the protocol it acts on,
             // and the rest for a person reading health.
             if let Some(report) = HelloReport::from_result(&result) {
@@ -1269,11 +1415,31 @@ fn take(line: &str, shared: &Shared) {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 latest.restarts += 1;
+                // A restart may be a new firmware: ask again whether it has `stats`.
+                latest.stats_unsupported = false;
             }
             Err(error) => garbled(shared, &error, line.as_bytes()),
         },
         // Something newer than this host: ignored, as an older robot ignores a newer field.
         _ => {}
+    }
+}
+
+/// Whether `id` is a `stats` request still awaiting its answer, forgetting it if so.
+fn stats_answered(shared: &Shared, id: Option<u64>) -> bool {
+    let Some(id) = id else {
+        return false;
+    };
+    let mut latest = shared
+        .latest
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match latest.stats_pending.iter().position(|&p| p == id) {
+        Some(at) => {
+            latest.stats_pending.remove(at);
+            true
+        }
+        None => false,
     }
 }
 
@@ -1373,6 +1539,8 @@ impl RobotIo for CoprocIo {
     /// up to [`FIRST_STATE_WAIT`] after `hello` for the stream to start.
     fn read(&mut self) -> Result<Sensors> {
         self.ensure_link()?;
+        // Before the state is looked at: the counters matter most when the frames have stopped.
+        self.poll_stats();
         let Some(state) = self.newest() else {
             return Err(IoError::Bus("no state from the co-processor yet".into()));
         };
@@ -2268,5 +2436,271 @@ mod tests {
         assert!(eventually(|| io.shared.dead.load(Ordering::Relaxed)));
         assert!(io.read().is_err());
         assert!(!io.status().connected, "health says the link is down");
+    }
+
+    /// What `stats` answers, as firmware 0.16 sends it: the objects of `hello`, no protocol.
+    fn stats_answer(id: u64, errors: u64, present: &str) -> String {
+        format!(
+            r#"{{"id":{id},"result":{{"link":{{"garbled":0,"errors":{errors},"connects":1}},"bus":{{"driver":"feetech read-only","cycles":50,"stale":0{present}}},"imu":{{"driver":"bmi270","state":"running","ready":true,"samples":10}}}}}}"#
+        ) + "\n"
+    }
+
+    /// The next line the host writes, with the loop running as it would: `stats` goes out from
+    /// `read`, so a test that only waits on the socket would wait for ever.
+    fn next_line_while_reading(io: &mut CoprocIo, heard: &mut BufReader<UnixStream>) -> Value {
+        let start = Instant::now();
+        let mut line = String::new();
+        heard.get_ref().set_nonblocking(true).unwrap();
+        while start.elapsed() < Duration::from_secs(3) {
+            let _ = io.read();
+            let _ = heard.read_line(&mut line);
+            if line.ends_with('\n') {
+                heard.get_ref().set_nonblocking(false).unwrap();
+                return serde_json::from_str(&line).expect("json");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the host wrote nothing in 3 s; partial: {line:?}");
+    }
+
+    /// Read until `done`, at about a tick's pace, for at most `limit`.
+    fn run_loop(
+        io: &mut CoprocIo,
+        limit: Duration,
+        mut done: impl FnMut(&CoprocIo) -> bool,
+    ) -> bool {
+        let start = Instant::now();
+        let mut seq = 0;
+        while start.elapsed() < limit {
+            if done(io) {
+                return true;
+            }
+            let _ = io.read();
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = seq;
+        done(io)
+    }
+
+    /// The counters are asked for on a timer, as a request with an id: the first a moment after
+    /// the link opens, the rest each `stats_every`, none before.
+    #[test]
+    fn stats_is_asked_periodically_and_never_waited_for() {
+        let (host, mcu) = UnixStream::pair().unwrap();
+        let mut io = CoprocIo::over(host.try_clone().unwrap(), host)
+            .with_stats_every(Duration::from_millis(60));
+        let mut heard = BufReader::new(mcu.try_clone().unwrap());
+        assert_eq!(next_line(&mut heard)["method"], "hello");
+        heard
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // The board never answers. The first read of a link may wait for its first state (that is
+        // `FIRST_STATE_WAIT`'s); every one after returns at once, the stats request notwithstanding.
+        let _ = io.read();
+        let started = Instant::now();
+        let mut asked: Vec<(u64, Instant)> = Vec::new();
+        let mut reads = 0;
+        while asked.len() < 3 && started.elapsed() < Duration::from_secs(2) {
+            let before = Instant::now();
+            let _ = io.read();
+            assert!(before.elapsed() < Duration::from_millis(30), "read blocked");
+            reads += 1;
+            // Whatever was written is on the socket: take what is there without waiting.
+            heard.get_ref().set_nonblocking(true).unwrap();
+            let mut line = String::new();
+            while heard.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["method"], "stats", "{line}");
+                assert_eq!(v["params"], json!({}));
+                asked.push((v["id"].as_u64().unwrap(), Instant::now()));
+                line.clear();
+            }
+            heard.get_ref().set_nonblocking(false).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reads > 5);
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        // Ids grow, and nothing was asked closer together than the interval.
+        assert!(asked[0].0 < asked[1].0 && asked[1].0 < asked[2].0);
+        for pair in asked.windows(2) {
+            assert!(
+                pair[1].1 - pair[0].1 >= Duration::from_millis(55),
+                "{asked:?}"
+            );
+        }
+    }
+
+    /// The answer replaces what health shows: the board's counters as of the newest `stats`,
+    /// with their age, while the `hello` snapshot stays what it was.
+    #[test]
+    fn live_counters_replace_the_connect_time_snapshot() {
+        let (host, mut mcu) = UnixStream::pair().unwrap();
+        let mut io = CoprocIo::over(host.try_clone().unwrap(), host)
+            .with_stats_every(Duration::from_millis(30));
+        let mut heard = BufReader::new(mcu.try_clone().unwrap());
+        next_line(&mut heard); // hello, id 1
+        mcu.write_all(
+            br#"{"id":1,"result":{"protocol":4,"firmware":"f","link":{"errors":821}}}
+"#,
+        )
+        .unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        assert!(eventually(|| io.status().hello.is_some()));
+        assert!(io.status().stats.is_none(), "nothing live before an answer");
+        let ask = next_line_while_reading(&mut io, &mut heard);
+        assert_eq!(ask["method"], "stats");
+        let id = ask["id"].as_u64().unwrap();
+        mcu.write_all(stats_answer(id, 900, r#","present":4096"#).as_bytes())
+            .unwrap();
+        assert!(eventually(|| io.status().stats.is_some()));
+        let status = io.status();
+        let live = status.stats.unwrap();
+        assert_eq!(live.link.unwrap().errors, Some(900));
+        let bus = live.bus.unwrap();
+        assert_eq!(bus.present, Some(0x1000));
+        assert_eq!(bus.driver.as_deref(), Some("feetech read-only"));
+        assert_eq!(live.imu.unwrap().samples, Some(10));
+        assert!(status.stats_age.unwrap() < Duration::from_secs(1));
+        // The snapshot is still hello's, and the answer did not become a second hello.
+        let hello = status.hello.unwrap();
+        assert_eq!(hello.link.unwrap().errors, Some(821));
+        assert_eq!(hello.protocol, 4);
+        assert_eq!(status.refused, 0);
+        // A later answer replaces the earlier one.
+        let ask = next_line_while_reading(&mut io, &mut heard);
+        assert_eq!(ask["method"], "stats");
+        mcu.write_all(stats_answer(ask["id"].as_u64().unwrap(), 905, "").as_bytes())
+            .unwrap();
+        assert!(eventually(|| {
+            io.status()
+                .stats
+                .and_then(|s| s.link)
+                .and_then(|l| l.errors)
+                == Some(905)
+        }));
+        assert_eq!(io.status().stats.unwrap().bus.unwrap().present, None);
+    }
+
+    /// An older firmware answers method-not-found: it is not a refusal, it is asked no more on
+    /// this link, and health keeps the `hello` snapshot.
+    #[test]
+    fn a_board_without_stats_keeps_the_hello_snapshot_and_is_asked_once() {
+        let (host, mut mcu) = UnixStream::pair().unwrap();
+        let mut io = CoprocIo::over(host.try_clone().unwrap(), host)
+            .with_stats_every(Duration::from_millis(20));
+        let mut heard = BufReader::new(mcu.try_clone().unwrap());
+        next_line(&mut heard);
+        mcu.write_all(
+            br#"{"id":1,"result":{"protocol":3,"firmware":"old","link":{"errors":3}}}
+"#,
+        )
+        .unwrap();
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        let ask = next_line_while_reading(&mut io, &mut heard);
+        assert_eq!(ask["method"], "stats");
+        mcu.write_all(
+            format!(
+                "{{\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n",
+                ask["id"]
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(eventually(|| io.lock().stats_unsupported));
+        // Well past several intervals, reading all the while: nothing more is asked.
+        let waited = run_loop(&mut io, Duration::from_millis(150), |_| false);
+        assert!(!waited);
+        heard
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut line = String::new();
+        assert!(
+            heard.read_line(&mut line).is_err() || line.is_empty(),
+            "asked again: {line}"
+        );
+        let status = io.status();
+        assert!(status.stats.is_none());
+        assert_eq!(status.refused, 0, "a missing method is not a refusal");
+        assert_eq!(status.hello.unwrap().link.unwrap().errors, Some(3));
+    }
+
+    /// Any other error to a `stats` is a refusal like any other, and it does not stop the asking.
+    #[test]
+    fn another_error_to_stats_is_a_refusal_and_asking_goes_on() {
+        let (host, mut mcu) = UnixStream::pair().unwrap();
+        let mut io = CoprocIo::over(host.try_clone().unwrap(), host)
+            .with_stats_every(Duration::from_millis(20));
+        let mut heard = BufReader::new(mcu.try_clone().unwrap());
+        next_line(&mut heard);
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        let ask = next_line_while_reading(&mut io, &mut heard);
+        assert_eq!(ask["method"], "stats");
+        mcu.write_all(
+            format!(
+                "{{\"id\":{},\"error\":{{\"code\":1,\"message\":\"busy\"}}}}\n",
+                ask["id"]
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(eventually(|| io.status().refused == 1));
+        let again = loop {
+            let _ = io.read();
+            let mut line = String::new();
+            heard.get_ref().set_nonblocking(true).unwrap();
+            let got = heard.read_line(&mut line).map(|n| n > 0).unwrap_or(false);
+            heard.get_ref().set_nonblocking(false).unwrap();
+            if got {
+                break serde_json::from_str::<Value>(&line).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(again["method"], "stats");
+    }
+
+    /// A restart may be new firmware: an unprompted `hello` clears "has no stats", so it is asked
+    /// again.
+    #[test]
+    fn a_restart_asks_again_whether_the_board_has_stats() {
+        let (host, mut mcu) = UnixStream::pair().unwrap();
+        let mut io = CoprocIo::over(host.try_clone().unwrap(), host)
+            .with_stats_every(Duration::from_millis(20));
+        let mut heard = BufReader::new(mcu.try_clone().unwrap());
+        next_line(&mut heard);
+        mcu.write_all(state(1, 0.0).as_bytes()).unwrap();
+        settle(&mut io).expect("a state");
+        let ask = next_line_while_reading(&mut io, &mut heard);
+        mcu.write_all(
+            format!(
+                "{{\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n",
+                ask["id"]
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(eventually(|| io.lock().stats_unsupported));
+        mcu.write_all(b"{\"method\":\"hello\",\"params\":{\"protocol\":4}}\n")
+            .unwrap();
+        assert!(eventually(|| !io.lock().stats_unsupported));
+        let ok = run_loop(&mut io, Duration::from_millis(500), |io| {
+            io.lock().stats_pending.len() == 1
+        });
+        assert!(ok, "asked again");
+    }
+
+    /// `present` is read when the board sends it and absent when it does not.
+    #[test]
+    fn a_bus_present_mask_is_read_when_sent() {
+        let bus: BusCounters =
+            serde_json::from_str(r#"{"driver":"fake","present":32767}"#).unwrap();
+        assert_eq!(bus.present, Some(0x7FFF));
+        let old: BusCounters = serde_json::from_str(r#"{"driver":"fake"}"#).unwrap();
+        assert_eq!(old.present, None);
     }
 }

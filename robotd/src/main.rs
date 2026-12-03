@@ -1660,7 +1660,26 @@ impl CoprocSample {
 /// The co-processor backend's status in the wire's vocabulary. Field for field: the backend
 /// keeps its own types because `duck-control` does not speak IPC.
 fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHealth {
+    // The newest `stats` answer when there is one, else what `hello` said when the link opened
+    // (a firmware before 0.16, or before the first answer). One source for all three sections
+    // and their age, never a mixture whose age would be neither's.
+    let live = status.stats.as_ref();
     let hello = status.hello.as_ref();
+    let (link, bus, imu, age) = match live {
+        Some(stats) => (
+            stats.link,
+            stats.bus.as_ref(),
+            stats.imu.as_ref(),
+            status.stats_age,
+        ),
+        None => (
+            hello.and_then(|h| h.link),
+            hello.and_then(|h| h.bus.as_ref()),
+            hello.and_then(|h| h.imu.as_ref()),
+            status.hello_age,
+        ),
+    };
+    let present = status.present();
     proto::CoprocHealth {
         port: status.port.clone(),
         connected: status.connected,
@@ -1668,50 +1687,46 @@ fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHe
         host_protocol: Some(duck_control::coproc::PROTOCOL),
         protocol: hello.map(|h| h.protocol),
         firmware: hello.and_then(|h| h.firmware.clone()),
-        counters_age_ms: status.hello_age.map(|age| age.as_millis() as u64),
+        counters_age_ms: age.map(|age| age.as_millis() as u64),
+        counters_live: live.is_some(),
         restarts: status.restarts,
         garbled: status.garbled,
         refused: status.refused,
-        link: hello
-            .and_then(|h| h.link)
-            .map(|l| proto::CoprocLinkCounters {
-                garbled: l.garbled,
-                errors: l.errors,
-                overlong: l.overlong,
-                rx_size_fixed: l.rx_size_fixed,
-                tx_dropped: l.tx_dropped,
-                out_overflow: l.out_overflow,
-                rx_ring_peak: l.rx_ring_peak,
-                rx_ring_full: l.rx_ring_full,
-                loop_max_us: l.loop_max_us,
-                connects: l.connects,
-            }),
-        bus: hello
-            .and_then(|h| h.bus.as_ref())
-            .map(|b| proto::CoprocBusCounters {
-                driver: b.driver.clone(),
-                cycles: b.cycles,
-                timeouts: b.timeouts,
-                bad_checksum: b.bad_checksum,
-                bad_frames: b.bad_frames,
-                queue_full: b.queue_full,
-                refused: b.refused,
-                stale: b.stale,
-            }),
-        imu: hello
-            .and_then(|h| h.imu.as_ref())
-            .map(|m| proto::CoprocImuCounters {
-                driver: m.driver.clone(),
-                state: m.state.clone(),
-                last_error: m.last_error.clone(),
-                ready: m.ready,
-                samples: m.samples,
-                missed: m.missed,
-                i2c_errors: m.i2c_errors,
-                init_failures: m.init_failures,
-                restarts: m.restarts,
-                saturated: m.saturated,
-            }),
+        link: link.map(|l| proto::CoprocLinkCounters {
+            garbled: l.garbled,
+            errors: l.errors,
+            overlong: l.overlong,
+            rx_size_fixed: l.rx_size_fixed,
+            tx_dropped: l.tx_dropped,
+            out_overflow: l.out_overflow,
+            rx_ring_peak: l.rx_ring_peak,
+            rx_ring_full: l.rx_ring_full,
+            loop_max_us: l.loop_max_us,
+            connects: l.connects,
+        }),
+        bus: bus.map(|b| proto::CoprocBusCounters {
+            driver: b.driver.clone(),
+            cycles: b.cycles,
+            timeouts: b.timeouts,
+            bad_checksum: b.bad_checksum,
+            bad_frames: b.bad_frames,
+            queue_full: b.queue_full,
+            refused: b.refused,
+            stale: b.stale,
+            present: b.present.or(present),
+        }),
+        imu: imu.map(|m| proto::CoprocImuCounters {
+            driver: m.driver.clone(),
+            state: m.state.clone(),
+            last_error: m.last_error.clone(),
+            ready: m.ready,
+            samples: m.samples,
+            missed: m.missed,
+            i2c_errors: m.i2c_errors,
+            init_failures: m.init_failures,
+            restarts: m.restarts,
+            saturated: m.saturated,
+        }),
         // Live, unlike the counters above: sampled with the rest of the slow sensors, once a
         // second, so at most that much behind when health is asked.
         ages: status.ages.as_ref().map(|a| {
@@ -5201,19 +5216,37 @@ fn limit_name(limit: duck_control::safety::Limit) -> &'static str {
     }
 }
 
-/// The mean of the servo temperatures that were read, as the readout's `mean`.
+/// The hottest joint, its temperature and the mean of the servo temperatures, as the readout's
+/// `max` and `mean`.
 ///
-/// A joint that is not on the bus reports exactly 0.0 (the co-processor sends zero for it, and
-/// `hello`'s `bus` carries no present mask to say otherwise), and a servo case is never at
-/// 0 °C, so zero is read as "no reading" and left out: one servo on a bench is 29 °C, not
-/// 2 °C. No readings at all is 0.0, which [`RobotState::motor_thermal`] already reads as
-/// "not read yet".
-fn mean_present_c(temps_c: &[f64]) -> f64 {
-    let (sum, n) = temps_c
-        .iter()
-        .filter(|&&t| t != 0.0)
-        .fold((0.0, 0u32), |(sum, n), &t| (sum + t, n + 1));
-    if n == 0 { 0.0 } else { sum / f64::from(n) }
+/// A joint that is not on the bus reports exactly 0.0 (the co-processor sends zero for it). When
+/// the co-processor says which joints it reads — `bus.present`, firmware 0.16, a bit per joint —
+/// only those count. When it does not (an older firmware), a servo case is never at 0 °C, so a
+/// reading of exactly zero is read as "no reading" and left out of the mean: one servo on a bench is
+/// 29 °C, not 2 °C. No readings at all is `(0, 0.0, 0.0)`, which [`RobotState::motor_thermal`]
+/// already reads as "not read yet".
+fn thermal_readout(temps_c: &[f64], present: Option<u32>) -> (usize, f64, f64) {
+    let counts = |joint: usize, t: f64| match present {
+        Some(mask) => joint < 32 && mask & (1 << joint) != 0,
+        None => t != 0.0,
+    };
+    let (mut hottest, mut max_c) = (0usize, f64::MIN);
+    let (mut sum, mut n) = (0.0, 0u32);
+    for (joint, &t) in temps_c.iter().enumerate() {
+        if !counts(joint, t) {
+            continue;
+        }
+        sum += t;
+        n += 1;
+        if t > max_c {
+            (hottest, max_c) = (joint, t);
+        }
+    }
+    if n == 0 {
+        (0, 0.0, 0.0)
+    } else {
+        (hottest, max_c, sum / f64::from(n))
+    }
 }
 
 /// Sample and publish everything that does not need sampling every tick, once per
@@ -5269,13 +5302,8 @@ fn publish_slow_sensors<T: RobotIo>(
             // Temperature is not smoothed: a servo's case is already a slow signal, and an
             // EMA would only delay the one reading anybody cares about — the joint climbing
             // towards its overheat shutdown.
-            let (hottest, max_c) = slow.temps_c.iter().enumerate().fold(
-                (0usize, f64::MIN),
-                |(best, high), (joint, &t)| {
-                    if t > high { (joint, t) } else { (best, high) }
-                },
-            );
-            let mean_c = mean_present_c(&slow.temps_c);
+            let present = io.coproc_status().and_then(|c| c.present());
+            let (hottest, max_c, mean_c) = thermal_readout(&slow.temps_c, present);
             state.motor_max_c.store(max_c.to_bits(), Ordering::Relaxed);
             state
                 .motor_mean_c
@@ -8779,8 +8807,90 @@ mod tests {
         let motors = s.health().motors.expect("a reading");
         assert_eq!((motors.max_c, motors.mean_c), (29.0, 29.0));
 
-        assert_eq!(mean_present_c(&[0.0; NUM_JOINTS]), 0.0);
-        assert_eq!(mean_present_c(&[30.0, 0.0, 40.0]), 35.0);
+        assert_eq!(thermal_readout(&[0.0; NUM_JOINTS], None), (0, 0.0, 0.0));
+        assert_eq!(thermal_readout(&[30.0, 0.0, 40.0], None), (2, 40.0, 35.0));
+    }
+
+    /// With the board's `present` mask, the mean and the hottest joint cover exactly the joints
+    /// on the bus: a servo whose case reads 0 is a reading, an absent joint is not one, and the
+    /// guess from zero is left for firmware that sends no mask.
+    #[test]
+    fn the_present_mask_decides_which_joints_the_thermal_readout_covers() {
+        // Joint 12 (bit 12) is the only one on the bus, at 29 °C: the same answer as the guess.
+        let mut temps = [0.0; NUM_JOINTS];
+        temps[12] = 29.0;
+        assert_eq!(thermal_readout(&temps, Some(1 << 12)), (12, 29.0, 29.0));
+        // Two present, one of them cold: both count, where the guess would drop the cold one.
+        temps[3] = 0.0;
+        assert_eq!(
+            thermal_readout(&temps, Some(1 << 12 | 1 << 3)),
+            (12, 29.0, 14.5)
+        );
+        assert_eq!(thermal_readout(&temps, None), (12, 29.0, 29.0));
+        // A reading on a joint the mask says is absent is ignored.
+        temps[5] = 60.0;
+        assert_eq!(thermal_readout(&temps, Some(1 << 12)), (12, 29.0, 29.0));
+        // Nothing present, nothing read.
+        assert_eq!(thermal_readout(&temps, Some(0)), (0, 0.0, 0.0));
+    }
+
+    /// Health shows the newest `stats` answer, live, in place of the `hello` snapshot, and falls
+    /// back to the snapshot — its own age — before one has arrived; `present` rides along.
+    #[test]
+    fn coproc_health_prefers_the_live_counters_and_falls_back_to_the_snapshot() {
+        use duck_control::coproc::{
+            BoardCounters, BusCounters, CoprocStatus, HelloReport, LinkCounters,
+        };
+        let hello = HelloReport {
+            protocol: 4,
+            firmware: Some("microduck-coproc/0.16 usbfix".into()),
+            link: Some(LinkCounters {
+                errors: Some(821),
+                ..Default::default()
+            }),
+            bus: Some(BusCounters {
+                driver: Some("feetech".into()),
+                present: Some(0x1000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut status = CoprocStatus {
+            connected: true,
+            links: 1,
+            hello: Some(hello),
+            hello_age: Some(Duration::from_secs(600)),
+            ..Default::default()
+        };
+        let snapshot = coproc_health(&status);
+        assert!(!snapshot.counters_live);
+        assert_eq!(snapshot.counters_age_ms, Some(600_000));
+        assert_eq!(snapshot.link.unwrap().errors, Some(821));
+        assert_eq!(snapshot.bus.unwrap().present, Some(0x1000));
+
+        status.stats = Some(BoardCounters {
+            link: Some(LinkCounters {
+                errors: Some(15_371),
+                ..Default::default()
+            }),
+            // A cut-down answer without `present`: the mask is the hello's, and still shown.
+            bus: Some(BusCounters {
+                driver: Some("feetech".into()),
+                ..Default::default()
+            }),
+            imu: None,
+        });
+        status.stats_age = Some(Duration::from_secs(3));
+        let live = coproc_health(&status);
+        assert!(live.counters_live);
+        assert_eq!(live.counters_age_ms, Some(3000));
+        assert_eq!(live.link.unwrap().errors, Some(15_371));
+        assert_eq!(live.bus.unwrap().present, Some(0x1000));
+        assert!(live.imu.is_none(), "one source, not a mixture");
+        assert_eq!(
+            live.firmware.as_deref(),
+            Some("microduck-coproc/0.16 usbfix")
+        );
     }
 
     /// `robot.rest` on a robot that cannot sit (no policy driving) is what is left of a rest: a
@@ -10412,7 +10522,7 @@ mod tests {
             heard.read_line(&mut hello).unwrap();
             let mut mcu = mcu;
             mcu.write_all(
-                br#"{"id":1,"result":{"protocol":3,"firmware":"microduck-coproc/0.8 usbfix","link":{"garbled":0,"rx_size_fixed":12},"imu":{"driver":"bmi270","state":"running","ready":true}}}"#,
+                br#"{"id":1,"result":{"protocol":4,"firmware":"microduck-coproc/0.8 usbfix","link":{"garbled":0,"rx_size_fixed":12},"imu":{"driver":"bmi270","state":"running","ready":true}}}"#,
             )
             .unwrap();
             mcu.write_all(b"\n").unwrap();
@@ -10439,7 +10549,7 @@ mod tests {
         assert!(health.connected);
         assert_eq!(health.links, 1);
         assert_eq!(health.host_protocol, Some(duck_control::coproc::PROTOCOL));
-        assert_eq!(health.protocol, Some(3));
+        assert_eq!(health.protocol, Some(4));
         assert_eq!(
             health.firmware.as_deref(),
             Some("microduck-coproc/0.8 usbfix")

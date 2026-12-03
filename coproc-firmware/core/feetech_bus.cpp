@@ -559,6 +559,8 @@ BusStatus FeetechBus::reboot(size_t joint) {
 
 bool FeetechBus::stats(BusStats& out) {
   out = stats_;
+  out.hasPresent = true;
+  out.present = opt_.present;
   out.junkBytes = parser_.skipped() - lateSkipped_;
   port_.stats(out);
   allFresh(port_.micros(), &out.stale);

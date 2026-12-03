@@ -248,7 +248,7 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.15 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.17 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
 // which 0.7 marked "bmi270" while it was the switch); "nodrdy" the BMI270 not paced by its
@@ -275,7 +275,7 @@ extern "C" {
 #define COPROC_IMU_NAME ""
 #endif
 #define COPROC_FIRMWARE \
-  "microduck-coproc/0.15 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
+  "microduck-coproc/0.17 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
 
 namespace {
 
@@ -327,6 +327,10 @@ class MillisClock : public coproc::Clock {
 // The host link's output: a line is queued whole or dropped — never waited for, because a loop
 // blocked on a host that stopped reading is a watchdog that stopped running. Nothing is queued
 // while no host holds the port open (DTR low).
+//
+// `link.tx_frame_max_us` (0.17, coproc.md §6.1): for each `state` line, the time from its queueing
+// to its last byte handed to USB — what the lines ahead of it (a `stats` answer, say) cost the
+// frame. Kept as the stream position where each queued frame ends; a few compares a pass.
 class UsbLink : public coproc::Link {
  public:
   void write(const char* data, size_t len) override {
@@ -340,6 +344,13 @@ class UsbLink : public coproc::Link {
     memcpy(q_ + tail, data, first);
     memcpy(q_, data + first, len - first);
     size_ += len;
+    queued_ += static_cast<uint32_t>(len);
+    if (marks_ < kMarks && len > sizeof kState - 1 && memcmp(data, kState, sizeof kState - 1) == 0) {
+      Mark& m = mark_[(markHead_ + marks_) % kMarks];
+      m.end = queued_;
+      m.at = micros();
+      ++marks_;
+    }
   }
 
   // Hand USB as much as it takes without waiting: one packet if none is in flight, else nothing.
@@ -353,6 +364,13 @@ class UsbLink : public coproc::Link {
       if (sent == 0) return;
       head_ = (head_ + sent) % sizeof q_;
       size_ -= sent;
+      sent_ += sent;
+      while (marks_ > 0 && static_cast<int32_t>(sent_ - mark_[markHead_].end) >= 0) {
+        uint32_t waited = micros() - mark_[markHead_].at;
+        if (waited > frameWaitMaxUs_) frameWaitMaxUs_ = waited;
+        markHead_ = (markHead_ + 1) % kMarks;
+        --marks_;
+      }
     }
   }
 
@@ -361,9 +379,12 @@ class UsbLink : public coproc::Link {
     open_ = open;
     head_ = 0;
     size_ = 0;
+    marks_ = 0;
+    sent_ = queued_;
   }
 
   uint32_t dropped() const { return dropped_; }
+  uint32_t frameWaitMaxUs() const { return frameWaitMaxUs_; }
 
  private:
   static constexpr size_t kPacket = 64;  // the CDC bulk endpoint's packet, full speed
@@ -373,7 +394,23 @@ class UsbLink : public coproc::Link {
   size_t size_ = 0;
   bool open_ = false;
   uint32_t dropped_ = 0;
+  // Stream positions (wrapping): bytes ever queued and ever handed to USB; and where each queued
+  // `state` line ends, with when it was queued, oldest first. A ninth frame in the queue at once is
+  // not marked (eight is ~3.5 KB, the queue nearly full).
+  static constexpr char kState[] = "{\"method\":\"state\"";
+  struct Mark {
+    uint32_t end;
+    uint32_t at;
+  };
+  static constexpr size_t kMarks = 8;
+  Mark mark_[kMarks] = {};
+  size_t markHead_ = 0;
+  size_t marks_ = 0;
+  uint32_t queued_ = 0;
+  uint32_t sent_ = 0;
+  uint32_t frameWaitMaxUs_ = 0;
 };
+constexpr char UsbLink::kState[];
 
 #if COPROC_BUS_FEETECH || COPROC_DRDY
 // ---------------------------------------------------------------------------------------------
@@ -1244,6 +1281,7 @@ void loop() {
   meter.mark(coproc::CpuMeter::Pump, meterNow());
   uint32_t end = micros();
   stats.txDropped = link.dropped();
+  stats.txFrameMaxUs = link.frameWaitMaxUs();
   stats.rxSizeFixed = usbdSizeFixed;
   coproc::LinkStats::noteMax(stats.drainMaxUs, t1 - t0);
   coproc::LinkStats::noteMax(stats.tickMaxUs, t2 - t1);

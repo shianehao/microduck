@@ -68,7 +68,9 @@ kp/256, on which 200 → 4. Neither has been checked against a step response yet
 4. **To own it, retrain** in `microduck_rl` from the replica's HD-1910 task, with our measured
    conditions: our mass, our action scale and filters (the community policy was trained at scale 1
    with filters off and run at ~0.83 effective), D 0, a 7.0–8.4 V supply, and the actuator
-   parameters the step response picks. Reusable from R/software/training/: the HD-1910 task, the
+   parameters the step response picks, and an observation delay randomised over ~5–30 ms: the
+   co-processor's measured age at use is p50 8.7 / p95 13.3 ms since firmware 0.15, under the
+   15–30 ms the XL330 sets were trained on (coproc.md §4.3). Reusable from R/software/training/: the HD-1910 task, the
    fixed Feetech BAM controller (`actuator/feetech_bam.py`), `validate_bam_testbench.py`,
    `testbench_sim2real.py`, the HD-1910 tests; R/tools/gait-analysis/ for foot clearance.
 5. **Runtime and manifest:** a policy set for `robot.servos = "hd1910"`, an HD-1910 preset for

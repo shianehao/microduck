@@ -228,9 +228,17 @@ namespace {
 struct BoardRig {
   struct TimedLink : coproc::Link {
     BoardRig* rig = nullptr;
+    // A cost model of the loop's time: writing a line takes this many ns a byte of it, charged to
+    // the clock as the line is written, so whatever the loop does next happens that much later.
+    // 0, the default: the loop's work takes no time, as in every other test here.
+    uint32_t nsPerByte = 0;
     void write(const char* data, size_t len) override {
       lines.emplace_back(data, len);
       at.push_back(static_cast<uint32_t>(rig->chip.t_us));
+      if (nsPerByte > 0) {
+        rig->chip.advance(static_cast<uint64_t>(len) * nsPerByte / 1000u);
+        rig->sync();
+      }
     }
     std::vector<std::string> lines;
     std::vector<uint32_t> at;
@@ -470,6 +478,103 @@ TEST(drdy_hello_reports_the_pacing) {
   CHECK_EQ(imu["drdy_mismatch"].as<uint32_t>(), uint32_t(0));
   CHECK(imu["drdy_skew_us_max"].as<uint32_t>() <= 40);
   CHECK(res["link"]["frames_paced"].as<uint32_t>() > 0);
+}
+
+// coproc.md §6.1: a long answer must cost no frame and no IMU sample. 0.16 formatted the `stats`
+// answer as the request was read, ~7 state frames' worth of the loop in one pass; landing just
+// before a data-ready edge, it held up that edge's IMU read past the next sample (`imu.missed`)
+// and its frame (on the bench, about every other answer). Since 0.17 it waits for the pass that
+// has just emitted a frame, and is written straight into the line at about a seventh of the cost.
+//
+// The cost model here is pessimistic on purpose: every line costs 4 µs a byte — the document-built
+// answer's ~200 instructions a byte at 64 MHz; a frame costs ~140, the 0.17 answer ~31 — so a
+// ~1 KB answer is ~4 ms of loop and a frame ~1.4 ms. With `stats` asked every 37 ms, sliding
+// across every phase of the 10 ms frames for 3 s (some 80 answers): every one answered whole and
+// alone on its line, each right behind a frame; no sample missed; every frame 10 ms after the
+// last, give or take a pass.
+TEST(drdy_stats_answers_cost_no_frame_and_no_sample) {
+  BoardRig r;
+  r.run(2000000);
+  CHECK_EQ(rig::str(r.hello()["result"]["imu"]["drdy"]), std::string("paced"));
+  ImuStats before;
+  r.imu->stats(before);
+  r.clear();
+  r.link.nsPerByte = 4000;
+  uint64_t id = 100;
+  std::vector<uint64_t> asked;
+  for (int i = 0; i < 81; ++i) {
+    r.run(37000);
+    asked.push_back(++id);
+    r.send("{\"id\":" + std::to_string(id) + ",\"method\":\"stats\"}");
+  }
+  r.run(20000);
+  ImuStats after;
+  r.imu->stats(after);
+  CHECK_EQ(after.missed, before.missed);
+  CHECK(after.samples - before.samples >= 600);
+
+  std::vector<uint64_t> answered;
+  uint32_t lastFrame = 0, gapMin = ~0u, gapMax = 0;
+  uint32_t answerUsMax = 0;
+  for (size_t i = 0; i < r.link.lines.size(); ++i) {
+    const std::string& l = r.link.lines[i];
+    CHECK(!l.empty() && l.back() == '\n');
+    ArduinoJson::JsonDocument d = rig::parse(l);
+    if (d["method"] == "state") {
+      if (lastFrame != 0) {
+        uint32_t gap = r.link.at[i] - lastFrame;
+        gapMin = gap < gapMin ? gap : gapMin;
+        gapMax = gap > gapMax ? gap : gapMax;
+      }
+      lastFrame = r.link.at[i];
+      continue;
+    }
+    answered.push_back(d["id"].as<uint64_t>());
+    CHECK(d["error"].isNull());
+    CHECK(d["result"]["link"].is<ArduinoJson::JsonObjectConst>());
+    CHECK(d["result"]["bus"].is<ArduinoJson::JsonObjectConst>());
+    CHECK(d["result"]["imu"].is<ArduinoJson::JsonObjectConst>());
+    // Right behind a frame, in the pass that emitted it.
+    CHECK(i > 0 && r.link.lines[i - 1].rfind("{\"method\":\"state\"", 0) == 0);
+    uint32_t a = d["result"]["link"]["answer_max_us"].as<uint32_t>();
+    answerUsMax = a > answerUsMax ? a : answerUsMax;
+  }
+  CHECK(answered == asked);
+  std::printf("    stats every 37 ms at 4 us a byte: frames every %u..%u us, answer_max_us %u, "
+              "missed %u\n",
+              gapMin, gapMax, answerUsMax, after.missed - before.missed);
+  CHECK(gapMin >= 9800 && gapMax <= 10200);
+  // The answers' own cost is measured and reported: some 1 KB at 4 µs a byte.
+  CHECK(answerUsMax >= 3000);
+  CHECK_EQ(r.core->counters().outOverflow, uint32_t(0));
+}
+
+// The control for the test above: the same cost and rate, but hello — answered as it is read,
+// as every answer was before 0.17 — does miss samples and delay frames. So the cost model is one
+// a request answered in place fails, and the test above passes because of where the answer goes.
+// (hello is answered in place on purpose: once per link, as the link opens.)
+TEST(drdy_an_answer_written_as_it_is_read_would_cost_samples) {
+  BoardRig r;
+  r.run(2000000);
+  ImuStats before;
+  r.imu->stats(before);
+  r.clear();
+  r.link.nsPerByte = 4000;
+  for (int i = 0; i < 81; ++i) {
+    r.run(37000);
+    r.send("{\"id\":" + std::to_string(i + 1) + ",\"method\":\"hello\",\"params\":{\"protocol\":4}}");
+  }
+  ImuStats after;
+  r.imu->stats(after);
+  uint32_t gapMax = 0, last = 0;
+  for (auto& f : r.states()) {
+    if (last != 0 && f.at - last > gapMax) gapMax = f.at - last;
+    last = f.at;
+  }
+  std::printf("    hello every 37 ms at 4 us a byte: %u samples missed, frame gap up to %u us\n",
+              after.missed - before.missed, gapMax);
+  CHECK(after.missed > before.missed);
+  CHECK(gapMax > 11000);
 }
 
 // The fake IMU paced (the pty's --paced): frames on its simulated edges, its age from the edge; a

@@ -114,6 +114,8 @@ class FakeBus : public Bus {
     out = BusStats();
     out.driver = "fake";
     out.cycles = reads;
+    out.hasPresent = true;
+    out.present = static_cast<uint16_t>((1u << NUM_JOINTS) - 1);
     return true;
   }
 

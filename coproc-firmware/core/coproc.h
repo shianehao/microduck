@@ -12,6 +12,7 @@
 #include "coproc_hal.h"
 #include "coproc_json.h"
 #include "cpu_meter.h"
+#include "json_text.h"
 #include "line_framer.h"
 
 namespace coproc {
@@ -45,7 +46,11 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.15";
+  const char* firmware = "microduck-coproc/0.17";
+  // The longest a `stats` request waits for the slack after a frame (coproc.md §6.1) before it is
+  // answered anyway: frames come every period, or at the latest every period plus the backstop,
+  // so this is reached only when none is being emitted at all.
+  uint32_t statsWaitMaxMs = 50;
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;
@@ -66,6 +71,10 @@ struct Counters {
   uint32_t outOverflow = 0;    // lines that would not fit MAX_OUT_LINE or the arena
   uint32_t fastCmds = 0;       // `cmd`s read by the in-place scanner rather than ArduinoJson
   uint32_t framesPaced = 0;    // of framesSent, those started by the IMU's data-ready (§4)
+  // What the long answers (hello, `stats`) cost the loop, in µs: formatting through queueing, the
+  // last one and the most since boot (coproc.md §6.1).
+  uint32_t answerUs = 0;
+  uint32_t answerMaxUs = 0;
 };
 
 // What only the board's link layer can see. The sketch keeps these up to date; the core reports
@@ -74,7 +83,8 @@ struct Counters {
 // such thing.
 //
 // The timings are maxima since boot, in µs, so one board run says which part of the loop was ever
-// slow: a loop pass is `drain` (requests handled) + `tick` (the watchdog and a `state` frame) +
+// slow: a loop pass is `drain` (requests handled) + `tick` (the watchdog, a `state` frame and a
+// waiting `stats` answer) +
 // `pump` (output handed to USB), and `gap` is the time between passes, spent outside the loop.
 struct LinkStats {
   uint32_t rxPeak = 0;      // the most bytes seen waiting in the USB driver's receive buffer
@@ -91,6 +101,9 @@ struct LinkStats {
   // fix corrected (coproc.md §6.2); 0 on a link without that driver.
   uint32_t rxSizeFixed = 0;
   uint32_t connects = 0;    // times a host opened the port
+  // The longest a `state` line waited in the link's output queue, from queued to its last byte
+  // handed to USB (since 0.17, coproc.md §6.1): what the lines ahead of it cost a frame.
+  uint32_t txFrameMaxUs = 0;
 
   static void noteMax(uint32_t& max, uint32_t value) {
     if (value > max) max = value;
@@ -109,7 +122,8 @@ class Coproc {
   void receive(const uint8_t* data, size_t len);
 
   // A new host has opened the link: forget a line the previous one left half-written, so it does
-  // not cost the new host's first request. Nothing else changes — the desired state, `applied`
+  // not cost the new host's first request, and the `stats` requests the previous one left waiting,
+  // whose answers are not the new host's. Nothing else changes — the desired state, `applied`
   // and the watchdog carry on, as they would for a host that never left.
   void restartInput();
 
@@ -155,6 +169,12 @@ class Coproc {
   // Checks and applies a hello's settings, answering an error itself; true when the caller is to
   // answer with sendHelloResult, once the request's document has given back the arena.
   bool handleHello(uint64_t id, ArduinoJson::JsonObjectConst params);
+  // `stats`: the hello answer's link, bus, imu and cpu objects, changing nothing (coproc.md §3.2).
+  // Not answered here: the request waits for the slack after the next frame (coproc.md §6.1).
+  void handleStats(uint64_t id);
+  // Answers the oldest waiting `stats`, if any. Called right after a frame was emitted (or tried),
+  // when the next paced read is furthest away.
+  void answerWaitingStats();
   void handleCmd(uint64_t id, ArduinoJson::JsonObjectConst params);
   void handleReboot(uint64_t id, ArduinoJson::JsonObjectConst params);
   // Everything after a `cmd` has been read and its types checked, by either reader.
@@ -166,8 +186,12 @@ class Coproc {
 
   // How much of the hello answer to build; see sendHelloResult.
   enum class HelloDetail { Full, Link, Bare };
-  void sendHelloResult(uint64_t id);
-  void fillHello(ArduinoJson::JsonDocument& doc, uint64_t id, HelloDetail detail);
+  // `stats` is false for hello, which also names the protocol and firmware, true for the `stats`
+  // answer, which carries only the counters.
+  void sendHelloResult(uint64_t id, bool stats = false);
+  void writeHello(JsonText& t, uint64_t id, HelloDetail detail, bool stats);
+  // `link`, and with `full` `bus`, `imu` and `cpu`.
+  void writeCounters(JsonText& t, bool full);
   void sendEmptyResult(uint64_t id);
   // `id` 0 is written as `null`: the request had no usable id (a parse error, say).
   void sendError(uint64_t id, int code, const char* message);
@@ -226,6 +250,11 @@ class Coproc {
   Counters counters_;
   LinkStats linkStats_;
   CpuMeter cpu_;
+  // `stats` requests waiting for the slack after a frame, oldest first, and when the oldest came.
+  static constexpr size_t STATS_WAITING = 4;
+  uint64_t statsIds_[STATS_WAITING] = {};
+  size_t statsWaiting_ = 0;
+  uint32_t statsSinceMs_ = 0;
   // The length of the line being handled, for the error messages that say a line arrived damaged.
   size_t lineLen_ = 0;
 };

@@ -3039,9 +3039,11 @@ fn unix_now() -> i64 {
 /// The co-processor block of `robotctl health`: what it is, its counters a line per part, how old
 /// they are, and what in them is worth a look.
 ///
-/// The counters come from its answer to `hello` when the link opened, counted from its boot — the
-/// age line says so, because a number that looks live and is an hour old is how a fixed fault
-/// keeps getting reported. What `robotd` has counted since is on the same line, and is live.
+/// The counters are the board's own, counted from its boot, and the age line says where they are
+/// from: its newest answer to `robotd`'s periodic `stats` ("live ... as of 3 s ago"), or — a
+/// firmware before 0.16 — its answer to `hello` when the link opened. A number that looks live and
+/// is an hour old is how a fixed fault keeps getting reported, so the line is there either way.
+/// What `robotd` has counted itself is on the line below, and is live.
 fn render_coproc(c: &proto::CoprocHealth) -> String {
     use std::fmt::Write;
     let mut out = String::new();
@@ -3060,10 +3062,20 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
         let _ = writeln!(out, "  {:<9} {line}", "");
     };
 
-    // Before the counters, not after: they are a snapshot, and a reader has to know that before
-    // reading an IMU line that says "not ready" under a live `imu ready` above it.
+    // Before the counters, not after: a reader has to know how old they are before reading an IMU
+    // line that says "not ready" under a live `imu ready` above it.
     let counters = c.link.is_some() || c.imu.is_some() || c.bus.is_some();
-    if counters {
+    if counters && c.counters_live {
+        let age = match c.counters_age_ms {
+            None => "at an unknown time".to_owned(),
+            Some(ms) if ms < 2000 => "just now".to_owned(),
+            Some(ms) => describe_snapshot_age(ms),
+        };
+        more(
+            &mut out,
+            format!("live from the board (as of {age}), counted from its boot:"),
+        );
+    } else if counters {
         let age = c
             .counters_age_ms
             .map_or_else(|| "at an unknown time".to_owned(), describe_snapshot_age);
@@ -3132,13 +3144,16 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
         more(
             &mut out,
             format!(
-                "bus   {} · {} cycles · {} timeouts · {} bad checksums · stale {}",
+                "bus   {} · {} cycles · {} timeouts · {} bad checksums · stale {}{}",
                 b.driver.as_deref().unwrap_or("driver"),
                 n(b.cycles),
                 n(b.timeouts),
                 n(b.bad_checksum),
                 b.stale
                     .map_or_else(|| "?".to_owned(), |s| format!("{s:#06x}")),
+                // Which joints are on the bus, so a stale bit is read against it.
+                b.present
+                    .map_or_else(String::new, |p| format!(" · present {p:#06x}")),
             ),
         );
     }
@@ -3146,7 +3161,12 @@ fn render_coproc(c: &proto::CoprocHealth) -> String {
         more(
             &mut out,
             format!(
-                "since then, robotd: {} unreadable, {} refused{}, {} {}",
+                "{}: {} unreadable, {} refused{}, {} {}",
+                if c.counters_live {
+                    "robotd, on this link"
+                } else {
+                    "since then, robotd"
+                },
                 c.garbled,
                 c.refused,
                 if c.refused > 0 && c.bus_is_read_only() {
@@ -8623,6 +8643,52 @@ mod tests {
             with_coproc(c).contains("as it reported when the link opened (11 s ago)"),
             "rendered"
         );
+    }
+
+    /// The counters from the board's periodic `stats` are said to be live, with their age, and no
+    /// longer "as it reported when the link opened"; the bus line says which joints are present;
+    /// robotd's own line is "on this link", not "since then". The read-only wording stays.
+    #[test]
+    fn health_says_live_counters_are_live_with_their_age() {
+        let mut c = a_coproc();
+        c.firmware = Some("microduck-coproc/0.16 usbfix feetech-ro".into());
+        c.protocol = Some(4);
+        c.host_protocol = Some(4);
+        c.counters_live = true;
+        c.counters_age_ms = Some(3_200);
+        c.refused = 15371;
+        c.bus = Some(proto::CoprocBusCounters {
+            driver: Some("feetech read-only".into()),
+            cycles: Some(100),
+            stale: Some(0),
+            present: Some(0x1000),
+            ..Default::default()
+        });
+        let out = with_coproc(c.clone());
+        assert!(
+            out.contains("live from the board (as of 3 s ago), counted from its boot:\n"),
+            "{out}"
+        );
+        assert!(!out.contains("when the link opened"), "{out}");
+        assert!(out.contains("stale 0x0000 · present 0x1000"), "{out}");
+        assert!(
+            out.contains(
+                "robotd, on this link: 0 unreadable, 15371 refused (expected: read-only bus), 1 link"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("since then"), "{out}");
+        assert!(out.contains("bus   READ-ONLY build"), "{out}");
+        assert!(!out.contains("check:"), "{out}");
+
+        c.counters_age_ms = Some(400);
+        assert!(
+            with_coproc(c.clone()).contains("live from the board (as of just now)"),
+            "fresh"
+        );
+        // Without a present mask (an older board) the bus line is as it was.
+        c.bus.as_mut().unwrap().present = None;
+        assert!(!with_coproc(c).contains("present"), "no mask, no word");
     }
 
     /// A robot without a co-processor has no such section, rather than an empty one.

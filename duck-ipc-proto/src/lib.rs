@@ -715,7 +715,23 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// shows nothing. **Install consequence:** a `robotd` that replaces a v71 one on a robot must come
 /// with the v72 `robotd.service`, whose `ExecStart` carries `--allow-poweroff`; a v72 `robotd`
 /// under the old unit file no longer powers the robot off. Nothing is refused in either direction.
-pub const API_VERSION: u32 = 72;
+///
+/// # v73 — the co-processor's counters are live
+///
+/// [`CoprocHealth::counters_live`] and [`CoprocBusCounters::present`]: `robotd` now asks the board
+/// for its counters every few seconds (`stats`, `coproc.md` §3.2, protocol 4, firmware 0.16), so
+/// [`CoprocHealth::link`], [`CoprocHealth::bus`] and [`CoprocHealth::imu`] are as of
+/// [`CoprocHealth::counters_age_ms`] ago rather than as of the link opening, and `counters_live`
+/// says which. `present` is the joint mask the board's bus driver reads. Reported, never judged.
+/// Both are optional or default `false`, so a v72 client reading a v73 robot ignores them (and
+/// words live counters as a connect-time snapshot: the numbers are fresher than it says), and a
+/// v73 client reading a v72 robot shows the snapshot wording it always had. **Install
+/// consequence:** the live counters need all three together: this `robotd`, firmware 0.16 on the
+/// co-processor (`coproc-firmware/`), and a v73 `robotctl` for the new wording. A firmware before
+/// 0.16 answers `stats` with method-not-found, `robotd` says so once and keeps showing the
+/// connect-time snapshot, and the motor-temperature mean falls back to leaving out readings of
+/// exactly 0.0 where `present` is absent. Nothing is refused in either direction.
+pub const API_VERSION: u32 = 73;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -5148,11 +5164,12 @@ impl ImuHealth {
 /// The co-processor and the link to it, for a person reading `robotctl health`.
 ///
 /// Two kinds of number, and the difference matters when reading them. [`Self::link`], [`Self::bus`]
-/// and [`Self::imu`] are the co-processor's own counters, **counted from its boot and read once,
-/// when the link opened** (its answer to `hello`, `coproc.md` §3.2.1) — [`Self::counters_age_ms`]
-/// says how long ago. Nothing refreshes them: a `hello` is once per link on the wire, and the
-/// control link is not where a health poll should land. The rest — [`Self::garbled`],
-/// [`Self::refused`], [`Self::restarts`] — is what `robotd` has counted on this link since, live.
+/// and [`Self::imu`] are the co-processor's own counters, **counted from its boot**.
+/// [`Self::counters_age_ms`] says how long ago they were read, and [`Self::counters_live`] from
+/// what: `true`, the newest answer to `robotd`'s periodic `stats` (`coproc.md` §3.2, a few seconds
+/// old); `false`, the answer to `hello` when the link opened (a firmware before 0.16 has no
+/// `stats`; `coproc.md` §3.2.1). The rest — [`Self::garbled`], [`Self::refused`],
+/// [`Self::restarts`] — is what `robotd` has counted on this link, live.
 ///
 /// `#[serde(default)]` for [`ImuHealth`]'s reason: every zero here is "nothing to report", and an
 /// absent counter section is "this firmware does not say", which is what `None` means below.
@@ -5175,10 +5192,16 @@ pub struct CoprocHealth {
     /// The firmware's name, version and build markers: `microduck-coproc/0.8 usbfix`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub firmware: Option<String>,
-    /// How old the co-processor's counters are: since its answer to this link's `hello`. Absent
-    /// until it has answered.
+    /// How old the co-processor's counters are: since its newest answer to `stats` when
+    /// [`Self::counters_live`], else since its answer to this link's `hello`. Absent until it has
+    /// answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counters_age_ms: Option<u64>,
+    /// The counters are from `stats`, asked every few seconds (v73). `false`: the connect-time
+    /// `hello` snapshot — a firmware before 0.16, or no `stats` answered yet — and on a robot
+    /// before v73, which only had that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub counters_live: bool,
     /// Times the co-processor announced it had restarted on this link (an unprompted `hello`):
     /// its counters are then from before that.
     pub restarts: u64,
@@ -5304,6 +5327,11 @@ pub struct CoprocBusCounters {
     /// A bit per joint ([`JOINT_NAMES`] order) with no fresh reading.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<u32>,
+    /// A bit per joint ([`JOINT_NAMES`] order) the driver reads (v73, firmware 0.16). Absent: the
+    /// firmware does not say, and a joint that is not on the bus can only be guessed from a
+    /// reading of exactly 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub present: Option<u32>,
 }
 
 /// The co-processor's IMU driver (`coproc.md` §6.6), from its boot.
@@ -5397,9 +5425,15 @@ impl CoprocHealth {
             out.push(format!("protocol {theirs}, robotd speaks {ours}"));
         }
         if self.restarts > 0 {
+            // Live counters count from the last restart; the snapshot is from before the first.
             out.push(format!(
-                "restarted {} since the link opened, so the counters are from before",
-                plural(self.restarts, "time", "times")
+                "restarted {} since the link opened{}",
+                plural(self.restarts, "time", "times"),
+                if self.counters_live {
+                    ""
+                } else {
+                    ", so the counters are from before"
+                }
             ));
         }
         if self.garbled > 0 {
@@ -9167,6 +9201,51 @@ mod tests {
             ..fake
         };
         assert!(half.bus_is_fake() && !half.imu_is_fake());
+    }
+
+    /// v73: `counters_live` and `bus.present` are absent from a v72 robot's report and default to
+    /// "the connect-time snapshot" and "the firmware does not say"; set, they round-trip; and a
+    /// live report's restart concern does not say the counters are from before it.
+    #[test]
+    fn live_counters_and_the_present_mask_are_optional_and_round_trip() {
+        let old: CoprocHealth = serde_json::from_str(
+            r#"{"connected":true,"links":1,"restarts":0,"garbled":0,"refused":0,
+                "counters_age_ms":5000,"bus":{"driver":"feetech","cycles":1}}"#,
+        )
+        .unwrap();
+        assert!(!old.counters_live);
+        assert_eq!(old.bus.as_ref().unwrap().present, None);
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(
+            !text.contains("counters_live") && !text.contains("present"),
+            "{text}"
+        );
+
+        let live = CoprocHealth {
+            connected: true,
+            restarts: 1,
+            counters_live: true,
+            bus: Some(CoprocBusCounters {
+                present: Some(0x1000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let back: CoprocHealth =
+            serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+        assert_eq!(back, live);
+        assert_eq!(
+            back.concerns(),
+            vec!["restarted 1 time since the link opened"]
+        );
+        let snapshot = CoprocHealth {
+            counters_live: false,
+            ..live
+        };
+        assert_eq!(
+            snapshot.concerns(),
+            vec!["restarted 1 time since the link opened, so the counters are from before"]
+        );
     }
 
     /// A read-only build refuses every `cmd` with goals or gain: that is recognised from the bus

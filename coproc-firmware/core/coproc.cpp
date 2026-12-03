@@ -106,11 +106,16 @@ void Coproc::receive(const uint8_t* data, size_t len) {
 
 void Coproc::restartInput() {
   if (framer_.reset()) ++counters_.partial;
+  statsWaiting_ = 0;
 }
 
 void Coproc::tick() {
   uint32_t now = clock_.nowMs();
   runWatchdog(now);
+  // No frame for a long while (none is being emitted): a waiting `stats` is answered anyway.
+  if (statsWaiting_ > 0 && since(now, statsSinceMs_) >= static_cast<int32_t>(cfg_.statsWaitMaxMs)) {
+    answerWaitingStats();
+  }
   if (framePending_) {
     // A paced frame waits for the servo read its edge started — without holding anything up: the
     // watchdog above has run and a `cmd` is applied as it arrives. The bus's own deadline ends a
@@ -125,10 +130,12 @@ void Coproc::tick() {
     if (counters_.framesSent != sent) ++counters_.framesPaced;
     // The timer becomes the backstop: it fires only if the next paced frame is late.
     nextStateMs_ = now + cfg_.stateIntervalMs + cfg_.pacedBackstopMs;
+    answerWaitingStats();
     return;
   }
   if (since(now, nextStateMs_) >= 0) {
     streamState(now);
+    answerWaitingStats();
     nextStateMs_ += cfg_.stateIntervalMs;
     // Fallen more than a period behind (a long bus transaction, a stalled loop): start again from
     // now rather than bursting frames to catch up — a burst is only older frames.
@@ -224,11 +231,11 @@ void Coproc::handleLine(char* line, size_t len) {
   if (strcmp(name, "cmd") == 0) {
     handleCmd(id, params);
   } else if (strcmp(name, "hello") == 0) {
-    if (handleHello(id, params)) {
-      // The request is done with: its arena goes to the answer, the longest line the core writes.
-      doc.clear();
-      sendHelloResult(id);
-    }
+    // Answered at once, unlike `stats`: once per link, as it opens (coproc.md §6.1).
+    if (handleHello(id, params)) sendHelloResult(id);
+  } else if (strcmp(name, "stats") == 0) {
+    // Nothing in params is read, nothing is changed.
+    handleStats(id);
   } else if (strcmp(name, "reboot") == 0) {
     handleReboot(id, params);
   } else {
@@ -275,6 +282,33 @@ bool Coproc::handleHello(uint64_t id, JsonObjectConst params) {
   // A different protocol is served, not refused (§3.2.1): named fields fail on their own.
   hostProtocol_ = protocol.is<uint32_t>() ? protocol.as<uint32_t>() : 0;
   return true;
+}
+
+// The answer is the longest line the core writes, and formatting it is the loop's longest piece of
+// work (seven `state` frames' worth through 0.16, about one since). Done as the request is read, it
+// lands wherever the request did — at times just before a data-ready edge, whose IMU read and frame
+// it then holds up (0.16 lost an IMU sample and a frame to about every other answer on the bench).
+// So it waits for the pass that has just emitted a
+// frame: the next paced read is a sample period away, the frame is ahead of the answer in the
+// link's queue, and the answer's bytes have a whole frame period to leave before the next one
+// (coproc.md §6.1). A few may wait; more are refused as busy rather than answered in a burst.
+void Coproc::handleStats(uint64_t id) {
+  if (statsWaiting_ == STATS_WAITING) {
+    sendError(id, BUSY, "too many stats requests waiting");
+    return;
+  }
+  if (statsWaiting_ == 0) statsSinceMs_ = clock_.nowMs();
+  statsIds_[statsWaiting_++] = id;
+}
+
+void Coproc::answerWaitingStats() {
+  if (statsWaiting_ == 0) return;
+  uint64_t id = statsIds_[0];
+  for (size_t i = 1; i < statsWaiting_; ++i) statsIds_[i - 1] = statsIds_[i];
+  --statsWaiting_;
+  // The next one waits from now: one answer per frame.
+  statsSinceMs_ = clock_.nowMs();
+  sendHelloResult(id, true);
 }
 
 void Coproc::handleCmd(uint64_t id, JsonObjectConst params) {
@@ -666,89 +700,121 @@ bool Coproc::sendState(JsonDocument& doc, const JointSample& js, uint32_t busUs,
 // ---------------------------------------------------------------------------------------------
 // Answers (§3.2)
 
-// The hello answer, in three sizes: everything; `protocol`, `firmware` and `link`; and the first
-// two alone. The full answer needs up to 3.7 KB of the 8 KB arena on the host (less on the board's
-// 32-bit slots), so on a smaller arena — or a line past MAX_OUT_LINE — it degrades instead of going
-// unanswered: a host that gets no answer to hello cannot tell a full arena from a dead link.
+// The hello answer (and, with `stats`, the answer to `stats`, which is the same objects without the
+// identity), in three sizes: everything; `protocol`, `firmware` and `link`; and the first
+// two alone. The full answer is 1.5–2.5 KB, so a line past MAX_OUT_LINE degrades instead of going
+// unanswered: a host that gets no answer to hello cannot tell a full line from a dead link.
 // Every size that did not fit is counted in `out_overflow`, which the smaller answer then carries.
-void Coproc::sendHelloResult(uint64_t id) {
+//
+// Written straight into the line (json_text.h), not built as a document: a document of this many
+// members cost seven `state` frames' worth of the loop (coproc.md §6.1). The time it takes, from
+// the first byte formatted to the line queued, is `link.answer_us` (this answer's predecessor's)
+// and `answer_max_us`.
+void Coproc::sendHelloResult(uint64_t id, bool stats) {
+  uint32_t start = clock_.nowUs();
   // An array, not a braced list: the board's toolchain has no <initializer_list> in scope here.
   static const HelloDetail sizes[] = {HelloDetail::Full, HelloDetail::Link, HelloDetail::Bare};
   for (HelloDetail detail : sizes) {
-    JsonDocument doc(&arena_);
-    fillHello(doc, id, detail);
-    if (sendDoc(doc)) return;
+    JsonText t(out_, sizeof out_);
+    writeHello(t, id, detail, stats);
+    if (t.full()) {
+      ++counters_.outOverflow;
+      continue;
+    }
+    size_t n = t.length();
+    out_[n] = '\n';
+    link_.write(out_, n + 1);
+    break;
   }
+  uint32_t took = clock_.nowUs() - start;
+  counters_.answerUs = took;
+  if (took > counters_.answerMaxUs) counters_.answerMaxUs = took;
 }
 
-void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
-  doc["id"] = id;
-  JsonObject result = doc["result"].to<JsonObject>();
-  result["protocol"] = PROTOCOL;
-  result["firmware"] = cfg_.firmware;
-  if (detail == HelloDetail::Bare) return;
+void Coproc::writeHello(JsonText& t, uint64_t id, HelloDetail detail, bool stats) {
+  t.begin();
+  t.u64("id", id);
+  t.object("result");
+  // A `stats` answer is the counters alone; the host has the identity from hello.
+  if (!stats) {
+    t.u32("protocol", PROTOCOL);
+    t.string("firmware", cfg_.firmware);
+  }
+  if (detail != HelloDetail::Bare) writeCounters(t, detail == HelloDetail::Full);
+  t.end();
+  t.end();
+}
+
+void Coproc::writeCounters(JsonText& t, bool full) {
   // §3.2.1 lets a result carry more than `protocol`, and the host ignores the rest: the link's
   // counters, so a person can read what the link has been through off a board with no other port.
-  JsonObject link = result["link"].to<JsonObject>();
-  link["rx_bytes"] = counters_.rxBytes;
-  link["lines"] = counters_.lines;
-  link["garbled"] = counters_.garbled;
-  link["overlong"] = counters_.overlong;
-  link["partial"] = counters_.partial;
-  link["errors"] = counters_.errorsSent;
-  link["frames"] = counters_.framesSent;
-  link["out_overflow"] = counters_.outOverflow;
-  link["rx_peak"] = linkStats_.rxPeak;
-  link["rx_ring_peak"] = linkStats_.rxRingPeak;
-  link["rx_ring_full"] = linkStats_.rxRingFull;
-  link["tx_dropped"] = linkStats_.txDropped;
-  link["loop_max_us"] = linkStats_.loopMaxUs;
-  link["drain_max_us"] = linkStats_.drainMaxUs;
-  link["tick_max_us"] = linkStats_.tickMaxUs;
-  link["pump_max_us"] = linkStats_.pumpMaxUs;
-  link["gap_max_us"] = linkStats_.gapMaxUs;
-  link["rx_isr_max_us"] = linkStats_.rxIsrMaxUs;
-  link["rx_size_fixed"] = linkStats_.rxSizeFixed;
-  link["connects"] = linkStats_.connects;
-  link["fast_cmds"] = counters_.fastCmds;
-  link["frames_paced"] = counters_.framesPaced;
-  if (detail == HelloDetail::Link) return;
+  t.object("link");
+  t.u32("rx_bytes", counters_.rxBytes);
+  t.u32("lines", counters_.lines);
+  t.u32("garbled", counters_.garbled);
+  t.u32("overlong", counters_.overlong);
+  t.u32("partial", counters_.partial);
+  t.u32("errors", counters_.errorsSent);
+  t.u32("frames", counters_.framesSent);
+  t.u32("out_overflow", counters_.outOverflow);
+  t.u32("rx_peak", linkStats_.rxPeak);
+  t.u32("rx_ring_peak", linkStats_.rxRingPeak);
+  t.u32("rx_ring_full", linkStats_.rxRingFull);
+  t.u32("tx_dropped", linkStats_.txDropped);
+  t.u32("loop_max_us", linkStats_.loopMaxUs);
+  t.u32("drain_max_us", linkStats_.drainMaxUs);
+  t.u32("tick_max_us", linkStats_.tickMaxUs);
+  t.u32("pump_max_us", linkStats_.pumpMaxUs);
+  t.u32("gap_max_us", linkStats_.gapMaxUs);
+  t.u32("rx_isr_max_us", linkStats_.rxIsrMaxUs);
+  t.u32("rx_size_fixed", linkStats_.rxSizeFixed);
+  t.u32("connects", linkStats_.connects);
+  t.u32("fast_cmds", counters_.fastCmds);
+  t.u32("frames_paced", counters_.framesPaced);
+  // Since 0.17: what the long answers cost the loop, and how long a `state` frame waited in the
+  // link's queue (coproc.md §6.1).
+  t.u32("answer_us", counters_.answerUs);
+  t.u32("answer_max_us", counters_.answerMaxUs);
+  t.u32("tx_frame_max_us", linkStats_.txFrameMaxUs);
+  t.end();
+  if (!full) return;
   // A real bus driver's counters beside the link's, for the same reader: what the servo bus has
   // been through, off a board whose only port is this one.
   BusStats bs;
   if (bus_.stats(bs)) {
-    JsonObject b = result["bus"].to<JsonObject>();
-    b["driver"] = bs.driver;
-    b["cycles"] = bs.cycles;
-    b["replies"] = bs.replies;
-    b["timeouts"] = bs.timeouts;
-    b["bad_checksum"] = bs.badChecksum;
-    b["bad_frames"] = bs.badFrames;
-    b["echo_seen"] = bs.echoSeen;
-    b["queue_full"] = bs.queueFull;
-    b["refused"] = bs.refused;
-    b["reboots"] = bs.reboots;
-    b["cycle_max_us"] = bs.cycleMaxUs;
-    b["poll_max_us"] = bs.pollMaxUs;
-    b["stale"] = bs.stale;
+    t.object("bus");
+    t.string("driver", bs.driver);
+    t.u32("cycles", bs.cycles);
+    t.u32("replies", bs.replies);
+    t.u32("timeouts", bs.timeouts);
+    t.u32("bad_checksum", bs.badChecksum);
+    t.u32("bad_frames", bs.badFrames);
+    t.u32("echo_seen", bs.echoSeen);
+    t.u32("queue_full", bs.queueFull);
+    t.u32("refused", bs.refused);
+    t.u32("reboots", bs.reboots);
+    t.u32("cycle_max_us", bs.cycleMaxUs);
+    t.u32("poll_max_us", bs.pollMaxUs);
+    t.u32("stale", bs.stale);
+    // Since 0.16: the joints the driver reads, so the host need not guess an absent one from a
+    // 0.0 reading.
+    if (bs.hasPresent) t.u32("present", bs.present);
     // Since 0.11, a real driver's diagnosis of lost answers (coproc.md §6.5); the fake has none.
     if (bs.diag) {
-      b["bad_echo"] = bs.badEcho;
-      b["bad_short"] = bs.badShort;
-      b["bad_long"] = bs.badLong;
-      b["bad_id"] = bs.badId;
-      b["bad_len"] = bs.badLen;
-      b["bad_dup"] = bs.badDup;
-      b["junk_bytes"] = bs.junkBytes;
-      b["cut"] = bs.cut;
-      b["late_bytes"] = bs.lateBytes;
-      b["late_packets"] = bs.latePackets;
-      b["late_us_max"] = bs.lateUsMax;
-      b["deadline_us"] = bs.deadlineUs;
-      b["first_us_min"] = bs.firstUsMin;
-      b["first_us_max"] = bs.firstUsMax;
-      // One raw value rather than an array of six: an array costs the arena a slot an element,
-      // which the widest answer (test_bmi270) cannot spare.
+      t.u32("bad_echo", bs.badEcho);
+      t.u32("bad_short", bs.badShort);
+      t.u32("bad_long", bs.badLong);
+      t.u32("bad_id", bs.badId);
+      t.u32("bad_len", bs.badLen);
+      t.u32("bad_dup", bs.badDup);
+      t.u32("junk_bytes", bs.junkBytes);
+      t.u32("cut", bs.cut);
+      t.u32("late_bytes", bs.lateBytes);
+      t.u32("late_packets", bs.latePackets);
+      t.u32("late_us_max", bs.lateUsMax);
+      t.u32("deadline_us", bs.deadlineUs);
+      t.u32("first_us_min", bs.firstUsMin);
+      t.u32("first_us_max", bs.firstUsMax);
       char hist[BusStats::FIRST_HIST * 11 + 2];
       size_t hn = 0;
       for (size_t i = 0; i < BusStats::FIRST_HIST; ++i) {
@@ -757,65 +823,65 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
         if (k > 0) hn += static_cast<size_t>(k);
       }
       if (hn + 1 < sizeof hist) hist[hn++] = ']';
-      b["first_us_hist"] = ArduinoJson::serialized(static_cast<const char*>(hist), hn);
-      b["done_us_min"] = bs.doneUsMin;
-      b["done_us_max"] = bs.doneUsMax;
+      t.raw("first_us_hist", hist, hn);
+      t.u32("done_us_min", bs.doneUsMin);
+      t.u32("done_us_max", bs.doneUsMax);
       if (bs.portCounts) {
-        b["rx_bytes"] = bs.rxBytes;
-        b["rx_overflow"] = bs.rxOverflow;
+        t.u32("rx_bytes", bs.rxBytes);
+        t.u32("rx_overflow", bs.rxOverflow);
       }
       if (bs.uartCounts) {
-        b["uart_rx_bytes"] = bs.uartRxBytes;
-        b["uart_overrun"] = bs.uartOverrun;
-        b["uart_framing"] = bs.uartFraming;
-        b["uart_break"] = bs.uartBreak;
+        t.u32("uart_rx_bytes", bs.uartRxBytes);
+        t.u32("uart_overrun", bs.uartOverrun);
+        t.u32("uart_framing", bs.uartFraming);
+        t.u32("uart_break", bs.uartBreak);
       }
     }
+    t.end();
   }
   // And a real IMU driver's (coproc.md §6.6): whether it started, and what its samples cost.
   ImuStats ims;
   if (imu_.stats(ims)) {
-    JsonObject m = result["imu"].to<JsonObject>();
-    m["driver"] = ims.driver;
-    m["state"] = ims.state;
-    m["last_error"] = ims.lastError;
-    m["ready"] = ims.ready;
-    m["ready_ms"] = ims.readyMs;
-    m["init_ms"] = ims.initMs;
-    m["init_attempts"] = ims.initAttempts;
-    m["init_failures"] = ims.initFailures;
-    m["restarts"] = ims.restarts;
-    m["reads"] = ims.reads;
-    m["samples"] = ims.samples;
-    m["duplicates"] = ims.duplicates;
-    m["missed"] = ims.missed;
-    m["i2c_errors"] = ims.i2cErrors;
-    m["saturated"] = ims.saturated;
-    m["still_windows"] = ims.stillWindows;
-    m["read_max_us"] = ims.readMaxUs;
-    m["step_max_us"] = ims.stepMaxUs;
-    m["chip_id"] = ims.chipId;
-    m["internal_status"] = ims.internalStatus;
-    m["cross_sense"] = ims.crossSense;
-    JsonArray bias = m["bias"].to<JsonArray>();
-    for (size_t i = 0; i < 3; ++i) bias.add(ims.bias[i]);
+    t.object("imu");
+    t.string("driver", ims.driver);
+    t.string("state", ims.state);
+    t.string("last_error", ims.lastError);
+    t.boolean("ready", ims.ready);
+    t.u32("ready_ms", ims.readyMs);
+    t.u32("init_ms", ims.initMs);
+    t.u32("init_attempts", ims.initAttempts);
+    t.u32("init_failures", ims.initFailures);
+    t.u32("restarts", ims.restarts);
+    t.u32("reads", ims.reads);
+    t.u32("samples", ims.samples);
+    t.u32("duplicates", ims.duplicates);
+    t.u32("missed", ims.missed);
+    t.u32("i2c_errors", ims.i2cErrors);
+    t.u32("saturated", ims.saturated);
+    t.u32("still_windows", ims.stillWindows);
+    t.u32("read_max_us", ims.readMaxUs);
+    t.u32("step_max_us", ims.stepMaxUs);
+    t.u32("chip_id", ims.chipId);
+    t.u32("internal_status", ims.internalStatus);
+    t.i32("cross_sense", ims.crossSense);
+    t.floats("bias", ims.bias, 3);
     // Since 0.15, pacing by the data-ready pin (coproc.md §4, §6.6), from a driver that has one.
-    if (ims.drdy[0] != '\0') {
-      m["drdy"] = ims.drdy;
-      m["drdy_edges"] = ims.drdyEdges;
-      m["drdy_mismatch"] = ims.drdyMismatch;
-      m["drdy_skew_us_max"] = ims.drdySkewUsMax;
+    if (ims.drdy != nullptr && ims.drdy[0] != '\0') {
+      t.string("drdy", ims.drdy);
+      t.u32("drdy_edges", ims.drdyEdges);
+      t.u32("drdy_mismatch", ims.drdyMismatch);
+      t.u32("drdy_skew_us_max", ims.drdySkewUsMax);
     }
+    t.end();
   }
   // Since 0.13, where the loop's time goes (coproc.md §6.7), when the sketch runs the meter: each
   // stage's total µs and cheapest pass in ns, in CpuMeter::Stage's order. Counts and totals wrap
-  // at 2^32; a reader takes differences between two answers. One raw value (the document copies
-  // it), for the arena's sake: CpuMeter::writeJson says why.
+  // at 2^32; a reader takes differences between two answers.
   if (cpu_.running()) {
     if (cpu_.refresh != nullptr) cpu_.refresh(cpu_);
     char text[CpuMeter::JSON_MAX];
     size_t n = cpu_.writeJson(text, sizeof text);
-    if (n > 0) result["cpu"] = ArduinoJson::serialized(static_cast<const char*>(text), n);
+    if (n > 0) t.raw("cpu", text, n);
   }
 }
 
