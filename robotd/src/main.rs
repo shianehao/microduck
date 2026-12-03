@@ -873,6 +873,10 @@ struct RobotState {
     /// sampled. `None` on every other backend. Mirrored like the IMU counters above, so the IPC
     /// side reports it without touching the loop's IO.
     coproc: ArcSwapOption<CoprocSample>,
+    /// The servo family on the bus, as [`params::ServoFamily`] by number: 0 unknown (no answer
+    /// yet, or fake servos), 1 `xl330`, 2 `hd1910`. Set once, when the control loop has a link
+    /// to ask; `robot.loadPolicy` checks a manifest's `robot.servos` against it.
+    servo_family: AtomicU8,
     shutdown: AtomicBool,
     /// What `robot.flashlight` last asked for, as [`leds::Flashlight`] stores it.
     flashlight: AtomicU8,
@@ -1054,6 +1058,7 @@ impl RobotState {
             imu_stale_run: AtomicU64::new(0),
             imu_ready: AtomicBool::new(false),
             coproc: ArcSwapOption::empty(),
+            servo_family: AtomicU8::new(0),
             shutdown: AtomicBool::new(false),
             flashlight: AtomicU8::new(0),
             flashlight_level: std::sync::atomic::AtomicU16::new(leds::FULL),
@@ -1307,6 +1312,26 @@ impl RobotState {
             max_c,
             mean_c: f64::from_bits(self.motor_mean_c.load(Ordering::Relaxed)),
         })
+    }
+
+    /// The servo family on the bus, once the control loop has worked it out.
+    fn servo_family(&self) -> Option<params::ServoFamily> {
+        match self.servo_family.load(Ordering::Relaxed) {
+            1 => Some(params::ServoFamily::Xl330),
+            2 => Some(params::ServoFamily::Hd1910),
+            _ => None,
+        }
+    }
+
+    fn set_servo_family(&self, family: Option<params::ServoFamily>) {
+        self.servo_family.store(
+            match family {
+                None => 0,
+                Some(params::ServoFamily::Xl330) => 1,
+                Some(params::ServoFamily::Hd1910) => 2,
+            },
+            Ordering::Relaxed,
+        );
     }
 
     /// The last battery reading, mapped to a percentage — or `None` if there has not been
@@ -1585,8 +1610,10 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
     // `robotd`'s control loop sets its own gain on the first tick, so this only governs the
     // ramp and the window before the daemon starts — which is exactly the window where the
     // robot is standing up unsupported.
-    if let Err(e) = io.set_gain(params.policy.gain) {
-        tracing::error!(error = %e, gain = params.policy.gain, "cannot set the position gain");
+    // The Dynamixel bus is the XL330's: `init` refuses a robot whose bus is a co-processor's.
+    let gain = params.policy.gain_resolved();
+    if let Err(e) = io.set_gain(gain) {
+        tracing::error!(error = %e, gain, "cannot set the position gain");
         return ExitCode::FAILURE;
     }
     if let Err(e) = io.interpolate_to(&DEFAULT_POSITION, duration, Duration::from_millis(20)) {
@@ -1620,6 +1647,31 @@ enum Body {
     /// The Dynamixel bus on `bus.port`, driven by this daemon: every robot without one of the
     /// above.
     Dynamixel,
+}
+
+/// How long startup waits for a co-processor's `hello` answer, which names its servo bus driver,
+/// before it calls the servo family unknown.
+const SERVO_FAMILY_HELLO_WAIT: Duration = Duration::from_millis(500);
+
+/// The servo family on the bus this loop drives (`docs/ideas/hd1910-policy.md` §4 item 5).
+///
+/// `[bus] servos` wins. Otherwise a Dynamixel bus (every backend but the co-processor) is the
+/// XL330, and a co-processor is what its hello's `bus.driver` says: Feetech is the HD-1910, the
+/// fake servos and a firmware that has not said are unknown. Ask once the link has answered —
+/// the hello comes before the first state.
+fn servo_family_of(
+    bus: &params::Bus,
+    coproc: Option<&duck_control::coproc::CoprocStatus>,
+) -> Option<params::ServoFamily> {
+    params::ServoFamily::detect(
+        bus.servos_override(),
+        coproc.map(|c| {
+            c.hello
+                .as_ref()
+                .and_then(|h| h.bus.as_ref())
+                .and_then(|b| b.driver.as_deref())
+        }),
+    )
 }
 
 /// Which body to drive. `--fake` and `--sim` win over everything — they are how a laptop runs
@@ -2665,8 +2717,10 @@ fn candidate_params(
         intents::PolicyChange::Reload => match params::Params::load(params_path, false) {
             Ok(fresh) => {
                 let mode = candidate.mode;
+                let servos = candidate.bus_servos;
                 candidate = fresh.policy;
                 candidate.mode = mode;
+                candidate.bus_servos = servos;
                 // A file may name a skill this board cannot load; the same check startup runs
                 // drops it and reports degraded rather than failing.
                 drop_unloadable_overrides(&mut candidate, slot_errors);
@@ -2893,6 +2947,40 @@ async fn control_loop<T: RobotIo>(
     let Some(mut hold) = adopt_startup_pose(&mut safety, &state, period).await else {
         return;
     };
+
+    // The servo family on the bus, now that a co-processor has answered its hello. It picks the
+    // `gain` and `action_scale` presets, so the policy resolves again with it before anything is
+    // built, and `robot.loadPolicy` checks manifests against it.
+    {
+        // A co-processor's hello answer is read by its own thread and may trail the first state
+        // by a moment, so wait a little for it; the override needs no answer.
+        let deadline = Instant::now() + SERVO_FAMILY_HELLO_WAIT;
+        while params.bus.servos_override().is_none()
+            && safety
+                .coproc_status()
+                .is_some_and(|status| status.hello.is_none())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let family = servo_family_of(&params.bus, safety.coproc_status().as_ref());
+        state.set_servo_family(family);
+        match family {
+            Some(family) => tracing::info!(servos = family.as_str(), "servo family on the bus"),
+            None => tracing::info!(
+                "servo family on the bus is unknown (fake servos, or a firmware that did not \
+                 say); policies are accepted whatever their manifest says"
+            ),
+        }
+        policy_params.bus_servos = family;
+        policy_cfg = policy_params.resolved();
+        state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
+        state.policy_slots.store(Arc::new(slot_report(
+            &policy_params,
+            &policy_cfg,
+            &slot_errors,
+        )));
+    }
 
     // A robot powered on sitting comes up the same way as one whose torque was cut: the first
     // Start ramps it slowly to the home pose and holds, the second hands it to the policy. It
@@ -6389,6 +6477,28 @@ fn bind_pad_request(p: &proto::PadBindParams, state: &RobotState) -> proto::Inte
     }
 }
 
+/// The refusal for a policy whose manifest says `robot.servos` is not the family on this bus, or
+/// `None` to go ahead. An unknown family accepts, and says so.
+fn servos_refusal(path: &std::path::Path, bus: Option<params::ServoFamily>) -> Option<String> {
+    let claim = params::manifest_servos(path);
+    if let Some(why) = params::servos_conflict(claim.as_deref(), bus) {
+        return Some(format!(
+            "{} will not run on this robot: {why}",
+            path.display()
+        ));
+    }
+    if bus.is_none()
+        && let Some(claim) = claim
+    {
+        tracing::info!(
+            path = %path.display(),
+            claim,
+            "this policy names its servos, and this robot's bus family is unknown: accepted"
+        );
+    }
+    None
+}
+
 fn load_policy_request(
     p: &proto::LoadPolicyParams,
     state: &RobotState,
@@ -6460,6 +6570,12 @@ fn load_policy_request(
                     "{} is not an absolute path",
                     path.display()
                 ));
+            }
+            // The manifest beside it, when there is one, against the servos on this bus: a
+            // policy trained for the other family must not drive them. Before the network is
+            // opened, which is the dear check and says nothing about the actuator.
+            if let Some(why) = servos_refusal(&path, state.servo_family()) {
+                return proto::IntentResult::refused(why);
             }
             if let Err(e) = duck_control::policy::validate(&path) {
                 return proto::IntentResult::refused(e.to_string());
@@ -11084,6 +11200,133 @@ mod tests {
         coproc.join().unwrap();
     }
 
+    /// The servo family of the bus: Dynamixel (no co-processor) is the XL330, a co-processor whose
+    /// hello names a Feetech driver is the HD-1910, fake servos and a silent hello are unknown,
+    /// and `[bus] servos` wins over all of it.
+    #[test]
+    fn the_servo_family_follows_the_bus() {
+        use duck_control::coproc::{BusCounters, CoprocStatus, HelloReport};
+        use params::ServoFamily::{Hd1910, Xl330};
+        let hello = |driver: Option<&str>| CoprocStatus {
+            hello: Some(HelloReport {
+                bus: driver.map(|d| BusCounters {
+                    driver: Some(d.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bus = params::Bus::default();
+        assert_eq!(servo_family_of(&bus, None), Some(Xl330), "Dynamixel");
+        assert_eq!(
+            servo_family_of(&bus, Some(&hello(Some("feetech read-only")))),
+            Some(Hd1910)
+        );
+        assert_eq!(
+            servo_family_of(&bus, Some(&hello(Some("fake")))),
+            None,
+            "fake servos"
+        );
+        assert_eq!(
+            servo_family_of(&bus, Some(&hello(None))),
+            None,
+            "no bus object"
+        );
+        assert_eq!(
+            servo_family_of(&bus, Some(&CoprocStatus::default())),
+            None,
+            "no hello yet"
+        );
+        let forced = params::Bus {
+            servos: "HD1910".into(),
+            ..Default::default()
+        };
+        assert_eq!(servo_family_of(&forced, None), Some(Hd1910));
+        assert_eq!(
+            servo_family_of(&forced, Some(&hello(Some("fake")))),
+            Some(Hd1910)
+        );
+    }
+
+    /// The gate at load: a manifest beside the policy that names the other family refuses, naming
+    /// both; absent, a matching one and an unknown bus family all go ahead.
+    #[test]
+    fn a_policy_for_the_other_servos_is_refused_at_load() {
+        use params::ServoFamily::{Hd1910, Xl330};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let onnx = dir.path().join("policy.onnx");
+        let say = |servos: Option<&str>| {
+            let manifest = match servos {
+                Some(s) => format!(r#"{{"robot":{{"model":"microduck","servos":"{s}"}}}}"#),
+                None => r#"{"robot":{"model":"microduck"}}"#.to_owned(),
+            };
+            std::fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        };
+
+        say(Some("hd1910"));
+        let why = servos_refusal(&onnx, Some(Xl330)).expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        say(Some("XL330"));
+        let why = servos_refusal(&onnx, Some(Hd1910)).expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+
+        say(None);
+        assert_eq!(servos_refusal(&onnx, Some(Xl330)), None, "absent");
+        say(Some("xl330"));
+        assert_eq!(servos_refusal(&onnx, Some(Xl330)), None, "matching");
+        say(Some("hd1910"));
+        assert_eq!(servos_refusal(&onnx, None), None, "unknown bus family");
+        assert_eq!(
+            servos_refusal(&dir.path().join("none/other.onnx"), Some(Xl330)),
+            None,
+            "no manifest"
+        );
+    }
+
+    /// The same refusal through `robot.loadPolicy`, before the file is even opened.
+    #[test]
+    fn robot_load_policy_refuses_a_manifest_for_the_other_servos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"robot":{"servos":"hd1910"}}"#,
+        )
+        .unwrap();
+        let onnx = dir.path().join("policy.onnx");
+        let s = RobotState::new(
+            &Params::default(),
+            &dir.path().join("robotd.toml"),
+            false,
+            false,
+        );
+        s.set_servo_family(Some(params::ServoFamily::Xl330));
+        let intents = Arc::new(Intents::new());
+        let ask = || -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                    slot: Some("walk".into()),
+                    path: Some(onnx.display().to_string()),
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let refused = ask();
+        assert!(!refused.accepted);
+        let why = refused.reason.unwrap();
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert!(intents.take_policy_change().is_none());
+
+        // Unknown family: the gate lets it by, so what refuses is the file, which is not there.
+        s.set_servo_family(None);
+        let why = ask().reason.unwrap();
+        assert!(!why.contains("will not run"), "{why}");
+    }
+
     /// `robot.health` on a co-processor robot says what is on the other end: what it answered to
     /// `hello`, published as soon as the loop has the pose — not a second later with the first
     /// thermal sample — and its counters' age moving on with the clock, since nothing refreshes
@@ -12770,7 +13013,7 @@ mod tests {
         assert_eq!(reboots, vec![7], "only the named servo is rebooted");
         assert_eq!(
             last_gain,
-            Some(params.policy.gain),
+            Some(params.policy.gain_resolved()),
             "the gain is written again after the reboot"
         );
         assert!(

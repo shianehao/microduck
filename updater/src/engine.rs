@@ -1528,13 +1528,23 @@ impl Engine {
         let allow_community = robotd_params::PolicyParams::community_allowed(std::path::Path::new(
             robotd_params::DEFAULT_PATH,
         ));
+        // `[bus] servos` first, then what the running `robotd` says its bus is; unknown accepts.
+        let servos = self
+            .robot
+            .servo_family(
+                robotd_params::Bus::servos_declared(std::path::Path::new(
+                    robotd_params::DEFAULT_PATH,
+                )),
+                ROBOT_QUERY_TIMEOUT,
+            )
+            .await;
         crate::policy::fetch(
             &self.config.policy_library,
             allow_community,
             repo,
             revision,
             file,
-            crate::policy::Expectations::here(model_api),
+            crate::policy::Expectations::here(model_api).on(servos),
             in_use.as_deref(),
         )
         .await

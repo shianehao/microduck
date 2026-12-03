@@ -59,7 +59,8 @@ a policy only on a claim that is present and wrong.
 | `obs_len` | int | fetch | `61`, or `65` for the mouth family; refused if it is neither |
 | `action_len` | int | fetch | `14`, or `15` for the mouth family; refused if it is neither — and the pair must be `61`/`14` or `65`/`15` |
 | `robot.model` | str | fetch | `microduck`; refused if another robot |
-| `robot.hw_rev`, `robot.servos`, `robot.control_hz` | | display | `1`, `xl330`, `50` |
+| `robot.servos` | str | fetch, load | `xl330` or `hd1910` (case-insensitive): the actuator it was trained for; refused if present and not the servo family on this robot's bus — see below |
+| `robot.hw_rev`, `robot.control_hz` | | display | `1`, `50` |
 | `name` | str | skills | what a client asks for; defaults to the file's stem |
 | `description` | str | display | one line, untrusted — what `policy search` shows under each hit, and `policy fetch` on the way in |
 | `kind` | str | skills, slots | see above |
@@ -79,6 +80,24 @@ a policy only on a claim that is present and wrong.
 | `training` | object | display | `task_id`, `repo`, `commit`, `branch`, `dirty`, `run`, `checkpoint`, `exported` |
 | `eval` | object | display | free-form: what was checked, in what sim, how it did |
 | `policies[]` | array | set | one entry per file, with `file` plus any per-policy field above |
+
+**`robot.servos` is the actuator, and it is checked.** A policy is trained against one actuator
+model, and the gain units, torque, D and supply differ between servos, so an XL330 policy must not
+drive HD-1910s ([`hd1910-policy.md`](ideas/hd1910-policy.md) §4). The vocabulary is `xl330`
+(Dynamixel XL330-M288, what every policy published so far was trained for) and `hd1910` (Feetech
+HD-1910-C001). `robotd` knows its bus's family: the Dynamixel bus is `xl330`; a co-processor whose
+`hello` names a Feetech bus driver is `hd1910`; a co-processor with fake servos is unknown; and
+`[bus] servos` in `robotd.toml` overrides all three. The rule is the same one everywhere:
+
+- **Present, in the vocabulary, and different** from the bus: refused, naming both ("its manifest
+  says robot.servos is hd1910, and this robot's bus has xl330 servos"). At **fetch**
+  (`robotctl policy add` and `load`, in `updaterd`, beside `robot.model`) and at **load**
+  (`robot.loadPolicy`, in `robotd`, from the `manifest.json` beside the file: the set's, or the
+  one a fetch keeps next to what it downloaded).
+- **Absent**: accepted. A policy that says nothing is not evidence, so every XL330 policy whose
+  manifest omits it behaves as before. Words outside the vocabulary are a note for a person and
+  read as absent.
+- **Unknown bus family**: accepted, with an info line in the journal.
 
 **Two families, told apart by shape.** `61`/`14` is every policy published before 2026-12: the
 mouth is not in it, and the robot drives the mouth itself. `65`/`15` is the mouth family: the

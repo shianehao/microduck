@@ -96,6 +96,15 @@ port = "/dev/ttyS2"
 # coproc = ""
 # coproc_baud = 1000000
 
+# The servo family on the bus, which a policy's manifest `robot.servos` is checked against
+# (docs/policy-manifest.md) and which picks the `gain` and `action_scale` presets below
+# (docs/ideas/hd1910-policy.md section 4 item 5): "xl330" or "hd1910". Empty detects it: the
+# Dynamixel bus is xl330, a co-processor whose hello names a Feetech bus driver is hd1910, and a
+# co-processor with fake servos is unknown, so every policy is accepted. Set it for a bench board
+# the hello cannot name. A policy that says the other family is refused, at fetch and at load; one
+# that says nothing is not. Needs a robotd restart.
+# servos = ""
+
 # Every value below that is commented out shows the built-in default. LEAVE IT COMMENTED
 # unless this robot genuinely needs a different value: install.sh copies this file to
 # /etc/robot/robotd.toml once and never overwrites it, so an uncommented value is frozen on
@@ -228,14 +237,18 @@ mode = "walk"
 # holds its pose. scripts/install.sh installs it; ORT_DYLIB_PATH overrides where to look.
 
 # Scales raw policy output into a joint offset. Unset resolves per mode: 0.9 walking (the
-# prototype's current alpha default), 0.8 roller.
+# prototype's current alpha default), 0.8 roller; 0.83 on an HD-1910 bus, where the community
+# policy runs (hd1910-policy.md section 4 item 4; provisional). A value here always wins.
 # action_scale = 0.9
 
 # The standing policy is trained to be applied whole.
 # standing_action_scale = 1.0
 # Standing runs softer, at this fraction of `gain`. The prototype's --standing-kp-ratio.
 # standing_gain_ratio = 0.8
-# Position P gain while running.
+# Position P gain while running. Unset resolves per servo family (`[bus] servos`): 200, the XL330's
+# Position P units, or 142 on an HD-1910 bus (P 5 through the co-processor's P = kp * 0.0353, the
+# replica's gain with D 0; provisional until the step response measures the mapping). A value
+# here always wins.
 # gain = 200
 
 # First-order low-pass on the head and leg joint targets, as a blend factor in (0, 1].
@@ -280,7 +293,9 @@ mode = "walk"
 
 # Scale actions with battery voltage: effective scale = action_scale * (nominal / measured
 # EMA, clamped 6.0..9.5 V). The servos' effective kP tracks their supply, so this holds the
-# robot's response steady as the pack sags. On by default.
+# robot's response steady as the pack sags. On by default. 7.4 V is the HD-1910's nominal too
+# (7.0..8.4 V, inside the clamp), so the nominal is the same on both families; whether the rule
+# fits a Feetech servo is open (hd1910-policy.md section 5).
 # voltage_adapt = true
 # nominal_voltage = 7.4
 

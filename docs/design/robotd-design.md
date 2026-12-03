@@ -12,7 +12,10 @@ four other IMUs, the three cameras and the Pi are dropped, and every shipped pol
 `alpha_*`. The wheeled configuration survives as one params switch — `policy.mode = "roller"`
 (§4.2) — because what it selects is a policy set and a tuning preset, not a hardware variant.
 One exception sits below the seam rather than beside it: `bus.coproc` (or `--coproc`) hands the bus
-and the body IMU to a microcontroller, and [`coproc.md`](coproc.md) owns it.
+and the body IMU to a microcontroller, and [`coproc.md`](coproc.md) owns it. `robotd` works out the
+servo family on its bus (`xl330` on Dynamixel; from the co-processor's hello otherwise, or
+`[bus] servos`), which gates a policy's `robot.servos` and picks the `gain` and `action_scale`
+presets ([`policy-manifest.md`](../policy-manifest.md)).
 
 ## 1. The shape of it
 

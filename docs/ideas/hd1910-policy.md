@@ -81,15 +81,30 @@ that will (step 1 of §4) compares both, under both parameter sets.
    15–30 ms the XL330 sets were trained on (coproc.md §4.3). Reusable from R/software/training/: the HD-1910 task, the
    fixed Feetech BAM controller (`actuator/feetech_bam.py`), `validate_bam_testbench.py`,
    `testbench_sim2real.py`, the HD-1910 tests; R/tools/gait-analysis/ for foot clearance.
-5. **Runtime and manifest:** a policy set for `robot.servos = "hd1910"`, an HD-1910 preset for
-   `gain` and `action_scale`, voltage adapt at 7.4 V; what `robotd` does with a set whose
-   `robot.servos` does not match the bus is the manifest's to say.
+5. **Runtime and manifest.** Done (2026-12-03, branch `hd1910-runtime`):
+   - `robotd` knows the servo family on its bus (Dynamixel `xl330`; a co-processor whose hello names
+     a Feetech driver `hd1910`; fake servos unknown; `[bus] servos` overrides) and logs it at start.
+   - `robot.servos` is checked ([`policy-manifest.md`](../policy-manifest.md)): present and
+     different from the bus is refused at fetch and at load, absent or an unknown bus is accepted.
+   - An HD-1910 bus resolves `gain` 142 (P 5 through P = kp · 0.0353, with D 0 in the firmware) and
+     `action_scale` 0.83 (the community policy's effective scale) when `[policy]` does not set
+     them; an explicit value wins. **Both are provisional**, until step 1's step response measures
+     the gain mapping.
+   - Voltage adapt needed no change: `nominal_voltage` is 7.4 V, which is also the HD-1910's
+     nominal, and the 6.0–9.5 V clamp covers its 7.0–8.4 V. Whether the rule itself — scale the
+     action by nominal/measured — fits a Feetech servo at a fixed P is not known (§5).
+
+   What remains: a policy trained for the HD-1910 (item 4) that says `robot.servos = "hd1910"`;
+   re-measuring both presets; the `hello` of a board that answers late (startup waits 0.5 s for it,
+   then calls the family unknown and accepts); and a set already installed on the board is not
+   re-checked when the bus changes under it.
 6. **Power** before any of it walks: a battery or ≥ 10 A bus, a soft start, input capacitance
    (see the commissioning page).
 
 ## 5. Open
 
-The gain mapping; which actuator fit matches our servos; the HD-1910's internal PD loop rate
+The gain mapping (the 142 preset stands on it); whether voltage adapt's nominal/measured scale is
+right for a servo whose torque follows the supply at a fixed P; which actuator fit matches our servos; the HD-1910's internal PD loop rate
 (factory reg 81 unread); our build's mass and inertia (the replica changed eight printed parts);
 the community policy's licence for anything beyond a test; and whether the replica's intermittent
 sync-read failures were its board's or would follow the bus to the Nano 33 BLE.

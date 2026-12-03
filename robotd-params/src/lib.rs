@@ -2219,6 +2219,135 @@ impl Default for EmotionsParams {
     }
 }
 
+/// The servo family on the robot's bus: what a policy's `robot.servos` is checked against, and
+/// what picks the `gain` and `action_scale` presets (`docs/ideas/hd1910-policy.md` §4 item 5).
+///
+/// A policy is trained against one actuator model, and the two differ in gain units, torque, D
+/// and supply, so a policy for one must not drive the other. The vocabulary is the manifest's
+/// (`docs/policy-manifest.md`): `xl330` and `hd1910`, matched case-insensitively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServoFamily {
+    /// Dynamixel XL330-M288: what every policy published so far was trained for.
+    Xl330,
+    /// Feetech HD-1910-C001, behind a co-processor (`docs/design/coproc.md`).
+    Hd1910,
+}
+
+impl ServoFamily {
+    /// The manifest word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ServoFamily::Xl330 => "xl330",
+            ServoFamily::Hd1910 => "hd1910",
+        }
+    }
+
+    /// A family from its word, ignoring case and surrounding space. Anything else is `None`: a
+    /// sentence is a note for a person, and is read as absent.
+    pub fn parse(word: &str) -> Option<Self> {
+        let word = word.trim();
+        [ServoFamily::Xl330, ServoFamily::Hd1910]
+            .into_iter()
+            .find(|f| word.eq_ignore_ascii_case(f.as_str()))
+    }
+
+    /// The family a co-processor's servo bus driver names in its `hello` (`bus.driver`,
+    /// `coproc.md` §3.2.1): a Feetech driver (`feetech`, `feetech read-only`) is an HD-1910 bus.
+    /// The fake servos and a driver this host does not know are `None` — unknown, never a guess.
+    pub fn from_bus_driver(driver: &str) -> Option<Self> {
+        driver
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("feetech")
+            .then_some(ServoFamily::Hd1910)
+    }
+
+    /// What this robot's bus carries.
+    ///
+    /// - `configured` (`[bus] servos`) wins when set.
+    /// - Otherwise `coproc` says what the bus is: `None` for the Dynamixel bus `robotd` drives
+    ///   itself (`xl330`), `Some(driver)` for a co-processor, whose hello `bus.driver` is that
+    ///   string, itself `None` when the firmware has not said (or has not answered yet).
+    pub fn detect(configured: Option<Self>, coproc: Option<Option<&str>>) -> Option<Self> {
+        configured.or_else(|| match coproc {
+            None => Some(ServoFamily::Xl330),
+            Some(driver) => driver.and_then(Self::from_bus_driver),
+        })
+    }
+
+    /// `gain` when `[policy] gain` is unset: the XL330's Position P units, 200 (the prototype's),
+    /// or the HD-1910 preset below.
+    pub const fn default_gain(self) -> u16 {
+        match self {
+            ServoFamily::Xl330 => 200,
+            // **Provisional until the step response measures the gain mapping** (README
+            // "Bringing up one servo", `coproc_tool.py step`; `hd1910-policy.md` §5 "The gain
+            // mapping"). The replica's path is a P5-equivalent gain with D 0 (§4 item 3); the
+            // co-processor maps P = kp * 0.0353 (coproc.md §6.5; `hd1910-policy.md` §2), so P 5
+            // is kp 142 (142 * 0.03531 = 5.01). D is the firmware's: it writes the running D to 0.
+            ServoFamily::Hd1910 => 142,
+        }
+    }
+
+    /// `action_scale` when `[policy] action_scale` is unset, `None` meaning the mode's own
+    /// (0.9 walking, 0.8 roller).
+    pub const fn default_action_scale(self) -> Option<f64> {
+        match self {
+            ServoFamily::Xl330 => None,
+            // **Provisional**, like the gain. The community HD-1910 policy was trained at scale 1
+            // with the low-passes off and run on the real robot at ~0.83 effective
+            // (`hd1910-policy.md` §4 item 4); the doc names no other number, so that is the one
+            // used, for both modes. Retraining sets its own (§4 item 4).
+            ServoFamily::Hd1910 => Some(0.83),
+        }
+    }
+}
+
+/// Why a policy whose manifest says `robot.servos = claim` will not run on a bus carrying `bus`,
+/// or `None` when it will. One rule for `updaterd`'s fetch and `robotd`'s load.
+///
+/// Only a **present** claim in the vocabulary that **differs** refuses ("absent fields are not
+/// evidence", `policy-manifest.md`). A claim in words this robot does not know is a note for a
+/// person and is read as absent; an unknown bus family (`bus` is `None`: a co-processor with fake
+/// servos, or one that has not answered) accepts everything. The caller says so at info.
+pub fn servos_conflict(claim: Option<&str>, bus: Option<ServoFamily>) -> Option<String> {
+    let wanted = ServoFamily::parse(claim?)?;
+    let have = bus?;
+    (wanted != have).then(|| {
+        format!(
+            "its manifest says robot.servos is {}, and this robot's bus has {} servos",
+            wanted.as_str(),
+            have.as_str()
+        )
+    })
+}
+
+/// What the manifest beside a policy file claims for `robot.servos`, if one is there.
+///
+/// `manifest.json` in the file's directory: the official set's, installed beside its `.onnx`
+/// files, or the one `policy.fetch` keeps beside a fetched policy. A set names its entries under
+/// `policies` and the entry for this file wins over the top level's `robot`. `None` for no
+/// manifest, one that does not read, or no claim.
+pub fn manifest_servos(policy: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(policy.parent()?.join("manifest.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let servos = |v: &serde_json::Value| {
+        v.pointer("/robot/servos")
+            .and_then(|s| s.as_str())
+            .map(str::to_owned)
+    };
+    let file = policy.file_name()?.to_str()?;
+    json.get("policies")
+        .and_then(|p| p.as_array())
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|e| e.get("file").and_then(|f| f.as_str()) == Some(file))
+                .and_then(servos)
+        })
+        .or_else(|| servos(&json))
+}
+
 /// Which drive configuration this robot runs. One robot, two personalities: legs, or the
 /// roller. They differ in policies *and* tuning, so the mode is one switch here rather than
 /// six paths an operator has to keep consistent — the prototype's launcher kept two whole
@@ -2274,8 +2403,15 @@ pub struct PolicyParams {
     pub standing_action_scale: f64,
     /// Standing runs softer, at this fraction of `gain`.
     pub standing_gain_ratio: f64,
-    /// Position P gain while running.
-    pub gain: u16,
+    /// Position P gain while running. Absent resolves per servo family: 200 on the XL330's
+    /// units, the HD-1910 preset ([`ServoFamily::default_gain`]) on a Feetech bus. A value here
+    /// always wins.
+    pub gain: Option<u16>,
+    /// The servo family on this robot's bus, set by `robotd` once it knows (a co-processor says
+    /// at its hello). Never read from the file: `[bus] servos` is the override. It picks the
+    /// `gain` and `action_scale` presets in [`Self::resolved_with`].
+    #[serde(skip)]
+    pub bus_servos: Option<ServoFamily>,
     /// First-order low-pass on the head joint targets, `1.0` = pass-through. Default 0.5
     /// in both modes — the value the alpha policies are *trained* with, so it must match
     /// or transfer degrades. (The roller preset used to ship it off; the prototype rebased
@@ -3079,6 +3215,13 @@ impl PolicyParams {
 
     /// Set or clear one slot's override. Clearing is what `robotctl policy reset` does, and it
     /// is why this takes an `Option` rather than having a second method for it.
+    /// The gain the robot runs at: `[policy] gain`, else the bus family's preset, else the
+    /// XL330's 200.
+    pub fn gain_resolved(&self) -> u16 {
+        self.gain
+            .unwrap_or_else(|| self.bus_servos.unwrap_or(ServoFamily::Xl330).default_gain())
+    }
+
     pub fn set_slot(&mut self, slot: Slot, path: Option<PathBuf>) {
         let field = match slot {
             Slot::Walk => &mut self.walk,
@@ -3176,13 +3319,16 @@ impl PolicyParams {
             kick_left: skill_file("kick_left"),
             kick_right: skill_file("kick_right"),
             roulade: skill_file("roulade"),
-            action_scale: self.action_scale.unwrap_or(match self.mode {
-                Mode::Walk => 0.9,
-                Mode::Roller => 0.8,
-            }),
+            action_scale: self
+                .action_scale
+                .or(self.bus_servos.and_then(ServoFamily::default_action_scale))
+                .unwrap_or(match self.mode {
+                    Mode::Walk => 0.9,
+                    Mode::Roller => 0.8,
+                }),
             standing_action_scale: self.standing_action_scale,
             standing_gain_ratio: self.standing_gain_ratio,
-            gain: self.gain,
+            gain: self.gain_resolved(),
             head_lowpass: Some(self.head_lowpass.unwrap_or(0.5)).filter(|a| *a < 1.0),
             legs_lowpass: Some(self.legs_lowpass.unwrap_or(0.7)).filter(|a| *a < 1.0),
             ground_pick_period: self
@@ -3311,7 +3457,8 @@ impl Default for PolicyParams {
             standing_action_scale: 1.0,
             // The prototype's `--standing-kp-ratio`.
             standing_gain_ratio: 0.8,
-            gain: 200,
+            gain: None,
+            bus_servos: None,
             head_lowpass: None,
             legs_lowpass: None,
             ground_pick_period: None,
@@ -3423,6 +3570,12 @@ pub struct Bus {
     /// carries 1 Mbps comfortably (`duck_control::coproc::DEFAULT_BAUD`, which a test in `robotd`
     /// keeps equal to this default). `robotd --coproc-baud` overrides it.
     pub coproc_baud: u32,
+    /// The servo family on the bus, when `robotd` should not work it out: `xl330` or `hd1910`.
+    /// Empty, the default, detects it — the Dynamixel bus is `xl330`, a co-processor whose hello
+    /// names a Feetech bus driver is `hd1910`, and a co-processor with fake servos is unknown. A
+    /// policy whose manifest says another `robot.servos` is refused, and the `gain` and
+    /// `action_scale` presets follow it (`docs/ideas/hd1910-policy.md` §4 item 5).
+    pub servos: String,
 }
 
 impl Bus {
@@ -3451,7 +3604,24 @@ impl Bus {
                 "must be an absolute device path such as /dev/ttyACM0, or empty for none",
             ));
         }
+        if !self.servos.is_empty() && ServoFamily::parse(&self.servos).is_none() {
+            return Some(("servos", "must be xl330, hd1910, or empty to detect"));
+        }
         None
+    }
+
+    /// The configured servo family, when `[bus] servos` names one.
+    pub fn servos_override(&self) -> Option<ServoFamily> {
+        ServoFamily::parse(&self.servos)
+    }
+
+    /// [`Self::servos_override`] read from the config file at `path`, both layers, for
+    /// `updaterd`'s fetch gate: the way [`PolicyParams::community_allowed`] reads its key, and
+    /// for the same reasons. Missing, unreadable or not in the vocabulary is `None`.
+    pub fn servos_declared(path: &Path) -> Option<ServoFamily> {
+        let text = layered_text(path).ok()?;
+        let table = toml::from_str::<toml::Table>(&text).ok()?;
+        ServoFamily::parse(table.get("bus")?.get("servos")?.as_str()?)
     }
 
     /// The co-processor's port, when one is configured.
@@ -3565,6 +3735,7 @@ impl Default for Bus {
             impact_guard_pwm_fast: 40,
             coproc: String::new(),
             coproc_baud: 1_000_000,
+            servos: String::new(),
         }
     }
 }
@@ -5887,6 +6058,114 @@ mod tests {
             (bus.impact_guard_decel, bus.impact_guard_i_hold_ma),
             (1000, 800)
         );
+    }
+
+    /// The servo family of the bus: Dynamixel is the XL330, a co-processor whose hello names a
+    /// Feetech driver is the HD-1910, fake servos or a silent firmware are unknown, and
+    /// `[bus] servos` overrides all of it.
+    #[test]
+    fn the_servo_family_is_detected_from_the_bus() {
+        use super::ServoFamily::{Hd1910, Xl330};
+        assert_eq!(super::ServoFamily::detect(None, None), Some(Xl330));
+        for driver in ["feetech", "feetech read-only", "Feetech"] {
+            assert_eq!(
+                super::ServoFamily::detect(None, Some(Some(driver))),
+                Some(Hd1910),
+                "{driver}"
+            );
+        }
+        assert_eq!(super::ServoFamily::detect(None, Some(Some("fake"))), None);
+        assert_eq!(super::ServoFamily::detect(None, Some(None)), None);
+        assert_eq!(
+            super::ServoFamily::detect(Some(Hd1910), Some(Some("fake"))),
+            Some(Hd1910),
+            "the override names the family of a bench board"
+        );
+        assert_eq!(super::ServoFamily::detect(Some(Xl330), None), Some(Xl330));
+
+        let dir = tempfile::tempdir().unwrap();
+        let none = Params::load(&write(dir.path(), ""), true).unwrap().bus;
+        assert_eq!(none.servos_override(), None);
+        let set = Params::load(&write(dir.path(), "[bus]\nservos = \"HD1910\"\n"), true)
+            .unwrap()
+            .bus;
+        assert_eq!(set.servos_override(), Some(Hd1910), "case-insensitive");
+        let err = Params::load(&write(dir.path(), "[bus]\nservos = \"xl430\"\n"), true)
+            .expect_err("only the vocabulary");
+        assert!(err.to_string().contains("bus.servos"), "{err}");
+    }
+
+    /// The gate: a present claim that differs is refused, naming both families; absent, a note,
+    /// a match and an unknown bus are all accepted.
+    #[test]
+    fn the_servos_gate_refuses_only_a_present_mismatch() {
+        use super::ServoFamily::{Hd1910, Xl330};
+        let why = super::servos_conflict(Some("hd1910"), Some(Xl330)).expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert!(super::servos_conflict(Some("XL330"), Some(Hd1910)).is_some());
+        assert_eq!(super::servos_conflict(None, Some(Xl330)), None, "absent");
+        assert_eq!(super::servos_conflict(Some("XL330"), Some(Xl330)), None);
+        assert_eq!(super::servos_conflict(Some("Hd1910"), Some(Hd1910)), None);
+        assert_eq!(
+            super::servos_conflict(Some("hd1910"), None),
+            None,
+            "unknown bus"
+        );
+        assert_eq!(
+            super::servos_conflict(Some("some prose about servos"), Some(Xl330)),
+            None,
+            "a sentence is a note"
+        );
+    }
+
+    /// The manifest beside a policy: a single-policy repo's top level, or a set's entry for the
+    /// file, which wins over the top level.
+    #[test]
+    fn the_manifest_beside_a_policy_names_its_servos() {
+        let dir = tempfile::tempdir().unwrap();
+        let onnx = dir.path().join("policy.onnx");
+        assert_eq!(super::manifest_servos(&onnx), None, "no manifest");
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"robot":{"servos":"hd1910"}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::manifest_servos(&onnx).as_deref(), Some("hd1910"));
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"robot":{"servos":"xl330"},"policies":[
+                {"file":"a.onnx"},{"file":"policy.onnx","robot":{"servos":"hd1910"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::manifest_servos(&onnx).as_deref(), Some("hd1910"));
+        assert_eq!(
+            super::manifest_servos(&dir.path().join("a.onnx")).as_deref(),
+            Some("xl330"),
+            "an entry that says nothing takes the top level"
+        );
+    }
+
+    /// The presets: the family's default applies when the config is silent, an explicit value
+    /// wins, and the XL330 and an unknown bus resolve as they always did.
+    #[test]
+    fn the_hd1910_presets_apply_unless_the_config_says_otherwise() {
+        use super::ServoFamily::{Hd1910, Xl330};
+        let with = |family, gain, scale| {
+            let p = super::PolicyParams {
+                bus_servos: family,
+                gain,
+                action_scale: scale,
+                ..Default::default()
+            };
+            let r = p.resolved();
+            (r.gain, r.action_scale)
+        };
+        assert_eq!(with(None, None, None), (200, 0.9));
+        assert_eq!(with(Some(Xl330), None, None), (200, 0.9));
+        assert_eq!(with(Some(Hd1910), None, None), (142, 0.83));
+        assert_eq!(with(Some(Hd1910), Some(200), Some(0.9)), (200, 0.9));
+        assert_eq!(with(Some(Hd1910), Some(60), None), (60, 0.83));
+        assert_eq!(with(Some(Xl330), Some(120), Some(0.7)), (120, 0.7));
     }
 
     /// `bus.coproc` selects the co-processor backend, so a mistyped one must fail at load with its

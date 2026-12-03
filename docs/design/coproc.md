@@ -24,6 +24,11 @@ Selected by `bus.coproc = "<port>"` in `robotd.toml` (and `bus.coproc_baud`), or
 drives the Dynamixel bus itself, so on a co-processor robot it refuses and names
 `robotctl robot init` instead.
 
+The `hello`'s `bus.driver` also tells `robotd` the **servo family** (a Feetech driver is the
+HD-1910, `fake` is unknown), which gates a policy's `robot.servos` and picks the HD-1910 `gain` and
+`action_scale` presets; `[bus] servos` overrides it. [`policy-manifest.md`](../policy-manifest.md)
+owns the rule.
+
 ## 1. Why
 
 The board's UART is the weak point of every non-Zero-3W port so far:

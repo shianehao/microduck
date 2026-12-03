@@ -334,6 +334,7 @@ impl Model {
             "policy.kick_right" => path(policy.kick_right),
             "policy.roulade" => path(policy.roulade),
             "policy.action_scale" => float(policy.action_scale),
+            "policy.gain" => Some(policy.gain.to_string()),
             "policy.head_lowpass" => policy.head_lowpass.and_then(float),
             "policy.legs_lowpass" => policy.legs_lowpass.and_then(float),
             "policy.ground_pick_period" => float(policy.ground_pick_period),
@@ -1196,10 +1197,11 @@ mod tests {
         for row in m.rows() {
             assert!(!row.overridden(), "{}", row.entry.key);
             // X, Y and the bumpers ship with no skill, and an empty binding is a button switched off.
-            // An empty `bus.coproc` is a robot without a co-processor, likewise.
+            // An empty `bus.coproc` is a robot without a co-processor, likewise, and an empty
+            // `bus.servos` detects the servo family.
             if !matches!(
                 row.entry.key,
-                "pad.x" | "pad.y" | "pad.lb" | "pad.rb" | "bus.coproc"
+                "pad.x" | "pad.y" | "pad.lb" | "pad.rb" | "bus.coproc" | "bus.servos"
             ) {
                 assert!(!row.effective().is_empty(), "{}", row.entry.key);
             }
@@ -1541,7 +1543,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&base).unwrap(), SHIPPED);
         let p = Params::load_layered(&base, &user, true).unwrap();
         assert_eq!(p.control.hz, 100);
-        assert_eq!(p.policy.gain, 180);
+        assert_eq!(p.policy.gain, Some(180));
     }
 
     /// An edit made before `robotd` ever adopted — `robotctl configure` with the daemon stopped —
@@ -1555,7 +1557,7 @@ mod tests {
         m.save().expect("saves");
         let p = Params::load_layered(&base, &user, true).unwrap();
         assert_eq!(p.control.hz, 100, "the old edit, adopted");
-        assert_eq!(p.policy.gain, 150, "and the new one");
+        assert_eq!(p.policy.gain, Some(150), "and the new one");
         let written = std::fs::read_to_string(&user).unwrap();
         assert!(written.contains("hz = 100"), "in the user layer: {written}");
     }
@@ -1574,13 +1576,13 @@ mod tests {
                 .find(|r| r.entry.key == "policy.gain")
                 .unwrap()
         };
-        assert_eq!(gain(&m).default, "200", "the built-in, not the old edit");
+        assert_eq!(gain(&m).default, "unset", "the built-in, not the old edit");
         assert!(gain(&m).differs());
         m.edit(entry("policy.gain"), "150").expect("valid");
         m.edit(entry("policy.gain"), "180").expect("valid");
         m.save().expect("saves");
         let p = Params::load_layered(&base, &user, true).unwrap();
-        assert_eq!(p.policy.gain, 180);
+        assert_eq!(p.policy.gain, Some(180));
     }
 
     /// A strip that would leave a base robotd refuses on its own is not done: the band is valid

@@ -149,6 +149,21 @@ pub trait RobotClient: Send + Sync {
     /// checks (`docs/design/updater-design.md` §5.5). `None` when unreachable.
     async fn model_api(&self, timeout: Duration) -> Option<u32>;
 
+    /// The servo family on the robot's bus, for the policy fetch gate: `configured`
+    /// (`[bus] servos`) when set, else what `robotd` says — a Dynamixel bus (no `coproc` in its
+    /// health) is the XL330, a co-processor is what its hello's `bus.driver` names. `None` when
+    /// unknown: `robotd` did not answer, or the servos are fake.
+    ///
+    /// Defaults to `configured`, so a client that cannot ask says what the file says and nothing
+    /// more.
+    async fn servo_family(
+        &self,
+        configured: Option<robotd_params::ServoFamily>,
+        _timeout: Duration,
+    ) -> Option<robotd_params::ServoFamily> {
+        configured
+    }
+
     /// Tell `robotd` to re-read its policy slots from disk.
     ///
     /// Called after a policy set is swapped underneath it. `false` when the robot could not be
@@ -287,6 +302,26 @@ impl RobotClient for SocketRobotClient {
         serde_json::from_value::<crate::proto::ModelApiResult>(result)
             .ok()
             .map(|answer| answer.model_api)
+    }
+
+    async fn servo_family(
+        &self,
+        configured: Option<robotd_params::ServoFamily>,
+        timeout: Duration,
+    ) -> Option<robotd_params::ServoFamily> {
+        if configured.is_some() {
+            return configured;
+        }
+        let health: crate::proto::HealthResult =
+            serde_json::from_value(self.ask(&crate::proto::Call::RobotHealth, timeout).await?)
+                .ok()?;
+        robotd_params::ServoFamily::detect(
+            None,
+            health
+                .coproc
+                .as_ref()
+                .map(|c| c.bus.as_ref().and_then(|b| b.driver.as_deref())),
+        )
     }
 
     async fn reload_policies(&self, timeout: Duration) -> bool {

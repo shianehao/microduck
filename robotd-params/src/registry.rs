@@ -137,6 +137,11 @@ pub const REGISTRY: &[Entry] = &[
         "Co-processor serial speed; USB CDC ignores it",
     ),
     entry(
+        "bus.servos",
+        Kind::Text,
+        "Servo family on the bus: xl330 or hd1910; empty detects it",
+    ),
+    entry(
         "bus.impact_guard_v_min",
         Kind::Integer,
         "Impact guard: an impact counts only above this speed toward the goal, rad/s",
@@ -252,7 +257,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "policy.action_scale",
         Kind::OptionalFloat,
-        "Policy output to joint offset; unset resolves per mode",
+        "Policy output to joint offset; unset resolves per mode and servo family",
     ),
     entry(
         "policy.standing_action_scale",
@@ -266,8 +271,8 @@ pub const REGISTRY: &[Entry] = &[
     ),
     entry(
         "policy.gain",
-        Kind::Integer,
-        "Servo position P gain while running",
+        Kind::OptionalInteger,
+        "Servo position P gain while running; unset resolves per servo family",
     ),
     entry(
         "policy.head_lowpass",

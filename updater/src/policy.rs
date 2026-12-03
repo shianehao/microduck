@@ -1017,6 +1017,44 @@ mod tests {
         assert_eq!(mouth.incompatibility(Expectations::here(Some(3))), None);
     }
 
+    /// The actuator it was trained for: a present `robot.servos` that is not the family on the bus
+    /// is refused at fetch, naming both; absent, matching (in any case) and an unknown bus pass.
+    #[test]
+    fn a_policy_for_the_other_servos_is_refused() {
+        use robotd_params::ServoFamily::{Hd1910, Xl330};
+        let says = |servos: &str| manifest(serde_json::json!({ "robot": { "servos": servos } }));
+        let on = |family| Expectations::here(None).on(family);
+
+        let why = says("hd1910")
+            .incompatibility(on(Some(Xl330)))
+            .expect("refused");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert!(says("xl330").incompatibility(on(Some(Hd1910))).is_some());
+
+        assert_eq!(
+            says("XL330").incompatibility(on(Some(Xl330))),
+            None,
+            "matching"
+        );
+        assert_eq!(says("hd1910").incompatibility(on(Some(Hd1910))), None);
+        assert_eq!(
+            says("hd1910").incompatibility(on(None)),
+            None,
+            "unknown bus family"
+        );
+        assert_eq!(
+            manifest(serde_json::json!({ "robot": { "model": "microduck" } }))
+                .incompatibility(on(Some(Xl330))),
+            None,
+            "absent"
+        );
+        assert_eq!(
+            manifest(serde_json::json!({})).incompatibility(on(Some(Hd1910))),
+            None,
+            "no robot block"
+        );
+    }
+
     /// A policy published for a different robot is not this robot's to run.
     #[test]
     fn a_policy_for_another_robot_is_refused() {
@@ -1309,6 +1347,8 @@ pub struct ManifestCommand {
 #[serde(default)]
 pub struct ManifestRobot {
     pub model: Option<String>,
+    /// `xl330` or `hd1910`: the actuator the policy was trained for (`policy-manifest.md`).
+    pub servos: Option<String>,
 }
 
 /// What this robot expects of a policy.
@@ -1324,6 +1364,8 @@ pub struct Expectations {
     pub shapes: &'static [(usize, usize)],
     pub model_api: u32,
     pub robot_model: &'static str,
+    /// The servo family on this robot's bus; `None` is unknown, and accepts every policy.
+    pub servos: Option<robotd_params::ServoFamily>,
 }
 
 impl Expectations {
@@ -1337,7 +1379,13 @@ impl Expectations {
             shapes: &crate::proto::POLICY_SHAPES,
             model_api: model_api.unwrap_or(1),
             robot_model: crate::proto::ROBOT_MODEL,
+            servos: None,
         }
+    }
+
+    /// With the servo family on the bus, when it is known.
+    pub fn on(self, servos: Option<robotd_params::ServoFamily>) -> Self {
+        Self { servos, ..self }
     }
 }
 
@@ -1403,6 +1451,20 @@ impl PolicyManifest {
                 "it is for a {model}, and this is a {}",
                 expected.robot_model
             ));
+        }
+        // The actuator it was trained for: gain units, torque, D and supply all differ between
+        // families. Absent, a note in other words, and an unknown bus all pass.
+        let claim = self.robot.as_ref().and_then(|r| r.servos.as_deref());
+        if let Some(why) = robotd_params::servos_conflict(claim, expected.servos) {
+            return Some(why);
+        }
+        if expected.servos.is_none()
+            && let Some(claim) = claim
+        {
+            tracing::info!(
+                claim,
+                "the policy names its servos, and this robot's bus family is unknown: accepted"
+            );
         }
         None
     }
@@ -1494,11 +1556,12 @@ pub async fn fetch(
     // The manifest first, so a policy that says it cannot work here costs one small request
     // rather than a download and a refusal from the control loop.
     let manifest_url = format!("https://huggingface.co/{repo}/resolve/{revision}/manifest.json");
-    let manifest: PolicyManifest = match http::get_bytes(&client, &manifest_url, None).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+    let manifest_bytes = http::get_bytes(&client, &manifest_url, None).await.ok();
+    let manifest: PolicyManifest = match &manifest_bytes {
+        Some(bytes) => serde_json::from_slice(bytes).unwrap_or_default(),
         // No manifest is not a fault. Plenty of repos will not have one, and the shape gate at
         // load is the check that was always going to decide this.
-        Err(_) => PolicyManifest::default(),
+        None => PolicyManifest::default(),
     };
     if let Some(why) = manifest.incompatibility(expected) {
         return Err(Error::Network(format!(
@@ -1560,6 +1623,12 @@ pub async fn fetch(
         now_utc(),
     );
     let _ = std::fs::write(dir.join(SOURCE_FILE), record);
+    // The manifest, kept beside the file: `robotd` reads `robot.servos` from it when the policy
+    // is loaded, so the gate holds for a file put in a slot without going through this fetch's
+    // robot. Best effort, like the record.
+    if let Some(bytes) = &manifest_bytes {
+        let _ = std::fs::write(dir.join(MANIFEST_FILE), bytes);
+    }
 
     Ok(crate::proto::PolicyFetchResult {
         path: path.display().to_string(),
