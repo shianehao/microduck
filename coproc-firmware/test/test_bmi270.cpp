@@ -559,13 +559,13 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.16 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
+  config.firmware = "microduck-coproc/0.17 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
   ls.rxPeak = ls.rxRingPeak = ls.rxRingFull = ls.txDropped = ls.loopMaxUs = ls.drainMaxUs =
       ls.tickMaxUs = ls.pumpMaxUs = ls.gapMaxUs = ls.rxIsrMaxUs = ls.rxSizeFixed = ls.connects =
-          4294967295u;
+          ls.txFrameMaxUs = 4294967295u;
   // And the CPU meter (0.13) at its widest: a clock name as long as any, every total and minimum
   // ten digits, the interrupt's and the RTOS's figures too.
   coproc::CpuMeter& cpu = core.cpuMeter();
@@ -584,8 +584,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   CHECK_EQ(core.arena().failures(), uint32_t(0));
   size_t longest = 0;
   for (auto& l : link.lines) longest = l.size() > longest ? l.size() : longest;
-  // `link`'s own counts (rx_bytes, lines, …, frames_paced: ten of them) are the core's and start
-  // at 0 here; at their widest they would add at most 10 × 9 digits. `cpu.passes` likewise, 9 more.
+  // `link`'s own counts (rx_bytes, lines, …, frames_paced, answer_us, answer_max_us: twelve of
+  // them) are the core's and start near 0 here; at their widest they would add at most 12 × 9
+  // digits. `cpu.passes` likewise, 9 more.
   CHECK(!rig::parse(link.lines.back())["result"]["cpu"].isNull());
   CHECK(!rig::parse(link.lines.back())["result"]["imu"]["drdy_skew_us_max"].isNull());
   // And `stats` carries the same objects without protocol and firmware, so it is the shorter line.
@@ -595,6 +596,11 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
     std::string sreq = R"({"id":18446744073709551615,"method":"stats"})";
     sreq += "\n";
     core.receive(reinterpret_cast<const uint8_t*>(sreq.data()), sreq.size());
+    // Answered right after the next frame.
+    CHECK(link.lines.empty());
+    clock.now += 10;
+    core.tick();
+    CHECK_EQ(link.lines.size(), size_t(2));
     CHECK_EQ(core.counters().outOverflow, uint32_t(0));
     CHECK_EQ(core.arena().failures(), uint32_t(0));
     auto a = rig::parse(link.lines.back());
@@ -603,7 +609,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
     CHECK(a["result"]["protocol"].isNull());
     CHECK(link.lines.back().size() < helloLen);
   }
-  longest += 90 + 9;
+  longest += 108 + 9;
   std::printf("    widest hello result: %zu of %zu bytes; arena high water %zu of %zu\n", longest,
               coproc::MAX_OUT_LINE, core.arena().highWater(), core.arena().capacity());
   // The margin is the board's: its arena is coproc_config.h's default, 8 KB, whatever this build's
@@ -613,8 +619,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   CHECK(core.arena().highWater() * 4 < boardArena * 3);
   CHECK(longest > 1000 && longest < coproc::MAX_OUT_LINE);
   // Since 0.11 (the bus diagnosis) the widest answer passes 2048, the line's size before; 3072
-  // keeps it whole with room.
-  CHECK(longest + 512 < coproc::MAX_OUT_LINE);
+  // keeps it whole with room: some 450 bytes since 0.17's three `link` members (answer_us,
+  // answer_max_us, tx_frame_max_us), for a bench's ~1.6 KB.
+  CHECK(longest + 384 < coproc::MAX_OUT_LINE);
 }
 
 // §4: the IMU's age is its sample's, by the chip's clock — the sensor time's phase within the

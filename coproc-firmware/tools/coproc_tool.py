@@ -1075,6 +1075,12 @@ def run_stats(args) -> int:
                 errors = sum(1 for _, a in h.answers if "error" in a)
             print(f"sent {sent} cmds, {errors} answered with an error")
     print(json.dumps(stats))
+    # What the long answers cost the loop, and what a frame waited behind them (firmware 0.17,
+    # coproc.md §6.1): the bench's check that a `stats` answer costs no frame.
+    if "answer_max_us" in stats:
+        print(f"answers: the longest took {stats['answer_max_us']} us of the loop (the last "
+              f"{stats.get('answer_us')} us); a frame waited in the USB queue up to "
+              f"{stats.get('tx_frame_max_us')} us")
     # The servo bus driver's counters (firmware 0.6 with the Feetech driver built in; since 0.9 the
     # fake's too, `driver` "fake"). Over a run, its counts are the run's.
     if isinstance(result.get("bus"), dict):

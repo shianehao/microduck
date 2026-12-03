@@ -93,7 +93,7 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.16 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.17 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 Under `--bmi270` the frames are paced by the simulated chip's data-ready pin, as the board's are
 since 0.15 ([below](#pacing-by-the-imus-data-ready-015)); `--drdy-unwired` gives a pin that never
@@ -356,6 +356,11 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 Sketch uses 134152 bytes (13%) of program storage space. Maximum is 983040 bytes.
 Global variables use 71896 bytes (27%) of dynamic memory, leaving 190248 bytes for local variables. Maximum is 262144 bytes.
 ```
+
+(0.17, the `stats` answer written straight into the line right after a frame (coproc.md §6.1),
+built against 0.16 on the same toolchain: plain 136928 flash and 72176 RAM (−40 flash, +144 RAM over
+0.16's 136968 and 72032: the waiting requests and the sketch's frame marks), Feetech 0x1000 142360
+and 74736 (−40, +144 over 142400 and 74592).)
 
 (0.16, the `stats` request and `bus.present` (coproc.md §3.1.4, §3.2.1), built against 0.15 on the same
 toolchain: plain 136968 flash and 72032 RAM (+136 flash, +0 RAM over 0.15's 136832 and 72032), Feetech
@@ -1194,7 +1199,7 @@ nothing here enables torque, and neither `robot init` nor anything else that doe
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20
    ```
-   Expect `microduck-coproc/0.16 usbfix feetech-ro` (0.15's and later's `stats` asks the board with
+   Expect `microduck-coproc/0.17 usbfix feetech-ro` (0.15's and later's `stats` asks the board with
    the `stats` request, and prints `bus present 0x1000: joints 12`); `imu drdy paced` (after the IMU's ~0.5 s
    start-up; `waiting` before); over the run `drdy_edges` growing by 200 a second and equal to the
    samples plus `missed`, `drdy_mismatch` 0, `drdy_skew_us_max` within a few hundred µs, and
@@ -1222,6 +1227,42 @@ nothing here enables torque, and neither `robot init` nor anything else that doe
 5. **Record** the `stats` and `ages` outputs of both, the date and the firmware strings in
    `coproc.md` §4.3 (done 2026-12-03: `paced`, `|servo − imu|` p99 0.25 ms idle, 0.43 streaming); `robotctl health`'s `ages` as in
    the 0.14 recipe above, if `robotd` is run (mind its battery warning there).
+
+### A `stats` answer costs no frame (0.17)
+
+[`coproc.md`](../docs/design/coproc.md) §6.1 owns the rule (a long answer must cost no frame and no
+IMU sample) and what was measured; §4.3 has 0.16's regression against 0.15. In short: 0.16
+formatted `robotd`'s every-5-s `stats` answer as the request was read — ~316 k instructions, 5–10
+ms of loop wherever it landed — and about every other one cost a frame and an IMU sample; 0.17
+writes it straight into the line (~51 k, about one frame's) in the pass right after a frame.
+
+The bench check, on the one-servo bench, **read-only** as above: nothing here enables torque, and
+neither `robot init` nor anything else that does is run.
+
+1. **Build read-only and upload**, as in [Pacing by the IMU's
+   data-ready](#pacing-by-the-imus-data-ready-015) step 1. `coproc_tool.py stats --port $P` says
+   `microduck-coproc/0.17 usbfix feetech-ro`, and its `link` has `answer_us`, `answer_max_us` and
+   `tx_frame_max_us`.
+2. **`robotd --no-policy` idle for about 2 minutes**, as in [How old the readings
+   are](#how-old-the-readings-are-014-taken-on-the-one-servo-bench-coprocmd-43) step 3 (mind the
+   battery note there), so it asks `stats` some 24 times. Then `robotctl health`, and stop `robotd`.
+3. **Then** `python3 coproc-firmware/tools/coproc_tool.py stats --port $P`.
+
+What to see, against 0.15 and 0.16 on the same bench (coproc.md §4.3):
+
+| | 0.15 | 0.16 | 0.17, want |
+|---|---|---|---|
+| `ages … (N reads, R repeated)` in `robotctl health` | 1 | 14 | ≈ 0.15's, ~1 |
+| IMU stale reads (`imu … stale reads`) | 1 | 14 | ~1 |
+| `imu.missed` (`coproc_tool.py stats`) | 1 | 31 | ~1 |
+| `frames every …` max | 19.4 ms | 31.1 ms | ~19 ms |
+| servo at use max | 22.2 ms | 29.3 ms | ~22 ms |
+
+and from `coproc_tool.py stats`: `answers: the longest took … us` (`answer_max_us`) about 1–2 ms —
+a hello's or a `stats`'s; 5 ms or more is 0.16's cost back — and `a frame waited in the USB queue up
+to … us` (`tx_frame_max_us`) a few ms at most; one near 10 ms says the USB link drains an answer
+slower than a frame period, the one case 0.17 does not cover (coproc.md §6.1). Record the row and
+the two numbers in coproc.md §4.3.
 
 ## The BMI270 and the fusion (on by default since 0.8)
 
@@ -1265,7 +1306,7 @@ It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the 
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
 `usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `mbedrx` with its old receive
 path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU, `nodrdy` without the pacing — so
-`microduck-coproc/0.16 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+`microduck-coproc/0.17 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
 and `robotctl health` shows the board's newest `stats` answer (before 0.16, as they were when `robotd`
@@ -1363,6 +1404,8 @@ the signs of step 5, and the time of step 6.
   bare board in PR #14 and showed the same `imu` as 0.7's bmi270 build.
 - **Live counters in `robotctl health`** (0.16): host-tested and run against `coproc_pty`, not yet
   on the board; the bench check is in "What a pass looks like" above.
+- **A `stats` answer that costs no frame** (0.17): host-tested, cross-compiled, run against
+  `coproc_pty` and `robotd`; not yet on the board. The bench check is [below](#a-stats-answer-costs-no-frame-017).
 - **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
   it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),
