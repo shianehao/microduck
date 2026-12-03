@@ -380,6 +380,9 @@ pub struct CoprocStatus {
     /// that carried it (protocol 5), and how long ago that `slow` arrived. `None`: unknown.
     pub torque_read: Option<u32>,
     pub torque_read_age: Option<Duration>,
+    /// How many `slow`s that carried a read-back have arrived on this link: a new value is a new
+    /// frame, which is what a caller counting consecutive read-backs needs and the age cannot say.
+    pub torque_read_seq: u64,
     /// Torque as the board's latch last reported it, which `torque_read` is compared with.
     pub torque: Option<bool>,
 }
@@ -691,6 +694,8 @@ struct Latest {
     torque_read_at: Option<Instant>,
     /// Consecutive `slow`s whose `torque_read` disagreed with `torque`.
     torque_read_disagreements: u32,
+    /// `slow`s that carried a `torque_read`, counted on this link.
+    torque_read_seq: u64,
     /// The answer to this link's `hello`, and when it arrived.
     hello: Option<(HelloReport, Instant)>,
     /// The newest answer to a `stats`, and when it arrived.
@@ -889,6 +894,7 @@ impl CoprocIo {
                 .map(|opened| self.ages().report(opened.elapsed())),
             torque_read: latest.torque_read,
             torque_read_age: latest.torque_read_at.map(|at| at.elapsed()),
+            torque_read_seq: latest.torque_read_seq,
             torque: latest.torque,
         }
     }
@@ -1618,6 +1624,9 @@ fn take_state(state: StateFrame, shared: &Shared) {
             .and_then(|v| v.as_u64())
             .and_then(|m| u32::try_from(m).ok());
         latest.torque_read_at = latest.torque_read.map(|_| Instant::now());
+        if latest.torque_read.is_some() {
+            latest.torque_read_seq = latest.torque_read_seq.wrapping_add(1);
+        }
         // Judged once per `slow`, against the latch in the same frame.
         latest.torque_read_disagreements = match (torque, latest.torque_read) {
             (Some(on), Some(mask)) if (mask != 0) != on => {
@@ -2278,6 +2287,7 @@ mod tests {
         assert_eq!(status.torque_read, Some(0x1000));
         assert!(status.torque_read_age.is_some());
         assert_eq!(status.torque_read_agrees(), Some(true));
+        assert_eq!(status.torque_read_seq, 1, "one frame carried a read-back");
         // The servo dropped torque: one slow is not enough, two are.
         for seq in 2..4 {
             mcu.write_all(state_with(seq, 0.0, &slow("true", Some(0))).as_bytes())
