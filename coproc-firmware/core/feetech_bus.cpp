@@ -138,8 +138,15 @@ void FeetechBus::startRead(uint32_t now) {
     ids[n++] = opt_.ids[j];
     expected_ = static_cast<uint16_t>(expected_ | (1u << j));
   }
-  nextReadUs_ = now + opt_.cyclePeriodUs;
-  if (n == 0) return;
+  ++readsStarted_;
+  // After a requested read, the driver's own schedule steps back by `pacedSlackUs`: the next request
+  // comes a period later and starts its read, and the schedule runs only if requests stop.
+  nextReadUs_ = now + opt_.cyclePeriodUs + (requested_ ? opt_.pacedSlackUs : 0);
+  requested_ = false;
+  if (n == 0) {
+    endRead();  // nothing on the bus to ask: done at once
+    return;
+  }
   received_ = 0;
   requestLen_ = buildSyncRead(request_, sizeof request_, FEEDBACK_ADDR, FEEDBACK_LEN, ids, n);
   // Whatever is still in the input — a late answer, a late echo, noise — belongs to nothing now.
@@ -308,8 +315,27 @@ void FeetechBus::finishRead(uint32_t now) {
   ++stats_.cycles;
   noteMax(stats_.cycleMaxUs, now - readStartUs_);
   state_ = State::Idle;
+  endRead();
   // Anything still arriving (a servo answering late) must not meet our next transmission.
   quietUntilUs_ = now + opt_.quietUs;
+}
+
+void FeetechBus::endRead() { readsFinished_ = readsStarted_; }
+
+uint32_t FeetechBus::requestRead() {
+  // The next read to start serves it — one already under way began before the request. Its turn
+  // comes at the next poll that finds the line free: after the read in progress, the queued writes
+  // and the quiet time, in that order.
+  requested_ = true;
+  nextReadUs_ = port_.micros();
+  uint32_t token = readsStarted_ + 1;
+  poll();
+  return token;
+}
+
+bool FeetechBus::readDone(uint32_t token) {
+  poll();
+  return since(readsFinished_, token) >= 0;
 }
 
 void FeetechBus::sendQueue(uint32_t now) {

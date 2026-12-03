@@ -35,13 +35,17 @@ struct Config {
   // beat is a tick that reads a repeated `seq` (a stale read). The worst frame is ~700 bytes
   // (`test_state_json`), 70% of a 1 Mbps UART at 100 Hz; USB CDC carries it easily.
   uint32_t stateIntervalMs = 10;
+  // When the IMU's data-ready paces the frames (coproc.md §4), the timer above is a backstop: it
+  // emits a frame only when no paced one has come for a period plus this — the IMU stopped, or
+  // fell back to its own schedule.
+  uint32_t pacedBackstopMs = 5;
   // §3.3.1: `slow` about once a second is plenty.
   uint32_t slowIntervalMs = 1000;
   // Joint limits a target is clamped to, in rad. ±π until the HD-1910 driver knows the real ones.
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.14";
+  const char* firmware = "microduck-coproc/0.15";
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;
@@ -61,6 +65,7 @@ struct Counters {
   uint32_t framesSkipped = 0;  // ticks where the bus or the IMU had no reading
   uint32_t outOverflow = 0;    // lines that would not fit MAX_OUT_LINE or the arena
   uint32_t fastCmds = 0;       // `cmd`s read by the in-place scanner rather than ArduinoJson
+  uint32_t framesPaced = 0;    // of framesSent, those started by the IMU's data-ready (§4)
 };
 
 // What only the board's link layer can see. The sketch keeps these up to date; the core reports
@@ -108,7 +113,8 @@ class Coproc {
   // and the watchdog carry on, as they would for a host that never left.
   void restartInput();
 
-  // As often as the main loop can: runs the watchdog and streams `state` on its own schedule.
+  // As often as the main loop can: runs the watchdog and streams `state` — on the IMU's data-ready
+  // when it paces the frames (coproc.md §4), else on its own schedule.
   void tick();
 
   // For the sketch's diagnostics and the tests.
@@ -133,6 +139,13 @@ class Coproc {
   const Arena& arena() const { return arena_; }
 
  private:
+  // The IMU's data-ready edges, delivered here (coproc.md §4).
+  struct DrdyHook : DrdyListener {
+    Coproc* core = nullptr;
+    void onDrdy(uint32_t edge) override { core->onDrdy(edge); }
+  };
+  void onDrdy(uint32_t edge);
+
   struct Error {
     int code;
     char message[96];
@@ -202,6 +215,13 @@ class Coproc {
 
   uint64_t seq_ = 0;
   uint32_t nextStateMs_ = 0;
+  // Paced frames: the last data-ready edge seen, and a frame waiting for its servo read.
+  DrdyHook drdyHook_;
+  bool haveEdge_ = false;
+  uint32_t lastEdge_ = 0;
+  bool framePending_ = false;
+  uint32_t frameToken_ = 0;
+  uint32_t frameAtUs_ = 0;
   uint32_t nextSlowMs_ = 0;
   Counters counters_;
   LinkStats linkStats_;

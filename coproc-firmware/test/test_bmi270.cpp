@@ -546,6 +546,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
       o.chipId = o.internalStatus = 255;
       o.crossSense = -64;
       for (float& x : o.bias) x = -0.123456789f;
+      // And the data-ready pacing (0.15), its longest state.
+      o.drdy = "free (no edge)";
+      o.drdyEdges = o.drdyMismatch = o.drdySkewUsMax = 4294967295u;
       return true;
     }
   };
@@ -554,7 +557,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.13 usbfix feetech-ro mbedrx";  // the longest the sketch builds
+  config.firmware = "microduck-coproc/0.15 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
@@ -579,10 +582,11 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   CHECK_EQ(core.arena().failures(), uint32_t(0));
   size_t longest = 0;
   for (auto& l : link.lines) longest = l.size() > longest ? l.size() : longest;
-  // `link`'s own counts (rx_bytes, lines, …: nine of them) are the core's and start at 0 here;
-  // at their widest they would add at most 9 × 9 digits. `cpu.passes` likewise, 9 more.
+  // `link`'s own counts (rx_bytes, lines, …, frames_paced: ten of them) are the core's and start
+  // at 0 here; at their widest they would add at most 10 × 9 digits. `cpu.passes` likewise, 9 more.
   CHECK(!rig::parse(link.lines.back())["result"]["cpu"].isNull());
-  longest += 81 + 9;
+  CHECK(!rig::parse(link.lines.back())["result"]["imu"]["drdy_skew_us_max"].isNull());
+  longest += 90 + 9;
   std::printf("    widest hello result: %zu of %zu bytes; arena high water %zu of %zu\n", longest,
               coproc::MAX_OUT_LINE, core.arena().highWater(), core.arena().capacity());
   // The margin is the board's: its arena is coproc_config.h's default, 8 KB, whatever this build's

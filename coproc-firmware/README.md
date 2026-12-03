@@ -93,8 +93,14 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.14 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.15 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
+Under `--bmi270` the frames are paced by the simulated chip's data-ready pin, as the board's are
+since 0.15 ([below](#pacing-by-the-imus-data-ready-015)); `--drdy-unwired` gives a pin that never
+moves (the fallback, `imu.drdy` `free (no edge)`), `--no-drdy` the build without pacing (`… nodrdy`),
+and `--paced` paces the fake IMU's 5 ms samples instead (`… pty fakeimu paced`). On the pty the
+fake servos report when they were synthesised, so `|servo − imu|` there is the edge-to-frame time
+(~0.1 ms with the pty's 100 µs poll), not the board's.
 
 The checker plays the host against any co-processor — either fake now, the board later — and
 prints PASS or FAIL per check, exiting non-zero on any FAIL:
@@ -344,6 +350,11 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 Sketch uses 134152 bytes (13%) of program storage space. Maximum is 983040 bytes.
 Global variables use 71896 bytes (27%) of dynamic memory, leaving 190248 bytes for local variables. Maximum is 262144 bytes.
 ```
+
+(0.15, pacing by the data-ready (coproc.md §4, §6.6), built against 0.14 on the same toolchain:
+136832 and 72032 (+1728 flash, +120 RAM over 0.14's 135104 and 71912), Feetech 0x1000 142256 and
+74592 (+1784, +136 over 140472 and 74456), and with `--define COPROC_IMU_DRDY_PACING=0` 136360 and
+72024.)
 
 (That is `microduck-coproc/0.13 usbfix`, fake servos and the BMI270, on 2026-12-03; with
 `--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 139456 and 74384. 0.14's
@@ -1101,7 +1112,9 @@ here enables torque, and neither `robot init` nor anything else that does is run
      --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000
    arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech
    ```
-   `coproc_tool.py stats --port $P` should say `microduck-coproc/0.14 … feetech-ro`.
+   `coproc_tool.py stats --port $P` should say `microduck-coproc/0.14 … feetech-ro` (0.15 and
+   later pace the frames; the recipe for those is [Pacing by the IMU's
+   data-ready](#pacing-by-the-imus-data-ready-015), and this section stays 0.14's record).
 2. **The board's half alone**, `robotd` stopped:
    ```sh
    python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
@@ -1147,6 +1160,58 @@ What this does not include: the servo's own filtering of its position, the BMI27
 and the time from a servo's answer within the read (≤ ~1 ms for one servo; for fifteen, the read's
 ~4 ms span). The link's share is an estimate, half the round trip.
 
+### Pacing by the IMU's data-ready (0.15)
+
+[`coproc.md`](../docs/design/coproc.md) §4 owns what the pacing does and §6.6 the pin, its
+registers, the hardware capture and the fallback. In short: the BMI270's INT1 (P0.11) is stamped by
+TIMER3 through GPIOTE and PPI and counted by TIMER2; on every second edge the loop starts the servo
+read, then reads the IMU, and emits the frame once the read is done — so the servos and the IMU are
+sampled at one instant, ~0.1 ms apart for one servo where 0.14 had 0–8 ms. With no edge in 50 ms
+it falls back to 0.14's schedules on its own, and says so.
+
+The bench recipe, on the one-servo bench above, **read-only**: the build sends nothing to the servo,
+nothing here enables torque, and neither `robot init` nor anything else that does is run.
+
+1. **Build read-only and upload** (`0x1000` is the bench's servo, ID 12):
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech
+   ```
+2. **Is the pin the data-ready?**
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20
+   ```
+   Expect `microduck-coproc/0.15 usbfix feetech-ro`; `imu drdy paced` (after the IMU's ~0.5 s
+   start-up; `waiting` before); over the run `drdy_edges` growing by 200 a second and equal to the
+   samples plus `missed`, `drdy_mismatch` 0, `drdy_skew_us_max` within a few hundred µs, and
+   `frames_paced` equal to the frames (`imu drdy frames paced N of N`). The bus must still answer
+   every read: `bus over the run` with `replies` equal to `cycles` and no `timeouts`.
+   `free (no edge)` means no edge in 50 ms — the pin is not INT1, or the chip did not take the
+   registers (`last_error`) — and `no capture` that the GPIOTE/PPI/TIMER2 setup failed; either way
+   the frames still flow, on 0.14's schedule.
+3. **How far apart the servo and the IMU are**, `robotd` stopped:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30 --stream
+   ```
+   Expect `|servo - imu|` p99 under ~0.5 ms, most of it below 0.25 ms (the loop's notice plus the
+   90 µs request for one servo), the drdy report `paced` with no mismatch, frames every ~10 ms with no
+   `seq` gaps; the IMU's age at emission about the I2C read's ~1.3 ms plus a little (to be measured).
+4. **The A/B**: the same build with the pacing off, then steps 2–3 again:
+   ```sh
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech-nodrdy \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000 --define COPROC_IMU_DRDY_PACING=0
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-feetech-nodrdy
+   ```
+   Expect `… feetech-ro nodrdy`, `imu drdy off`, and `|servo - imu|` spread over 0–8 ms as 0.14's
+   bench (coproc.md §4.3: 2.3 ms typically, 7.8 at most).
+5. **Record** the `stats` and `ages` outputs of both, the date and the firmware strings in
+   `coproc.md` §4.3 (done 2026-12-03: `paced`, `|servo − imu|` p99 0.25 ms idle, 0.43 streaming); `robotctl health`'s `ages` as in
+   the 0.14 recipe above, if `robotd` is run (mind its battery warning there).
+
 ## The BMI270 and the fusion (on by default since 0.8)
 
 [`docs/design/coproc.md`](../docs/design/coproc.md) §6.6 owns the decisions — the chip's settings
@@ -1182,11 +1247,13 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-fakeimu --
 |---|---|---|
 | `COPROC_IMU_BMI270` | 1 | 1: the onboard BMI270 on `Wire1`; 0: the fake IMU (upright, still, always ready) |
 | `COPROC_IMU_I2C_HZ` | 400000 | the internal bus's clock; 100000 if `imu.i2c_errors` climbs |
+| `COPROC_IMU_DRDY_PACING` | 1 | 1 (0.15): the BMI270's data-ready paces the reads and frames (coproc.md §4, §6.6); 0: the 0.14 schedules, marked `nodrdy` |
+| `COPROC_IMU_DRDY_PIN` | 11 | the nRF52840 P0 pin the BMI270's INT1 is on (P0.11 on the Nano 33 BLE Sense Rev2, as Arduino's BMI270 library has it) |
 
 It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the Feetech driver with
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
 `usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `mbedrx` with its old receive
-path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU — so
+path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU, `nodrdy` without the pacing — so
 `microduck-coproc/0.13 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
@@ -1298,3 +1365,6 @@ the signs of step 5, and the time of step 6.
 - The age measurement `coproc.md` §4 asks for is built (0.14, `robotctl health`'s `ages`); the
   one-servo bench run (above, "How old the readings are") is in `coproc.md` §4.3 (2026-12-03: p99
   18 ms at use); on a robot it is to be taken again walking, with fifteen servos.
+- **Pacing by the data-ready (0.15)**: host-tested and built, not yet run on the board. The bench
+  recipe is [Pacing by the IMU's data-ready](#pacing-by-the-imus-data-ready-015); its result goes in
+  `coproc.md` §4.3.

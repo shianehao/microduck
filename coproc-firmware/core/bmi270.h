@@ -15,6 +15,13 @@
 //   `failed` — `ready` false for good, the reason in `last_error`. A failed data read is not a
 //   sample (the frame is skipped if no sample is fresh); `maxReadFailures` in a row, or no new
 //   sample for `stallUs`, restart it.
+// - **Pacing** (firmware 0.15, coproc.md §4): given the board's capture of the data-ready pin
+//   (`DrdyPin`), INT1 is configured as a push-pull active-high output with data-ready mapped to it,
+//   and once running the driver reads when an edge arrives rather than every `readPeriodUs`,
+//   telling a `DrdyListener` (the core) first so the servos are asked at the same instant. The
+//   sample's instant is then the edge's captured time. No edge within `drdyProbeUs` of running (the
+//   pin not wired, the wrong pin), or edges stopping for `drdyLostUs`, fall back to the schedule
+//   above, reported as `drdy` "free (no edge)".
 // - **Bmi270Imu** rotates each sample from the board's frame into the trunk's (`imu_config.h`) and
 //   feeds `ImuFusion` (`imu_fusion.h`).
 //
@@ -45,6 +52,16 @@ class I2cPort {
   virtual uint32_t micros() = 0;
 };
 
+// The BMI270's INT1 as the board captures it (coproc.md §6.6): rising edges counted and the newest
+// stamped, in hardware, so the time is the edge's whatever the loop was doing.
+class DrdyPin {
+ public:
+  virtual ~DrdyPin() = default;
+  // Rising edges counted so far (wrapping) and when the newest rose, on the I2C port's micros()
+  // clock: one coherent pair. False when there is no capture (it could not be set up).
+  virtual bool read(uint32_t& edges, uint32_t& lastUs) = 0;
+};
+
 struct Bmi270Options {
   uint8_t address = 0x68;
   // A data read at most this often: shorter than the 5 ms sample period, so a sample is never
@@ -71,6 +88,16 @@ struct Bmi270Options {
   uint8_t maxReadFailures = 10;
   // No new sample for this long restarts the chip.
   uint32_t stallUs = 50000;
+  // The data-ready pin's capture; nullptr (COPROC_IMU_DRDY_PACING 0): INT1 left at its reset value
+  // and every read on `readPeriodUs`, as before firmware 0.15.
+  DrdyPin* drdy = nullptr;
+  // Running and no edge for this long: the pin is not the data-ready, and reads go free.
+  uint32_t drdyProbeUs = 50000;
+  // Paced and no edge for this long (a period and a half): a read anyway, every `readPeriodUs` —
+  // an edge the pin never made (a level that waits for a read), or one the capture missed.
+  uint32_t drdyBackstopUs = 7500;
+  // Paced and no edge for this long: free, for good until the chip starts again.
+  uint32_t drdyLostUs = 50000;
 };
 
 // One sample in the chip's frame.
@@ -110,6 +137,18 @@ class Bmi270 {
   // not due returns at once.
   bool poll(Bmi270Sample& out);
 
+  // Told of each data-ready edge before the read it starts (coproc.md §4).
+  void setListener(DrdyListener* listener) { listener_ = listener; }
+
+  // Where pacing by the data-ready pin stands.
+  enum class Drdy : uint8_t {
+    Off,      // no pin, or no capture
+    Waiting,  // running, no edge yet
+    Paced,    // reading on the edges
+    Free,     // no edge came, or they stopped: reading on readPeriodUs
+  };
+  Drdy drdy() const { return drdy_; }
+
   State state() const { return state_; }
   bool running() const { return state_ == State::Running; }
   static const char* stateName(State s);
@@ -127,9 +166,18 @@ class Bmi270 {
   void restart(uint32_t now);
   void step(uint32_t now);
   bool readData(uint32_t now, Bmi270Sample& out);
+  void startPacing(uint32_t now);
 
   I2cPort& port_;
   Bmi270Options opt_;
+  DrdyListener* listener_ = nullptr;
+  Drdy drdy_ = Drdy::Off;
+  bool noCapture_ = false;       // a pin was given and its capture said no
+  uint32_t edgesSeen_ = 0;       // the capture's count up to which edges were taken
+  uint32_t lastEdgeUs_ = 0;      // the newest edge taken (or pacing's start)
+  uint32_t drdySinceUs_ = 0;     // when waiting began
+  uint32_t edgesSinceSample_ = 0;
+  bool pairing_ = false;         // the last sample was taken paced: the next can be paired
   State state_ = State::Probe;
   uint32_t waitUntilUs_ = 0;
   bool begun_ = false;
@@ -152,6 +200,7 @@ class Bmi270 {
   uint32_t initAttempts_ = 0, initFailures_ = 0, restarts_ = 0, reads_ = 0, samples_ = 0,
            duplicates_ = 0, missed_ = 0, i2cErrors_ = 0, saturated_ = 0, readMaxUs_ = 0,
            stepMaxUs_ = 0, initMs_ = 0;
+  uint32_t drdyEdges_ = 0, drdyMismatch_ = 0, drdySkewUsMax_ = 0;
 };
 
 struct Bmi270ImuOptions {
@@ -174,6 +223,7 @@ class Bmi270Imu : public Imu {
 
   bool read(ImuSample& out) override;
   bool stats(ImuStats& out) override;
+  void setDrdyListener(DrdyListener* listener) override { sensor_.setListener(listener); }
 
   const Bmi270& sensor() const { return sensor_; }
   const ImuFusion& fusion() const { return fusion_; }

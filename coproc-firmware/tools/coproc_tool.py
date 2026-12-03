@@ -9,13 +9,14 @@
     coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
     coproc_tool.py stats --port PATH      the link, bus, imu and cpu counters a co-processor reports in hello
                                           (--seconds N [--stream]: over a run, idle or under traffic;
-                                          the CPU's busy share and each loop stage's, firmware 0.13)
+                                          the CPU's busy share and each loop stage's, firmware 0.13;
+                                          the IMU's data-ready pacing and edges vs samples, 0.15)
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
     coproc_tool.py ages --port PATH       the board's `age_us` over a run: how old servo and IMU readings
                                           are when a frame leaves, and the frames' regularity (firmware
                                           0.14; --stream sends robotd's cmds, torque null, and adds the
-                                          link's round trip)
+                                          link's round trip), |servo - imu| and the pacing (0.15)
 
 Standard library only. A real serial port is opened with termios; pyserial is used instead when it
 is installed and termios cannot set the requested speed.
@@ -957,6 +958,36 @@ def cpu_report(after: dict, before: dict | None, host_s: float) -> list[str]:
     return lines
 
 
+def drdy_report(imu: dict | None, before_imu: dict | None, link: dict | None,
+                before_link: dict | None) -> list[str]:
+    """Pacing by the BMI270's data-ready (firmware 0.15, coproc.md §4 and §6.6), in words: whether
+    frames are paced, and the bench's check that the pin is the data-ready — over a run, as many
+    edges as samples the chip made (`samples` + `missed`), and no mismatch. Empty for a firmware or
+    a driver without it."""
+    if not isinstance(imu, dict) or "drdy" not in imu:
+        return []
+    g = lambda d, k: (d or {}).get(k, 0) or 0  # noqa: E731
+    d = lambda k: g(imu, k) - g(before_imu, k) if before_imu else g(imu, k)  # noqa: E731
+    edges = d("drdy_edges")
+    made = d("samples") + d("missed")
+    span = "over the run" if before_imu else "since boot"
+    lines = [f"drdy {imu['drdy']}: {edges} edges {span} against {made} samples the chip made "
+             f"(samples {d('samples')} + missed {d('missed')}; equal, give or take the start, when "
+             f"the pin is the data-ready), mismatch {d('drdy_mismatch')} samples, edge vs sensor "
+             f"time up to {g(imu, 'drdy_skew_us_max')} us since boot"]
+    if isinstance(link, dict) and "frames_paced" in link:
+        fl = lambda k: g(link, k) - g(before_link, k) if before_link else g(link, k)  # noqa: E731
+        lines.append(f"drdy frames paced {fl('frames_paced')} of {fl('frames')} sent {span}")
+    verdict = {"paced": "frames start on every second data-ready edge: servos and IMU at one instant",
+               "free (no edge)": "no edge on the pin (not wired, or not this pin): the 0.14 schedule",
+               "waiting": "the BMI270 is starting, or running and no edge has come yet",
+               "no capture": "the board could not set its capture up (a GPIOTE channel, a PPI "
+                             "channel or TIMER2 taken): the 0.14 schedule",
+               "off": "built without pacing (COPROC_IMU_DRDY_PACING 0): the 0.14 schedule"}
+    lines.append("drdy means: " + verdict.get(imu["drdy"], "an unknown state"))
+    return lines
+
+
 def run_stats(args) -> int:
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
@@ -966,6 +997,8 @@ def run_stats(args) -> int:
         print("no `link` in the hello answer: a co-processor without the counters, or no answer")
         return 1
     before_bus = result.get("bus") if isinstance(result.get("bus"), dict) else None
+    before_imu = result.get("imu") if isinstance(result.get("imu"), dict) else None
+    before_link = stats
     before_cpu = result.get("cpu") if isinstance(result.get("cpu"), dict) else None
     t_before = time.monotonic()
     if args.seconds > 0:
@@ -1003,6 +1036,10 @@ def run_stats(args) -> int:
     # The IMU driver's (firmware 0.7 with the BMI270 driver built in; since 0.9 the fake's too).
     if isinstance(result.get("imu"), dict):
         print("imu " + json.dumps(result["imu"]))
+        run = args.seconds > 0
+        for line in drdy_report(result["imu"], before_imu if run else None, stats,
+                                before_link if run else None):
+            print("imu " + line)
     # The CPU meter (firmware 0.13): over a run, where the loop's time went.
     if isinstance(result.get("cpu"), dict):
         if args.seconds > 0:
@@ -1098,6 +1135,7 @@ def run_ages(args) -> int:
     frame that reports it applied, less the frame's `age_us.cmd` (the board's time in between)."""
     h = Host(Link(args.port, args.baud))
     time.sleep(0.2)
+    before = hello_result(h) or {}
     with h.cv:
         start = len(h.states)
     sent: dict[int, float] = {}
@@ -1116,6 +1154,7 @@ def run_ages(args) -> int:
             time.sleep(0.05)
     with h.cv:
         got = h.states[start:]
+    after = hello_result(h) or {}
     servo, imu, apart, gaps, rtt = [], [], [], [], []
     missing = 0
     last_t, last_seq, seq_gaps = None, None, 0
@@ -1146,6 +1185,18 @@ def run_ages(args) -> int:
     print(summary_ms("servo age at emission", servo))
     print(summary_ms("imu age at emission", imu))
     print(summary_ms("servo - imu (one instant?)", apart))
+    # The distance between the two instants, whichever came first (coproc.md §4: paced, the
+    # request's time, ~0.1 ms for one servo, ~0.25 for fifteen; unpaced, 0-8 ms and drifting).
+    dist = [abs(x) for x in apart]
+    print(summary_ms("|servo - imu|", dist))
+    if dist:
+        bounds = [0.25, 0.5, 1.0, 2.0, 5.0]
+        counts = [0] * (len(bounds) + 1)
+        for x in dist:
+            counts[next((i for i, b in enumerate(bounds) if x < b), len(bounds))] += 1
+        labels = [f"<{b:g}" for b in bounds] + [f">={bounds[-1]:g}"]
+        print("|servo - imu| ms:".ljust(27) + " ".join(
+            f"{lab}:{n} ({100.0 * n / len(dist):.1f} %)" for lab, n in zip(labels, counts)))
     print(summary_ms("frame inter-arrival here", gaps))
     if args.stream:
         print(summary_ms("link round trip", rtt))
@@ -1156,6 +1207,11 @@ def run_ages(args) -> int:
                   f"p50 {pct(est, 50):.2f} p95 {pct(est, 95):.2f} max {max(est):.2f} ms")
     else:
         print("(--stream adds the link's round trip, as robotd measures it)")
+    for line in drdy_report(after.get("imu"), before.get("imu"), after.get("link"),
+                            before.get("link")):
+        print(line)
+    if after and "drdy" not in (after.get("imu") or {}):
+        print("drdy: not reported (a firmware before 0.15, or an IMU without pacing)")
     return 0 if got and not missing else 1
 
 

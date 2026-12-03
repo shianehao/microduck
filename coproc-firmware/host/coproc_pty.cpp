@@ -5,7 +5,10 @@
 // `--link PATH`, also makes PATH a symlink to it so the path is stable across runs. With
 // `--bmi270`, the IMU is the real BMI270 driver and fusion (core/bmi270.h) on the tests' simulated
 // chip (test/sim_bmi270.h), lying still and flat, with the chip's noise: `imu_ready` goes true about
-// 1.4 s after start, as on a bare board.
+// 1.4 s after start, as on a bare board. Its INT1 is captured as the board captures it, so the
+// frames are paced by its data-ready (firmware 0.15, coproc.md §4) unless `--no-drdy` (the build
+// without pacing) or `--drdy-unwired` (a pin that never moves: the fallback). `--paced` paces the
+// fake IMU instead, on a simulated 200 Hz data-ready.
 //
 // The fake IMU stays this tool's default although the board's build now runs the BMI270: what is
 // run against the pty is the host (`robotd`, the checker), and a fake that is ready at once keeps
@@ -95,6 +98,9 @@ const char* name(coproc::Watchdog w) {
 int main(int argc, char** argv) {
   const char* link = nullptr;
   bool bmi270 = false;
+  bool paced = false;
+  bool noDrdy = false;
+  bool unwired = false;
   coproc::Config config;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--link") == 0 && i + 1 < argc) {
@@ -103,8 +109,17 @@ int main(int argc, char** argv) {
       config.stateIntervalMs = static_cast<uint32_t>(atoi(argv[++i]));
     } else if (strcmp(argv[i], "--bmi270") == 0) {
       bmi270 = true;
+    } else if (strcmp(argv[i], "--paced") == 0) {
+      paced = true;
+    } else if (strcmp(argv[i], "--no-drdy") == 0) {
+      noDrdy = true;
+    } else if (strcmp(argv[i], "--drdy-unwired") == 0) {
+      unwired = true;
     } else {
-      fprintf(stderr, "usage: %s [--link PATH] [--interval-ms N] [--bmi270]\n", argv[0]);
+      fprintf(stderr,
+              "usage: %s [--link PATH] [--interval-ms N] [--paced | --bmi270 [--no-drdy | "
+              "--drdy-unwired]]\n",
+              argv[0]);
       return 2;
     }
   }
@@ -135,6 +150,8 @@ int main(int argc, char** argv) {
   SteadyClock clock;
   coproc::FakeBus bus;
   coproc::FakeImu fakeImu;
+  fakeImu.paced = paced && !bmi270;
+  fakeImu.clock = &clock;
   // The simulated chip runs on the real clock; its transactions take no time of their own.
   static sim::Bmi270 chip;
   chip.chargeTime = false;
@@ -142,15 +159,22 @@ int main(int argc, char** argv) {
   chip.accNoise = 0.015;
   const uint64_t startUs = monotonicUs();
   chip.t_us = 1000000;
-  static coproc::Bmi270Imu bmiImu(chip);
+  chip.intWired = !unwired;
+  coproc::Bmi270ImuOptions bmiOptions;
+  if (!noDrdy) bmiOptions.sensor.drdy = &chip.int1;
+  static coproc::Bmi270Imu bmiImu(chip, bmiOptions);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
-  config.firmware = bmi270 ? "microduck-coproc/0.14 pty bmi270-sim" : "microduck-coproc/0.14 pty fakeimu";
+  config.firmware = bmi270 ? (noDrdy ? "microduck-coproc/0.15 pty bmi270-sim nodrdy"
+                                     : "microduck-coproc/0.15 pty bmi270-sim")
+                    : (fakeImu.paced ? "microduck-coproc/0.15 pty fakeimu paced"
+                                     : "microduck-coproc/0.15 pty fakeimu");
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();
   coproc::CpuMeter& meter = core.cpuMeter();
   meter.begin("monotonic", 1000000000u, meterNow());
 
+  const bool pacedLoop = fakeImu.paced || (bmi270 && !noDrdy);
   coproc::Watchdog wd = core.watchdog();
   uint64_t lines = 0, cmds = 0, hellos = 0;
   uint32_t errors = 0, lastReport = clock.nowMs();
@@ -158,7 +182,9 @@ int main(int argc, char** argv) {
   while (!stop) {
     meter.startPass(meterNow());
     pollfd p{master, POLLIN, 0};
-    poll(&p, 1, 1);
+    // Paced, a shorter wait: an edge is seen within it, and that is the frame's servo-to-IMU gap.
+    timespec wait{0, pacedLoop ? 100000 : 1000000};
+    ppoll(&p, 1, &wait, nullptr);
     meter.mark(coproc::CpuMeter::Wait, meterNow());
     ssize_t n = read(master, buf, sizeof buf);
     if (n > 0) {
@@ -176,6 +202,8 @@ int main(int argc, char** argv) {
     if (bmi270) {
       chip.t_us = 1000000 + (monotonicUs() - startUs);
       bmiImu.poll();
+    } else {
+      fakeImu.poll();
     }
     meter.mark(coproc::CpuMeter::Imu, meterNow());
     core.tick();

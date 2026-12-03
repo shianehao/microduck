@@ -168,6 +168,51 @@
 #define COPROC_IMU_I2C_HZ 400000
 #endif
 
+// ---------------------------------------------------------------------------------------------
+// Pacing by the BMI270's data-ready (firmware 0.15, coproc.md §4 and §6.6, README "Pacing by the
+// IMU's data-ready").
+//
+//   COPROC_IMU_DRDY_PACING 1   INT1 is configured as the data-ready and captured in hardware; every
+//                              second edge starts the servo read and the frame, so one `state`
+//                              carries servos and IMU from one instant. 0: the 0.14 schedules (the
+//                              IMU read every 4 ms, the servos and the frames every 10 ms, each on
+//                              its own), INT1 left at reset; hello's `firmware` ends in " nodrdy".
+//                              Only with COPROC_IMU_BMI270.
+//   COPROC_IMU_DRDY_PIN 11     the nRF52840 pin INT1 reaches, in nrfx's numbering (port · 32 + pin):
+//                              P0.11.
+//
+// Where P0.11 comes from: Arduino's own Arduino_BMI270_BMM150 1.2.4, src/BMI270.cpp:25 sets
+// `BMI270_INT1 = p11` on ARDUINO_NANO33BLE and attaches an mbed InterruptIn to it, rising edge,
+// pull-down (:39-43), with INT1 push-pull active high and data-ready mapped to it (:280-305). Not
+// read off the schematic, so the firmware checks it at run time: no edge within 50 ms of the chip
+// running and it falls back to the 0.14 schedule by itself (`imu.drdy` "free (no edge)"), and every
+// sample is held against the edges since the last (`imu.drdy_mismatch`). The core 4.6.0 variant
+// names no Arduino pin for P0.11 (variant.cpp's table skips it), so nothing else drives it.
+//
+// The capture, in hardware, so the edge's time is the edge's whatever the loop was doing (the rule
+// of coproc.md §6.5: nothing time-critical may depend on interrupt latency):
+//   P0.11 rising -> GPIOTE IN[n] event -> PPI channel -> TIMER3 CAPTURE[3] (the 1 MHz clock below:
+//   the newest edge's time) and, on the channel's fork, TIMER2 COUNT (TIMER2 in counter mode: the
+//   edges).
+// No interrupt: the loop reads the count and the stamp (DrdyCapture::read) each pass. Resources: a
+// GPIOTE channel, through nrfx's allocator (nrfx_gpiote_in_init with hi_accuracy — the same driver
+// instance mbed's InterruptIn and serial use, so the channel is not one of theirs; mbed's gpio_init
+// has already run nrfx_gpiote_init for the LEDs), one PPI channel through nrfx's, TIMER3's CC[3],
+// and TIMER2. TIMER2 is otherwise only Cordio's BLE PAL timer (pal_timer.o in core 4.6.0's
+// libmbed.a, the one object there that addresses it), which runs only when BLE is started; the
+// sketch never starts BLE, and the capture refuses TIMER2 if its interrupts are enabled. Any
+// refusal leaves `imu.drdy` "no capture" and the 0.14 schedule.
+//
+// The BMI270 driver's clock (its I2cPort's micros()) is then TIMER3 too, so the edge stamps and the
+// driver's own times are on one clock.
+#ifndef COPROC_IMU_DRDY_PACING
+#define COPROC_IMU_DRDY_PACING 1
+#endif
+#ifndef COPROC_IMU_DRDY_PIN
+#define COPROC_IMU_DRDY_PIN 11
+#endif
+#define COPROC_DRDY (COPROC_IMU_BMI270 && COPROC_IMU_DRDY_PACING)
+
 #include <USB/PluggableUSBSerial.h>
 #include <byte_ring.h>
 #include <coproc.h>
@@ -181,6 +226,8 @@
 #include <drivers/UnbufferedSerial.h>
 #endif
 #include <feetech_bus.h>
+#endif
+#if COPROC_BUS_FEETECH || COPROC_DRDY
 extern "C" {
 #include "nrfx_ppi.h"
 }
@@ -189,6 +236,11 @@ extern "C" {
 #include <Wire.h>
 #include <bmi270.h>
 #endif
+#if COPROC_DRDY
+extern "C" {
+#include "nrfx_gpiote.h"
+}
+#endif
 
 extern "C" {
 #include "nrf_drv_usbd.h"
@@ -196,10 +248,11 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.14 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.15 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
-// which 0.7 marked "bmi270" while it was the switch). They are for a person: what a program needs
+// which 0.7 marked "bmi270" while it was the switch); "nodrdy" the BMI270 not paced by its
+// data-ready (default: paced, 0.15). They are for a person: what a program needs
 // to know — whether the servos or the IMU are fakes — the hello result says in `bus.driver` and
 // `imu.driver` (since 0.9, coproc.md §3.2.1).
 #if !COPROC_BUS_FEETECH
@@ -214,13 +267,15 @@ extern "C" {
 #else
 #define COPROC_RX_NAME ""
 #endif
-#if COPROC_IMU_BMI270
-#define COPROC_IMU_NAME ""
-#else
+#if !COPROC_IMU_BMI270
 #define COPROC_IMU_NAME " fakeimu"
+#elif !COPROC_IMU_DRDY_PACING
+#define COPROC_IMU_NAME " nodrdy"
+#else
+#define COPROC_IMU_NAME ""
 #endif
 #define COPROC_FIRMWARE \
-  "microduck-coproc/0.14 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
+  "microduck-coproc/0.15 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME
 
 namespace {
 
@@ -320,6 +375,29 @@ class UsbLink : public coproc::Link {
   uint32_t dropped_ = 0;
 };
 
+#if COPROC_BUS_FEETECH || COPROC_DRDY
+// ---------------------------------------------------------------------------------------------
+// TIMER3 as a free-running 1 MHz clock (16 MHz / 2^4), 32 bits, wrapping as micros() does: the
+// Feetech port's micros() and its byte stamps (CC[0] the time now, CC[1] the newest byte, CC[2] the
+// first after a flush) and the data-ready's edge stamp (CC[3]), so all of them are on one clock.
+// Started once, by whichever needs it first, and never cleared after. Only the loop captures CC[0].
+bool usTimerStarted = false;
+void usTimerStart() {
+  if (usTimerStarted) return;
+  usTimerStarted = true;
+  NRF_TIMER3->TASKS_STOP = 1;
+  NRF_TIMER3->MODE = TIMER_MODE_MODE_Timer;
+  NRF_TIMER3->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
+  NRF_TIMER3->PRESCALER = 4;
+  NRF_TIMER3->TASKS_CLEAR = 1;
+  NRF_TIMER3->TASKS_START = 1;
+}
+uint32_t usTimerNow() {
+  NRF_TIMER3->TASKS_CAPTURE[0] = 1;
+  return NRF_TIMER3->CC[0];
+}
+#endif
+
 #if COPROC_BUS_FEETECH
 // ---------------------------------------------------------------------------------------------
 // Serial1's pins as the driver's HalfDuplexPort (coproc.md §6.5, "The board's receive path").
@@ -359,7 +437,8 @@ class UsbLink : public coproc::Link {
 //
 // Resources: UARTE1 (mbed's serial driver is the only other user, and nothing constructs it —
 // unless COPROC_FEETECH_RX_DMA 0), TIMER3 and TIMER4 (unused by the core: TIMER0 and TIMER2 are
-// BLE's, TIMER1 the microsecond ticker's), one PPI channel; COPROC_FEETECH_UART_PROBE adds a second
+// BLE's — TIMER2, with BLE never started, the data-ready's edge counter since 0.15 — TIMER1 the
+// microsecond ticker's; TIMER3 is shared with the data-ready's stamp), one PPI channel; COPROC_FEETECH_UART_PROBE adds a second
 // channel and a channel group, for the first-byte stamp. PPI channels and groups come from nrfx's
 // allocator, which mbed's own drivers use. Should that fail, the port receives nothing and reports
 // no counts, and the driver counts timeouts.
@@ -391,13 +470,8 @@ class UartCounter {
       chFirst_ = static_cast<uint32_t>(first);
       group_ = static_cast<uint32_t>(group);
     }
-    // TIMER3: a free-running 1 MHz clock (16 MHz / 2^4). TIMER4: a counter of received bytes.
-    NRF_TIMER3->TASKS_STOP = 1;
-    NRF_TIMER3->MODE = TIMER_MODE_MODE_Timer;
-    NRF_TIMER3->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
-    NRF_TIMER3->PRESCALER = 4;
-    NRF_TIMER3->TASKS_CLEAR = 1;
-    NRF_TIMER3->TASKS_START = 1;
+    // TIMER3: the shared 1 MHz clock (above). TIMER4: a counter of received bytes.
+    usTimerStart();
     NRF_TIMER4->TASKS_STOP = 1;
     NRF_TIMER4->MODE = TIMER_MODE_MODE_Counter;
     NRF_TIMER4->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
@@ -418,10 +492,7 @@ class UartCounter {
     return true;
   }
 
-  uint32_t nowUs() {
-    NRF_TIMER3->TASKS_CAPTURE[0] = 1;
-    return NRF_TIMER3->CC[0];
-  }
+  uint32_t nowUs() { return usTimerNow(); }
   uint32_t count() {
     NRF_TIMER4->TASKS_CAPTURE[0] = 1;
     return NRF_TIMER4->CC[0];
@@ -772,6 +843,9 @@ coproc::FakeBus bus;
 class Wire1Port : public coproc::I2cPort {
  public:
   void begin() {
+#if COPROC_DRDY
+    usTimerStart();
+#endif
     Wire1.begin();
     Wire1.setClock(COPROC_IMU_I2C_HZ);
   }
@@ -792,11 +866,105 @@ class Wire1Port : public coproc::I2cPort {
     for (size_t i = 0; i < len; ++i) data[i] = static_cast<uint8_t>(Wire1.read());
     return true;
   }
+#if COPROC_DRDY
+  // TIMER3, the clock the data-ready's edges are stamped on (DrdyCapture).
+  uint32_t micros() override { return usTimerNow(); }
+#else
   uint32_t micros() override { return ::micros(); }
+#endif
 };
 
 Wire1Port imuPort;
+
+#if COPROC_DRDY
+// The BMI270's INT1 on COPROC_IMU_DRDY_PIN, captured in hardware (the switch's comment, at the top,
+// has the path and the resources): each rising edge stamps TIMER3 into CC[3] and counts in TIMER2.
+void ignoreGpioteEvent(nrfx_gpiote_pin_t, nrf_gpiote_polarity_t) {}
+
+class DrdyCapture : public coproc::DrdyPin {
+ public:
+  // False, and nothing left enabled, if a resource is taken.
+  bool begin(uint32_t pin) {
+    // TIMER2 in use (its interrupts on: Cordio's BLE timer running) is not ours to take.
+    if (NRF_TIMER2->INTENSET != 0) return false;
+    usTimerStart();
+    if (!nrfx_gpiote_is_init() && nrfx_gpiote_init() != NRFX_SUCCESS) return false;
+    // A GPIOTE channel (hi_accuracy: IN[n], not the PORT event) from nrfx's allocator, watching
+    // the pin for a rising edge, with the pull-down Arduino's library puts on it. Its handler is
+    // never called: the channel's interrupt stays off.
+    // (nrfx's NRFX_GPIOTE_CONFIG_IN_SENSE_LOTOHI(true), member by member: its designated
+    // initializers are out of order for C++.)
+    nrfx_gpiote_in_config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.sense = NRF_GPIOTE_POLARITY_LOTOHI;
+    cfg.pull = NRF_GPIO_PIN_PULLDOWN;
+    cfg.is_watcher = false;
+    cfg.hi_accuracy = true;
+    cfg.skip_gpio_setup = false;
+    if (nrfx_gpiote_in_init(pin, &cfg, ignoreGpioteEvent) != NRFX_SUCCESS) return false;
+    nrf_ppi_channel_t ch = static_cast<nrf_ppi_channel_t>(0xFF);
+    nrfx_ppi_channel_alloc(&ch);
+    if (ch >= 20) {
+      nrfx_gpiote_in_uninit(pin);
+      return false;
+    }
+    NRF_TIMER2->TASKS_STOP = 1;
+    NRF_TIMER2->MODE = TIMER_MODE_MODE_Counter;
+    NRF_TIMER2->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
+    NRF_TIMER2->TASKS_CLEAR = 1;
+    NRF_TIMER2->TASKS_START = 1;
+    NRF_TIMER3->CC[3] = 0;
+    NRF_PPI->CH[ch].EEP = nrfx_gpiote_in_event_addr_get(pin);
+    NRF_PPI->CH[ch].TEP = reinterpret_cast<uint32_t>(&NRF_TIMER3->TASKS_CAPTURE[3]);
+    NRF_PPI->FORK[ch].TEP = reinterpret_cast<uint32_t>(&NRF_TIMER2->TASKS_COUNT);
+    NRF_PPI->CHENSET = 1u << ch;
+    nrfx_gpiote_in_event_enable(pin, false);
+    running_ = true;
+    return true;
+  }
+
+  // The count, the stamp, the count again: equal, the stamp is the counted edge's (an edge between
+  // the reads moves both, and the pair is read again).
+  bool read(uint32_t& edges, uint32_t& lastUs) override {
+    if (!running_) return false;
+    for (int i = 0; i < 4; ++i) {
+      uint32_t a = count();
+      uint32_t t = NRF_TIMER3->CC[3];
+      uint32_t b = count();
+      if (a == b) {
+        edges = a;
+        lastUs = t;
+        return true;
+      }
+    }
+    // Edges 5 ms apart cannot move it four times in a row; a pin that toggles that fast is not the
+    // data-ready, and its newest pair will do.
+    edges = count();
+    lastUs = NRF_TIMER3->CC[3];
+    return true;
+  }
+
+ private:
+  static uint32_t count() {
+    NRF_TIMER2->TASKS_CAPTURE[0] = 1;
+    return NRF_TIMER2->CC[0];
+  }
+  bool running_ = false;
+};
+
+DrdyCapture drdyPin;
+
+coproc::Bmi270ImuOptions makeImuOptions() {
+  coproc::Bmi270ImuOptions o;
+  // Read only once the chip runs, which is after setup() has begun the capture; until then (or if
+  // it failed) read() says there is none.
+  o.sensor.drdy = &drdyPin;
+  return o;
+}
+coproc::Bmi270Imu imu(imuPort, makeImuOptions());
+#else
 coproc::Bmi270Imu imu(imuPort);
+#endif
 #else
 // The fake IMU: COPROC_IMU_BMI270 0.
 coproc::FakeImu imu;
@@ -1014,6 +1182,10 @@ void setup() {
   // Only the bus: the chip's start-up runs from the loop, a step a pass (coproc.md §6.6), so the
   // watchdog and the link run from power-on while it does.
   imuPort.begin();
+#if COPROC_DRDY
+  // The data-ready's capture; if it cannot be had, the driver reads on its own schedule.
+  drdyPin.begin(COPROC_IMU_DRDY_PIN);
+#endif
 #endif
   // No `while (!Serial)`: the robot runs without a host, and the watchdog must run from power-on
   // whether one is there or not.
@@ -1058,8 +1230,10 @@ void loop() {
 #endif
   meter.mark(coproc::CpuMeter::Bus, meterNow());
 #if COPROC_IMU_BMI270
-  // The IMU's: a start-up step, or a data read every 4 ms and the fusion (coproc.md §6.6). Timed
-  // inside `tick` too; its own longest step is `imu.step_max_us`.
+  // The IMU's: a start-up step, or a data read and the fusion (coproc.md §6.6) — on each data-ready
+  // edge when paced, first telling the core, which starts the servo read there (inside this stage:
+  // the request's ~0.1 ms of transmit is counted as `imu`, not `bus`); else every 4 ms. Timed inside
+  // `tick` too; its own longest step is `imu.step_max_us`.
   imu.poll();
 #endif
   meter.mark(coproc::CpuMeter::Imu, meterNow());
