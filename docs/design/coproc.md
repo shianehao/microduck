@@ -434,11 +434,34 @@ old when a frame leaves, ~5 ms on average; the IMU up to ~4 ms plus the 4 ms rea
 
 ### 4.3 Bench result
 
-**Pending.** The one-servo read-only bench (firmware 0.14 built `COPROC_BUS_FEETECH=1
-COPROC_FEETECH_PRESENT=0x1000`, `robotd` with `[bus] coproc`) has not been run yet. To be filled
-in: date, firmware string, window, and the `ages` lines of `robotctl health` — servo and IMU at use
-(p50 / p95 / p99 / max), their board and wait parts, `|servo − imu|`, the round trip, the frame
-spacing — and the verdict against the training's 15–30 ms.
+2026-12-03, one HD-1910 (ID 12) at 5 V, `microduck-coproc/0.14 usbfix feetech-ro` built
+`COPROC_FEETECH_PRESENT=0x1000`, `robotd --no-policy` with `[bus] coproc`, idle for 5 minutes
+(15401 ticks: 1 repeated read, 1 stale IMU read, 0 unreadable). The bus answered every read.
+
+| at use, ms | p50 | p95 | p99 | max | board part (p50 / max) | wait (p50 / max) |
+|---|---|---|---|---|---|---|
+| servo | 16.1 | 17.1 | 18.1 | 25.2 | 7.8 / 12.3 | 5.6 / 14.9 |
+| IMU | 13.1 | 17.1 | 18.1 | 22.3 | 5.3 / 9.7 | 5.6 / 14.9 |
+| \|servo − IMU\| | 2.3 | 5.6 | 6.9 | 7.8 | | |
+
+The link is ~2.1 ms one way (half the round trip: 4.2 / 5.9 / 6.1 / 13.9 ms under `robotd`, 2.8 ms
+p50 from `coproc_tool.py ages --stream` alone); frames came every 10.0 ms (p95 13.0, max 18.8). With
+`robotd` stopped the board alone sent 3001 frames in 30 s with no `seq` gap, servo age at emission
+6.3–8.1 ms (p50 7.1), IMU 1.4–8.7 ms (p50 4.7).
+
+**Verdict.** Everything the tick used was younger than 30 ms, p99 18 ms: inside the training's
+15–30 ms, at its bottom (the servo's p50 at the lower edge, the IMU's a little under it). The servo
+and the IMU are not one sampling instant: they differ by 2.3 ms typically and up to 7.8 ms.
+
+**How to read it.**
+- *The wait drifts with phase.* The same link read servo p50 13.4 ms after 10 s, 14.9 after
+  2.5 minutes and 16.1 after 5 (wait p50 2.4 → 4.8 → 5.6): the 50 Hz tick slides against the
+  100 Hz stream, so one run's p50 is a phase, not a constant. Quote the p95/p99, or a long run.
+- *The board's servo age is narrower than designed* (6.3–8.1 ms against the 0.3–11 ms §4.2
+  expects): the read period and the frame period are locked together on this board.
+- *Not yet the robot's number.* One servo, no policy, no load: fifteen servos add up to ~4 ms of
+  read, the servo's own filtering and the BMI270's filter delay are not in it, and a walking loop
+  is busier. To be taken again on the robot, walking (§7).
 
 ## 5. The watchdog is the co-processor's
 
@@ -983,8 +1006,8 @@ the one after is not.
 - The co-processor's counters in `robot.health` are the connect-time snapshot (§3.2.1); a `stats`
   request would make them live.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
-- The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`), its
-  bench result pending (§4.3). On a robot it is also to be taken walking, with fifteen servos and the
+- The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
+  taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). On a robot it is also to be taken walking, with fifteen servos and the
   loop's real load.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
   the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the

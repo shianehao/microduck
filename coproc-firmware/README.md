@@ -1087,7 +1087,7 @@ scope on the line and a run at 7.4 V; `feetech_config.h` takes this servo's dire
 seen from the output-shaft end, is the negative one) when a joint is fixed for it; volts and
 temperature need somewhere in `state` (coproc.md §3).
 
-### How old the readings are (0.14; bench result pending)
+### How old the readings are (0.14; taken on the one-servo bench, coproc.md §4.3)
 
 [`coproc.md`](../docs/design/coproc.md) §4 owns what is measured and how to read it. This is the
 recipe on the one-servo bench above, **read-only**: the build sends nothing to the servo, nothing
@@ -1296,5 +1296,5 @@ the signs of step 5, and the time of step 6.
   loop and the watchdog. Confirm on the board: stop a reader with Ctrl-Z, check limp still lands,
   and `stats` shows `tx_dropped` rising.
 - The age measurement `coproc.md` §4 asks for is built (0.14, `robotctl health`'s `ages`); the
-  one-servo bench run (above, "How old the readings are") is pending, and on a robot it is to be
-  taken again walking, with fifteen servos.
+  one-servo bench run (above, "How old the readings are") is in `coproc.md` §4.3 (2026-12-03: p99
+  18 ms at use); on a robot it is to be taken again walking, with fifteen servos.
