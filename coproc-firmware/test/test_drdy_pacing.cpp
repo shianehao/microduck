@@ -500,6 +500,11 @@ TEST(drdy_stats_answers_cost_no_frame_and_no_sample) {
   r.imu->stats(before);
   r.clear();
   r.link.nsPerByte = 4000;
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's answer carries `diag` too: ~330 bytes of small integers, which cost a
+  // fraction of what this model charges a byte of the floats around them. Charged as ~1 KB of them.
+  r.link.nsPerByte = 3000;
+#endif
   uint64_t id = 100;
   std::vector<uint64_t> asked;
   for (int i = 0; i < 81; ++i) {
@@ -540,9 +545,9 @@ TEST(drdy_stats_answers_cost_no_frame_and_no_sample) {
     answerUsMax = a > answerUsMax ? a : answerUsMax;
   }
   CHECK(answered == asked);
-  std::printf("    stats every 37 ms at 4 us a byte: frames every %u..%u us, answer_max_us %u, "
+  std::printf("    stats every 37 ms at %u ns a byte: frames every %u..%u us, answer_max_us %u, "
               "missed %u\n",
-              gapMin, gapMax, answerUsMax, after.missed - before.missed);
+              r.link.nsPerByte, gapMin, gapMax, answerUsMax, after.missed - before.missed);
   CHECK(gapMin >= 9800 && gapMax <= 10200);
   // The answers' own cost is measured and reported: some 1 KB at 4 µs a byte.
   CHECK(answerUsMax >= 3000);

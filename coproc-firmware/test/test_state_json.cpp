@@ -308,8 +308,15 @@ TEST(ages_include_the_time_from_reading_to_emission) {
   CHECK(!link.lines.empty());
   if (link.lines.empty()) return;
   ArduinoJson::JsonDocument d = rig::parse(link.lines.back());
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build reads the clock once more before the stamp (the document built, `built`):
+  // emitted at +400.
+  CHECK_EQ(d["params"]["age_us"]["servo"].as<uint32_t>(), uint32_t(3300));
+  CHECK_EQ(d["params"]["age_us"]["imu"].as<uint32_t>(), uint32_t(700));
+#else
   CHECK_EQ(d["params"]["age_us"]["servo"].as<uint32_t>(), uint32_t(3200));
   CHECK_EQ(d["params"]["age_us"]["imu"].as<uint32_t>(), uint32_t(600));
+#endif
 }
 
 // An IMU with no sample (starting, failed) says no age: `imu` is left out, not 0.

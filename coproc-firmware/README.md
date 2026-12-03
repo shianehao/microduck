@@ -29,6 +29,7 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   cmd_scan.h            the host's every-tick `cmd`, read in place; any other line goes to ArduinoJson
   status_led.h          what the board's status LEDs show, decided where the tests can see it
   cpu_meter.h           where the loop's time goes, stage by stage: hello's and `stats`'s `cpu` (coproc.md §6.7)
+  frame_stages.h        the diagnostic build's (COPROC_DIAG_FRAME_STAGES): a paced frame's stages from its edge (§6.6)
   fake_hal.h            a body made of nothing: for tests, the pty simulator and the sketch
   feetech_regs.h        the HD-1910's instructions and registers, each with its source
   feetech_protocol.h/.cpp  Feetech packets: build, checksum, sign-magnitude, a status parser
@@ -82,6 +83,8 @@ ctest --test-dir /tmp/coproc-build --output-on-failure
 `coproc_tests_small` is the same suite on a 4 KB arena, half the board's, and ctest runs all of
 it: the arena runs out on purpose in some cases, and nothing may crash or write a cut line when it
 does (since 0.10 the hello answer degrades instead, `docs/design/coproc.md` §6.1).
+`coproc_tests_diag` is the suite again on the diagnostic build (`COPROC_DIAG_FRAME_STAGES=1`, coproc.md
+§6.6), with `coproc_pty_diag` beside it: the stamps must change nothing else.
 Each test's comment says which failure it prevents.
 
 ## Without the board: a fake co-processor, and the checker
@@ -1484,7 +1487,55 @@ The repeated start works on this chip: it started up and read with no error on t
 answered 5928 of 5928 reads on the real servo, and `|servo - imu|` is where 0.15 had it (0.18 /
 0.23 / 0.25). Two things differ from what was expected: the CPU returned is 13 points of busy, not
 about 20; and the IMU's age at emission barely moved (2.31 → 2.21 ms p50), where ~1.3 → ~0.6 ms was
-expected — why was not looked into.
+expected. The expectation left out the frame's formatting: from these same numbers, ~0.8 ms is edge
+to release (the read's bus time and a pass) and ~1.4 ms release to the stamp, in both builds
+(coproc.md §6.6, "Where a frame's age goes", owns the account). The diagnostic build below checks it
+on the board.
+
+#### Where a frame's age goes (diagnostic build)
+
+[`coproc.md`](../docs/design/coproc.md) §6.6 owns the stages and the account. The recipe, on a **bare
+board at 5 V over USB**, as above — nothing wired, the fake servos, nothing moves and nothing enables
+torque:
+
+1. **Build the diagnostic firmware and upload it.**
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-diag --define COPROC_DIAG_FRAME_STAGES=1
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-diag
+   ```
+   `coproc_tool.py stats --port $P` should say `microduck-coproc/0.19 usbfix diag`.
+2. **The stages**, the board still:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
+   ```
+   After the usual lines, `diag N paced frames …` (N ≈ 2950: the window is exactly the run) and one
+   line a stage, µs after the frame's data-ready edge, min / p50 / p95 / max and the p50 step from the
+   stage before. What each means, and what to expect if coproc.md's account holds (the hypotheses it
+   ranks, most of the age first):
+   - `release` → `taken` → `built` → `stamped`: **the formatting** (H1). `taken` ≈ `release` (+ a few
+     µs, the drivers' reads), `built` ≈ +0.5 ms (the document), `stamped` ≈ +0.9 ms (serializing):
+     ~1.4 ms together, `stamped` p50 ≈ 2.2 ms. If so, the age is the formatting by definition and the
+     fix is a cheaper formatter. If `stamped − taken` is well under 1.4 ms, H1 is wrong and the rest
+     sits elsewhere: look for the stage with the big step.
+   - `notice` → `imu_bus` → `imu_in` → `release`: **the read** (H2). `notice` tens of µs, `imu_bus`
+     ~0.68–0.70 ms (`xfer_max_us`), `imu_in` +≤ 0.1 ms (the pass that sees it, and the fusion: H5),
+     `release` = `imu_in`: ~0.8 ms, the `|servo - imu|` the `ages` run shows.
+   - `servo_in` ≈ `notice`: the fake servos hold nothing up (H4, a wait besides the reads, is out).
+   - `queued` ≈ `stamped` (+ tens of µs, the copy into the queue) and `usb_wait` (queued to the last
+     byte handed to USB) are **after** the stamp: not in `age_us` (H3, the USB write, is out by the
+     code; these say how much it would have been).
+   - Every `stamped` near 10 ms instead would be frames released by the period backstop, not by the
+     reads.
+3. **The ages**, to set beside it:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   ```
+   `imu age at emission` p50 should equal `stamped` p50 within a bucket (20 µs) plus what the
+   diagnostic build's three extra clock reads before the stamp add (a few µs), and `|servo - imu|` p50 the `release` p50.
+4. **Record** both outputs with the date and the firmware string in coproc.md §6.6, and say which
+   hypothesis they confirm. Upload the plain build afterwards (step 1 of the 0.19 recipe): the
+   diagnostic build is not a release.
 
 ### Trying it on a bare board (a plan for the bench)
 

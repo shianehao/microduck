@@ -122,13 +122,27 @@ void Coproc::tick() {
     // read whose answers do not all come; a period is the most this waits even so. Since 0.19 it
     // waits for the IMU's read of the edge's sample too, which is on the bus while the loop runs
     // (coproc.md §6.6): without it the frame would carry the sample before, 5 ms older.
-    if ((!bus_.readDone(frameToken_) || imu_.reading()) &&
+    bool servoDone = bus_.readDone(frameToken_);
+#if COPROC_DIAG_FRAME_STAGES
+    if (servoDone && !diagServoIn_) {
+      diagServoIn_ = true;
+      diagServoInUs_ = clock_.nowUs();
+    }
+#endif
+    if ((!servoDone || imu_.reading()) &&
         since(clock_.nowUs(), frameAtUs_) < static_cast<int32_t>(cfg_.stateIntervalMs * 1000u)) {
       return;
     }
     framePending_ = false;
     uint32_t sent = counters_.framesSent;
+#if COPROC_DIAG_FRAME_STAGES
+    diagPaced_ = true;
+    diagReleaseUs_ = clock_.nowUs();
+#endif
     streamState(now);
+#if COPROC_DIAG_FRAME_STAGES
+    diagPaced_ = false;
+#endif
     if (counters_.framesSent != sent) ++counters_.framesPaced;
     // The timer becomes the backstop: it fires only if the next paced frame is late.
     nextStateMs_ = now + cfg_.stateIntervalMs + cfg_.pacedBackstopMs;
@@ -158,6 +172,9 @@ void Coproc::onDrdy(uint32_t edge) {
   frameToken_ = bus_.requestRead();
   frameAtUs_ = clock_.nowUs();
   framePending_ = true;
+#if COPROC_DIAG_FRAME_STAGES
+  diagServoIn_ = false;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -643,14 +660,48 @@ void Coproc::streamState(uint32_t now) {
       for (size_t i = 0; i < NUM_JOINTS; ++i) hw.add(ss.hw[i]);
     }
   }
+#if COPROC_DIAG_FRAME_STAGES
+  diagBuiltUs_ = clock_.nowUs();
+#endif
   if (doc.overflowed()) {
     ++counters_.outOverflow;
     return;
   }
   ++seq_;
+#if COPROC_DIAG_FRAME_STAGES
+  if (sendState(doc, js, busUs, is, imuUs) && diagPaced_) noteStages(is, imuUs);
+#else
   sendState(doc, js, busUs, is, imuUs);
+#endif
   ++counters_.framesSent;
 }
+
+#if COPROC_DIAG_FRAME_STAGES
+// The frame's edge on the core's clock is when the IMU's sample was taken less its age then (the
+// driver's own account, on its clock): every stage is a difference from it, so `stamped` is
+// `age_us.imu` exactly. `imu_bus` and `imu_in` are the driver's own differences from the same edge.
+// A frame whose IMU has no age (starting, failed) is not counted.
+void Coproc::noteStages(const ImuSample& is, uint32_t imuUs) {
+  if (!is.hasAge) return;
+  const uint32_t edge = imuUs - is.ageUs;
+  auto after = [edge](uint32_t at) -> uint32_t {
+    int32_t d = since(at, edge);
+    return d > 0 ? static_cast<uint32_t>(d) : 0;
+  };
+  stages_.add(FrameStages::Notice, after(frameAtUs_));
+  if (is.hasStages) {
+    stages_.add(FrameStages::ImuBus, is.busEndUs);
+    stages_.add(FrameStages::ImuIn, is.takenUs);
+  }
+  if (diagServoIn_) stages_.add(FrameStages::ServoIn, after(diagServoInUs_));
+  stages_.add(FrameStages::Release, after(diagReleaseUs_));
+  stages_.add(FrameStages::Taken, after(imuUs));
+  stages_.add(FrameStages::Built, after(diagBuiltUs_));
+  stages_.add(FrameStages::Stamped, after(diagStampedUs_));
+  stages_.add(FrameStages::Queued, after(diagQueuedUs_));
+  stages_.frame();
+}
+#endif
 
 bool Coproc::sendState(JsonDocument& doc, const JointSample& js, uint32_t busUs,
                        const ImuSample& is, uint32_t imuUs) {
@@ -700,6 +751,10 @@ bool Coproc::sendState(JsonDocument& doc, const JointSample& js, uint32_t busUs,
   }
   out_[n] = '\n';
   link_.write(out_, n + 1);
+#if COPROC_DIAG_FRAME_STAGES
+  diagStampedUs_ = now;
+  diagQueuedUs_ = clock_.nowUs();
+#endif
   return true;
 }
 
@@ -721,6 +776,9 @@ void Coproc::sendHelloResult(uint64_t id, bool stats) {
   // An array, not a braced list: the board's toolchain has no <initializer_list> in scope here.
   static const HelloDetail sizes[] = {HelloDetail::Full, HelloDetail::Link, HelloDetail::Bare};
   for (HelloDetail detail : sizes) {
+#if COPROC_DIAG_FRAME_STAGES
+    diagReported_ = false;  // set by the full size's writeCounters: only an answer carrying `diag`
+#endif
     JsonText t(out_, sizeof out_);
     writeHello(t, id, detail, stats);
     if (t.full()) {
@@ -730,8 +788,15 @@ void Coproc::sendHelloResult(uint64_t id, bool stats) {
     size_t n = t.length();
     out_[n] = '\n';
     link_.write(out_, n + 1);
+#if COPROC_DIAG_FRAME_STAGES
+    // The window this answer reported is closed; the next starts now.
+    if (diagReported_) stages_.reset();
+#endif
     break;
   }
+#if COPROC_DIAG_FRAME_STAGES
+  diagReported_ = false;
+#endif
   uint32_t took = clock_.nowUs() - start;
   counters_.answerUs = took;
   if (took > counters_.answerMaxUs) counters_.answerMaxUs = took;
@@ -913,6 +978,11 @@ void Coproc::writeCounters(JsonText& t, bool full) {
     size_t n = cpu_.writeJson(text, sizeof text);
     if (n > 0) t.raw("cpu", text, n);
   }
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's: where paced frames' time went since the last report (frame_stages.h).
+  stages_.write(t);
+  diagReported_ = true;
+#endif
 }
 
 void Coproc::sendEmptyResult(uint64_t id) {

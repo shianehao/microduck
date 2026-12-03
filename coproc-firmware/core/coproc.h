@@ -12,6 +12,7 @@
 #include "coproc_hal.h"
 #include "coproc_json.h"
 #include "cpu_meter.h"
+#include "frame_stages.h"
 #include "json_text.h"
 #include "line_framer.h"
 
@@ -151,6 +152,14 @@ class Coproc {
   // hello answer reports it as `cpu` while it runs.
   CpuMeter& cpuMeter() { return cpu_; }
   const Arena& arena() const { return arena_; }
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's account of paced frames (frame_stages.h), reported as hello's and
+  // `stats`' `diag` and restarted by each report.
+  const FrameStages& frameStages() const { return stages_; }
+  // A `state` line's time from queued to its last byte handed to the link's transport, measured by
+  // the sketch (UsbLink); counted as the `usb_wait` stage.
+  void noteFrameUsbWait(uint32_t us) { stages_.add(FrameStages::UsbWait, us); }
+#endif
 
  private:
   // The IMU's data-ready edges, delivered here (coproc.md §4).
@@ -247,6 +256,16 @@ class Coproc {
   uint32_t frameToken_ = 0;
   uint32_t frameAtUs_ = 0;
   uint32_t nextSlowMs_ = 0;
+#if COPROC_DIAG_FRAME_STAGES
+  // The frame being emitted, stage by stage, on clock_.nowUs(): recorded once it is queued.
+  void noteStages(const ImuSample& is, uint32_t imuUs);
+  FrameStages stages_;
+  bool diagPaced_ = false;     // streamState is emitting a paced frame
+  bool diagServoIn_ = false;   // the frame's servo read has been seen done, at diagServoInUs_
+  bool diagReported_ = false;  // a full answer carried `diag`: restart the window once it is out
+  uint32_t diagServoInUs_ = 0, diagReleaseUs_ = 0, diagBuiltUs_ = 0, diagStampedUs_ = 0,
+           diagQueuedUs_ = 0;
+#endif
   Counters counters_;
   LinkStats linkStats_;
   CpuMeter cpu_;

@@ -153,6 +153,11 @@ struct Bmi270Sample {
   // toggles, coproc.md §6.6), never earlier than the previous data read began (that read took the
   // sample before, so this one came after it). coproc.md §4.
   uint32_t atUs;
+#if COPROC_DIAG_FRAME_STAGES
+  // The diagnostic build's: when the read that took it finished on the bus (the port's account,
+  // I2cPort::pollRead), on the same clock.
+  uint32_t busEndUs;
+#endif
 };
 
 class Bmi270 {
@@ -296,6 +301,9 @@ class Bmi270Imu : public Imu {
   bool haveSample_ = false;  // a sample since the chip last started running
   uint32_t lastSampleUs_ = 0;    // when the newest sample was fused
   uint32_t lastSampledAtUs_ = 0;  // when the chip produced it (Bmi270Sample::atUs)
+#if COPROC_DIAG_FRAME_STAGES
+  uint32_t lastBusEndUs_ = 0;     // when its read ended on the bus (Bmi270Sample::busEndUs)
+#endif
   bool begun_ = false;
   uint32_t firstPollUs_ = 0;
   uint32_t readyMs_ = 0;

@@ -1175,8 +1175,10 @@ but before the pass that takes the sample is not the read's (it is the next samp
 not unstamp it. The core waits for it: a paced frame leaves once the servo read is done **and** the
 IMU's read is in (`Imu::reading`), so it carries its own edge's sample, not the one 5 ms before, and
 `age_us.imu` was expected to be the bus time and a pass, ~0.6 ms where Wire1's blocking read made it
-~1.3 ms; on the board it read 2.2 ms p50 with the TWIM and 2.3 ms with Wire1 (below), unexplained. A
-read that fails ends at once and the frame leaves with the sample before, as a blocking failure did.
+~1.3 ms; on the board it read 2.2 ms p50 with the TWIM and 2.3 ms with Wire1 (below) — the
+expectation left out the frame's formatting, which `age_us` includes by definition ("Where a frame's
+age goes", below). A read that fails ends at once and the frame leaves with the sample before, as a
+blocking failure did.
 
 The board's port is the nRF52840's **TWIM1, by EasyDMA, with no interrupt**, as the servo bus's
 UARTE (0.12): the register address out, a repeated start, the 24 bytes in (the LASTTX_STARTRX and
@@ -1218,8 +1220,44 @@ README has the table). The chip takes the repeated start, which the board had no
 with `i2c_errors` and the three `twim_*` 0 and `missed` 0. `read_max_us` 35–52 against Wire1's 1193,
 `xfer_max_us` 680–696. CPU busy 29.9 % against the `wire1` build's 43.0 % (the `imu` stage's work
 4.4 % against 18.5 %); with the one-servo bench read-only, 32.6 %, every servo read answered, and
-`|servo − IMU|` p50 0.18, p99 0.24 ms, as 0.15's pacing had it. **Still open**: `age_us.imu` p50
-barely moved (2.31 → 2.21 ms), against the ~1.3 → ~0.6 ms expected.
+`|servo − IMU|` p50 0.18, p99 0.24 ms, as 0.15's pacing had it. `age_us.imu` p50 barely moved
+(2.31 → 2.21 ms), against the ~1.3 → ~0.6 ms expected: the next paragraph says why.
+
+**Where a frame's age goes.** A paced frame, as the code has it: the data-ready edge is stamped by
+TIMER3 (the sample's instant); the next loop pass sees it in the IMU's poll, which tells the core
+(the servo read is requested, the frame marked pending) and starts the TWIM read; the read is on the
+bus ~623 µs by count (`xfer_max_us` 696 on the board); a later pass finds it stopped, takes the
+sample and fuses it, and the same pass's `tick` releases the frame (servo read done and the IMU's in)
+and runs `streamState`: the servos and the IMU are read from their drivers, the JSON document is
+built and serialized, and only then is `age_us` stamped (§3.3.1: as of emission) and the line queued.
+The queue's drain to USB comes after the stamp and is the link's, not the board's. So `age_us.imu` =
+(edge → release) + (release → stamp), and with the fake servos, whose age is the core's time from
+reading them to the stamp, `|servo − imu|` is the first term. The bench's own numbers split it:
+edge → release ≈ 0.81 ms (TWIM) and 0.90 ms (Wire1) — the bus time plus a pass or two; release →
+stamp ≈ 2.21 − 0.81 ≈ 2.31 − 0.90 ≈ **1.40 ms in both builds**, the frame's formatting. On a
+Cortex-M4F at `-Os` (qemu, instruction counts) `streamState` is ~44–46 k instructions, ~17 k building
+the document and ~28–30 k serializing it (some 55 numbers at ~500 each), so 1.4 ms is about two
+cycles an instruction at 64 MHz (flash wait states past the cache, interrupts). The TWIM took the
+read's blocking off the CPU but not its bus time off the frame, which must wait for it to carry its
+own edge's sample: what Wire1 added beyond the bus was ~0.1 ms typically (its 1193 µs is a maximum),
+and that is what the age lost. Ruled out by the code: the USB queue and drain (after the stamp), a
+sleep or the RTOS tick (the loop never sleeps), waiting on the fake servos (their read is done at
+once), the period backstop (a frame released by it would be ~10 ms old). Not in `age_us` by
+definition, and unchanged: the BMI270's filter delay. What would cut the 1.4 ms is a cheaper number
+formatter — a change to the frame's cost, not to what `age_us` means; not done yet.
+
+The **diagnostic build** checks this on the board stage by stage: `COPROC_DIAG_FRAME_STAGES=1`
+(`core/coproc_config.h`, default 0; `cross_compile.sh --define COPROC_DIAG_FRAME_STAGES=1`; hello's
+`firmware` ends in " diag"; host: `coproc_tests_diag`, `coproc_pty_diag`). Per paced frame it stamps,
+in µs after the frame's edge: `notice` (the loop saw the edge), `imu_bus` (the read's bus end, the
+driver's clock), `imu_in` (the sample taken and fused), `servo_in` (the servo read seen done),
+`release`, `taken` (readings taken: formatting starts), `built` (the document built), `stamped`
+(serialized, `age_us` stamped: exactly `age_us.imu`) and `queued`; and, from the sketch's USB queue,
+`usb_wait` (queued → last byte handed to USB, outside `age_us`). The `stats` answer's (and hello's)
+`diag` carries `frames` and each stage's `[min, p50, p95, max]` (20 µs buckets, exact min and max)
+since the last report, which starts a new window (`core/frame_stages.h`); `coproc_tool.py stats`
+prints them. The default build's code, wire and size are unchanged (132032 bytes flash, 71664 RAM,
+as 0.19); the diagnostic build is 133344 / 76928. The bench recipe is the README's.
 
 **Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
 load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
@@ -1342,7 +1380,10 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   fake servos and the board's own BMI270. `coproc-firmware/README.md` tracks them.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The BMI270's read on the TWIM (firmware 0.19, §6.6) is checked on the board (2026-12-03). Not yet:
-  under a robot's load, and why `age_us.imu` did not fall by the ~0.7 ms the shorter read suggested.
+  under a robot's load. Why `age_us.imu` did not fall by the ~0.7 ms the shorter read suggested is
+  accounted for from the bench's own numbers (§6.6, "Where a frame's age goes": ~1.4 ms of it is the
+  frame's formatting); the diagnostic build that confirms it stage by stage is still to be run on
+  the board.
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
   0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −

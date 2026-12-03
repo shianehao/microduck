@@ -73,6 +73,15 @@ class JsonText {
     }
     f_.writeRaw(']');
   }
+  void u32s(const char* key, const uint32_t* v, size_t n) {
+    name(key);
+    f_.writeRaw('[');
+    for (size_t i = 0; i < n; ++i) {
+      if (i) f_.writeRaw(',');
+      f_.writeInteger(v[i]);
+    }
+    f_.writeRaw(']');
+  }
   // A value already written as JSON text (an array, an object), copied as it is.
   void raw(const char* key, const char* text, size_t n) {
     name(key);

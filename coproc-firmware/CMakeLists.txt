@@ -39,7 +39,8 @@ set(COPROC_TEST_SOURCES
   test/test_bmi270.cpp
   test/test_drdy_pacing.cpp
   test/test_twim.cpp
-  test/test_cpu_meter.cpp)
+  test/test_cpu_meter.cpp
+  test/test_frame_stages.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.
 # They use a thread too: the receive ring is checked with a writer and a reader running at once.
@@ -67,6 +68,21 @@ target_link_libraries(coproc_pty PRIVATE coproc_core)
 target_include_directories(coproc_pty PRIVATE test)
 target_compile_options(coproc_pty PRIVATE ${COPROC_FLAGS})
 
+# The diagnostic build of the frame's stages (COPROC_DIAG_FRAME_STAGES, coproc_config.h, coproc.md
+# §6.6): the whole suite on it, so the stamps change nothing else, and a pty that reports `diag`.
+add_library(coproc_core_diag STATIC ${COPROC_CORE_SOURCES})
+target_include_directories(coproc_core_diag PUBLIC core third_party/ArduinoJson)
+target_compile_definitions(coproc_core_diag PUBLIC COPROC_DIAG_FRAME_STAGES=1)
+target_compile_options(coproc_core_diag PRIVATE ${COPROC_FLAGS})
+add_executable(coproc_tests_diag ${COPROC_TEST_SOURCES})
+target_link_libraries(coproc_tests_diag PRIVATE coproc_core_diag Threads::Threads)
+target_compile_options(coproc_tests_diag PRIVATE -Wall -Wextra -Werror)
+add_executable(coproc_pty_diag host/coproc_pty.cpp)
+target_link_libraries(coproc_pty_diag PRIVATE coproc_core_diag)
+target_include_directories(coproc_pty_diag PRIVATE test)
+target_compile_options(coproc_pty_diag PRIVATE ${COPROC_FLAGS})
+
 enable_testing()
 add_test(NAME coproc_tests COMMAND coproc_tests)
 add_test(NAME coproc_tests_small_arena COMMAND coproc_tests_small)
+add_test(NAME coproc_tests_diag COMMAND coproc_tests_diag)

@@ -7,6 +7,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The diagnostic build that says where a paced frame's time goes, edge to queued (frame_stages.h,
+// coproc.md §6.6): 1 adds a `diag` object to the hello and `stats` answers' counters and a few clock
+// reads a frame. 0, the default, is the firmware as released: nothing on the wire, nothing in the
+// loop. Set it with `tools/cross_compile.sh --define COPROC_DIAG_FRAME_STAGES=1` (the sketch then
+// says " diag" in `firmware`); the host build has it in coproc_tests_diag and coproc_pty_diag.
+#ifndef COPROC_DIAG_FRAME_STAGES
+#define COPROC_DIAG_FRAME_STAGES 0
+#endif
+
 // ArduinoJson, configured once for every build of the core so the host tests exercise the same
 // number handling the board runs. Must come before any include of ArduinoJson.h, which is why the
 // core includes it only through `coproc_json.h`.
