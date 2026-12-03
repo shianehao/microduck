@@ -7,8 +7,9 @@
     coproc_tool.py check --port PATH      the host's side, checking a co-processor against §3/§5
     coproc_tool.py check                  starts `fake` itself and checks that
     coproc_tool.py stress --port PATH     robotd's traffic (and bursts of it); counts refusals
-    coproc_tool.py stats --port PATH      the link, bus and imu counters a co-processor reports in hello
-                                          (--seconds N [--stream]: over a run, idle or under traffic)
+    coproc_tool.py stats --port PATH      the link, bus, imu and cpu counters a co-processor reports in hello
+                                          (--seconds N [--stream]: over a run, idle or under traffic;
+                                          the CPU's busy share and each loop stage's, firmware 0.13)
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
 
@@ -878,6 +879,69 @@ def bus_diagnosis(b: dict) -> list[str]:
     return lines
 
 
+# The CPU meter's stages (firmware 0.13, coproc.md §6.7), in the order of `cpu.us` and `cpu.min_ns`.
+CPU_STAGES = ["other", "drain", "bus", "imu", "tick", "pump", "gap", "wait"]
+
+
+def cpu_report(after: dict, before: dict | None, host_s: float) -> list[str]:
+    """Where the loop's time went between two `cpu` reads (coproc.md §6.7 owns the definitions).
+
+    Per stage: its share of the wall time (measured), and its work — the time above `passes` x its
+    cheapest pass since boot (an estimate). Busy is the stages' work over the wall time; spin is the
+    rest, less `wait`. Counters wrap at 2^32, so every difference is taken modulo 2^32 (runs under
+    71 minutes)."""
+    if not before:
+        return ["cpu (needs a run, --seconds N, for percentages) " + json.dumps(after)]
+    m32 = 1 << 32
+    d = lambda a, b: ((a or 0) - (b or 0)) % m32  # noqa: E731
+    us_a, us_b = after.get("us") or [], before.get("us") or []
+    mins = after.get("min_ns") or []
+    n = min(len(us_a), len(us_b))
+    if n == 0:
+        return ["cpu: no stage totals"]
+    passes = d(after.get("passes"), before.get("passes"))
+    us = [d(us_a[i], us_b[i]) for i in range(n)]
+    wall = sum(us)
+    if wall == 0 or passes == 0:
+        return [f"cpu: no time measured over the run (passes {passes})"]
+    names = CPU_STAGES + [f"stage{i}" for i in range(len(CPU_STAGES), n)]
+    floor = [passes * (mins[i] if i < len(mins) else 0) / 1000.0 for i in range(n)]
+    work = [max(0.0, us[i] - floor[i]) for i in range(n)]
+    wait_i = CPU_STAGES.index("wait")
+    busy = sum(w for i, w in enumerate(work) if i != wait_i)
+    wait = us[wait_i] if wait_i < n else 0
+    spin = wall - busy - wait
+    pct = lambda x: 100.0 * x / wall  # noqa: E731
+    lines = [f"cpu over the run (clock {after.get('clock')}): busy {pct(busy):.1f} % (estimate: "
+             f"work above each stage's cheapest pass), spinning {pct(spin):.1f} %"
+             + (f", waiting {pct(wait):.1f} %" if wait else "")
+             + f"; {passes} passes, {passes / (wall / 1e6):.0f} a second, mean {wall / passes:.1f} us"]
+    rows = []
+    for i in range(n):
+        if us[i] == 0 and (i >= len(mins) or mins[i] == 0):
+            continue
+        if i == wait_i:
+            rows.append(f"{names[i]} {pct(us[i]):.1f} % (idle by definition)")
+            continue
+        rows.append(f"{names[i]} {pct(us[i]):.1f} % (work {pct(work[i]):.1f} %, "
+                    f"cheapest {(mins[i] if i < len(mins) else 0) / 1000.0:.2f} us)")
+    lines.append("cpu by stage, share of wall time: " + "; ".join(rows))
+    cover = f"the meter saw {wall / 1e6:.3f} s of {host_s:.3f} s on the host's clock"
+    if "os_uptime_us" in after and "os_uptime_us" in before:
+        up = d(after["os_uptime_us"], before["os_uptime_us"])
+        idle = d(after.get("os_idle_us"), before.get("os_idle_us"))
+        cover += (f", {up / 1e6:.3f} s of mbed's uptime; mbed's idle thread ran {idle / 1e3:.1f} ms "
+                  f"({100.0 * idle / up if up else 0:.2f} %: the loop blocked, time the cycle count "
+                  f"does not see)")
+    lines.append("cpu " + cover)
+    if "rx_isr_us" in after and "rx_isr_us" in before:
+        isr = d(after["rx_isr_us"], before["rx_isr_us"])
+        lines.append(f"cpu USB receive interrupt: {pct(isr):.2f} % over "
+                     f"{d(after.get('rx_isrs'), before.get('rx_isrs'))} interrupts (inside the "
+                     f"stages above, not beside them)")
+    return lines
+
+
 def run_stats(args) -> int:
     h = Host(Link(args.port, args.baud))
     time.sleep(0.1)
@@ -887,6 +951,8 @@ def run_stats(args) -> int:
         print("no `link` in the hello answer: a co-processor without the counters, or no answer")
         return 1
     before_bus = result.get("bus") if isinstance(result.get("bus"), dict) else None
+    before_cpu = result.get("cpu") if isinstance(result.get("cpu"), dict) else None
+    t_before = time.monotonic()
     if args.seconds > 0:
         # A run: the counts over it, with the host idle (it only listens) or, with --stream, sending
         # robotd's cmd traffic — to see whether the USB link's receive work costs the servo bus.
@@ -904,6 +970,7 @@ def run_stats(args) -> int:
             nxt += 0.02
             time.sleep(max(0.0, nxt - time.monotonic()))
         time.sleep(0.2)
+        t_after = time.monotonic()
         result = hello_result(h) or result
         stats = result.get("link") or stats
         if args.stream:
@@ -921,6 +988,15 @@ def run_stats(args) -> int:
     # The IMU driver's (firmware 0.7 with the BMI270 driver built in; since 0.9 the fake's too).
     if isinstance(result.get("imu"), dict):
         print("imu " + json.dumps(result["imu"]))
+    # The CPU meter (firmware 0.13): over a run, where the loop's time went.
+    if isinstance(result.get("cpu"), dict):
+        if args.seconds > 0:
+            for line in cpu_report(result["cpu"], before_cpu, t_after - t_before):
+                print(line)
+        else:
+            print(cpu_report(result["cpu"], None, 0.0)[0])
+    elif args.seconds > 0:
+        print("cpu: not measured (a firmware before 0.13)")
     return 0
 
 

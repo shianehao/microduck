@@ -11,6 +11,7 @@
 #include "coproc_config.h"
 #include "coproc_hal.h"
 #include "coproc_json.h"
+#include "cpu_meter.h"
 #include "line_framer.h"
 
 namespace coproc {
@@ -40,7 +41,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.12";
+  const char* firmware = "microduck-coproc/0.13";
   // Read the common `cmd` with the in-place scanner (cmd_scan.h) before falling back to
   // ArduinoJson. Off only in the tests that check both paths answer alike.
   bool fastCmd = true;
@@ -126,6 +127,9 @@ class Coproc {
   const float* holdPose() const { return holdPose_; }
   const Counters& counters() const { return counters_; }
   LinkStats& linkStats() { return linkStats_; }
+  // Where the loop's time goes (cpu_meter.h, coproc.md §6.7): the sketch starts and marks it, the
+  // hello answer reports it as `cpu` while it runs.
+  CpuMeter& cpuMeter() { return cpu_; }
   const Arena& arena() const { return arena_; }
 
  private:
@@ -195,6 +199,7 @@ class Coproc {
   uint32_t nextSlowMs_ = 0;
   Counters counters_;
   LinkStats linkStats_;
+  CpuMeter cpu_;
   // The length of the line being handled, for the error messages that say a line arrived damaged.
   size_t lineLen_ = 0;
 };

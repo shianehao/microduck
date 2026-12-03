@@ -28,6 +28,7 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   line_framer.h         bytes to bounded lines
   cmd_scan.h            the host's every-tick `cmd`, read in place; any other line goes to ArduinoJson
   status_led.h          what the board's status LEDs show, decided where the tests can see it
+  cpu_meter.h           where the loop's time goes, stage by stage: hello's `cpu` (coproc.md §6.7)
   fake_hal.h            a body made of nothing: for tests, the pty simulator and the sketch
   feetech_regs.h        the HD-1910's instructions and registers, each with its source
   feetech_protocol.h/.cpp  Feetech packets: build, checksum, sign-magnitude, a status parser
@@ -92,7 +93,7 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.12 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.13 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 
 The checker plays the host against any co-processor — either fake now, the board later — and
@@ -340,12 +341,14 @@ sketch's source, so this command, `cross_compile.sh` and the IDE all build the s
 1.5 s; add `--build-path <dir>` to keep the build between runs. The result when this was checked:
 
 ```text
-Sketch uses 132840 bytes (13%) of program storage space. Maximum is 983040 bytes.
-Global variables use 71744 bytes (27%) of dynamic memory, leaving 190400 bytes for local variables. Maximum is 262144 bytes.
+Sketch uses 134152 bytes (13%) of program storage space. Maximum is 983040 bytes.
+Global variables use 71896 bytes (27%) of dynamic memory, leaving 190248 bytes for local variables. Maximum is 262144 bytes.
 ```
 
-(That is `microduck-coproc/0.12 usbfix`, fake servos and the BMI270, in the container on
-2026-12-02. With `--define COPROC_IMU_BMI270=0` it is 107640 and 69944; with
+(That is `microduck-coproc/0.13 usbfix`, fake servos and the BMI270, on 2026-12-03; with
+`--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 139456 and 74384. 0.13's CPU
+meter (§6.7 of coproc.md) cost 1312 bytes of flash and 152–160 of RAM in both. 0.12, on
+2026-12-02, was 132840 and 71744. With `--define COPROC_IMU_BMI270=0` it is 107640 and 69944; with
 `--define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000` 138144 and 74224, and with
 `--define COPROC_FEETECH_RX_DMA=0` added, mbed's receive path as in 0.11, 137944 and 74248. 0.12's
 own receive path changed only the Feetech build: 208 bytes more flash than 0.11's 137936, 24 bytes
@@ -708,6 +711,37 @@ restarts: no `refused a request`, and `stats` with `garbled` 0, `errors` 0 and `
 to `lines` less the `hello`s (one per connection, `stats`'s own included). If the ring fills
 further, what fills it is time outside the drain (`pump_max_us`, `gap_max_us`, the receive
 interrupts during a pass), and that is the next thing to find.
+
+### How busy the CPU is (0.13)
+
+`stats` over a run prints where the loop's time went, from the CPU meter in hello's `cpu`
+(`docs/design/coproc.md` §6.7 owns the definitions and their limits):
+
+```sh
+python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20            # idle host
+python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20 --stream   # robotd's cmd traffic
+```
+
+Three `cpu` lines follow the other counters. Against the pty (`coproc_pty`, 5 s, streaming):
+
+```text
+cpu over the run (clock monotonic): busy 1.4 % (estimate: work above each stage's cheapest pass), spinning 0.0 %, waiting 98.5 %; 4934 passes, 949 a second, mean 1054.1 us
+cpu by stage, share of wall time: drain 0.4 % (work 0.4 %, cheapest 0.28 us); imu 0.0 % (work 0.0 %, cheapest 0.02 us); tick 1.0 % (work 1.0 %, cheapest 0.05 us); gap 0.0 % (work 0.0 %, cheapest 0.04 us); wait 98.5 % (idle by definition)
+cpu the meter saw 5.201 s of 5.200 s on the host's clock
+```
+
+How to read them. **busy** is the headroom figure: the CPU's time doing something — the loop's
+work, and any interrupt or blocking transfer inside it — as a share of wall time; 100 % − busy is
+roughly what is left. It is an estimate: each stage's time less passes × its cheapest pass since
+boot. **spinning** is the loop going round with nothing to do (a board never waits, so on the
+board spinning + busy = 100 %). Each stage's **share** is measured, its **work** estimated the
+same way; `bus` and `imu` are the two drivers' polls, so with the Feetech driver the `bus` work is
+what one servo costs today and roughly scales with the servos on the line. On the board the third
+line sets the meter's wall time beside mbed's uptime and gives mbed's idle-thread time (want ~0: a
+loop that blocked in an RTOS wait is time the cycle counter did not see), and a fourth gives the
+USB receive callback's share, which is already inside the stages. Without `--seconds`, `stats`
+prints the raw `cpu` object: its totals are since boot and wrap, so they need a run to mean
+anything. A firmware before 0.13 prints `cpu: not measured`.
 
 ### The Arduino IDE instead
 
@@ -1090,7 +1124,7 @@ It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the 
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
 `usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `mbedrx` with its old receive
 path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU — so
-`microduck-coproc/0.12 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+`microduck-coproc/0.13 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
 and `robotctl health` shows them as they were when `robotd` opened the port. The board's rotation

@@ -69,7 +69,7 @@ constexpr size_t MAX_LINE = 1024;
 // Room for the longest line the core writes: a `state` with every optional member, every number at
 // its longest (`test_state_json` checks it fits), and the hello answer with every counter at its
 // widest (`test_bmi270`). 2048 until 0.11, whose bus diagnosis took that answer to about 2.1 KB at
-// its widest; robotd takes lines up to 8 KB.
+// its widest (0.13's CPU meter: 2.4 KB); robotd takes lines up to 8 KB.
 constexpr size_t MAX_OUT_LINE = 3072;
 
 // The board sketch's receive ring (byte_ring.h), between the USB receive interrupt and the loop:

@@ -36,7 +36,8 @@ set(COPROC_TEST_SOURCES
   test/test_feetech_protocol.cpp
   test/test_feetech_bus.cpp
   test/test_imu_fusion.cpp
-  test/test_bmi270.cpp)
+  test/test_bmi270.cpp
+  test/test_cpu_meter.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.
 # They use a thread too: the receive ring is checked with a writer and a reader running at once.

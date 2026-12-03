@@ -577,7 +577,7 @@ void Coproc::streamState(uint32_t now) {
 // Answers (§3.2)
 
 // The hello answer, in three sizes: everything; `protocol`, `firmware` and `link`; and the first
-// two alone. The full answer needs up to 3.3 KB of the 8 KB arena on the host (less on the board's
+// two alone. The full answer needs up to 3.7 KB of the 8 KB arena on the host (less on the board's
 // 32-bit slots), so on a smaller arena — or a line past MAX_OUT_LINE — it degrades instead of going
 // unanswered: a host that gets no answer to hello cannot tell a full arena from a dead link.
 // Every size that did not fit is counted in `out_overflow`, which the smaller answer then carries.
@@ -699,6 +699,16 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
     m["cross_sense"] = ims.crossSense;
     JsonArray bias = m["bias"].to<JsonArray>();
     for (size_t i = 0; i < 3; ++i) bias.add(ims.bias[i]);
+  }
+  // Since 0.13, where the loop's time goes (coproc.md §6.7), when the sketch runs the meter: each
+  // stage's total µs and cheapest pass in ns, in CpuMeter::Stage's order. Counts and totals wrap
+  // at 2^32; a reader takes differences between two answers. One raw value (the document copies
+  // it), for the arena's sake: CpuMeter::writeJson says why.
+  if (cpu_.running()) {
+    if (cpu_.refresh != nullptr) cpu_.refresh(cpu_);
+    char text[CpuMeter::JSON_MAX];
+    size_t n = cpu_.writeJson(text, sizeof text);
+    if (n > 0) result["cpu"] = ArduinoJson::serialized(static_cast<const char*>(text), n);
   }
 }
 
