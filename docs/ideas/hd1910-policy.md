@@ -33,7 +33,8 @@ page is what that costs, what the microduck-replica project (`fanhao375/microduc
 
 Sources: R/docs/HD-1910训练前数据清单.md and the replica's actuator-selection notes, coproc.md §6.5. The co-processor's
 mapping is P ≈ kp · 0.0353, so `gain 200` → P 7; the replica's BAM script reads the XL330 as
-kp/256, on which 200 → 4. Neither has been checked against a step response yet.
+kp/256, on which 200 → 4. Neither has been checked against a step response yet; the bench tool
+that will (step 1 of §4) compares both, under both parameter sets.
 
 ## 3. What the replica found
 
@@ -59,9 +60,16 @@ kp/256, on which 200 → 4. Neither has been checked against a step response yet
 ## 4. What it would take here
 
 1. **Commission and bench one servo** ([`hd1910-commissioning.md`](hd1910-commissioning.md), then
-   `coproc-firmware/README.md` "Bringing up one servo"). That settles the speed and current units
-   and the gain mapping (a step response: kp/128 or kp/256), and picks between the Luwu and Feetech
-   actuator parameters.
+   `coproc-firmware/README.md` "Bringing up one servo"). Steps 1–4 settled the speed unit
+   (50 steps/s). Step 5 is `coproc_tool.py step`: torque on one free horn at 7.4 V, steps of
+   ±0.05 rad at kp 50, 100 and 200 (P 2, 4, 7), every frame recorded; `tools/step_analysis.py`
+   then fits BAM M6 under the four hypotheses — the Luwu or the Feetech parameters, × the gain the
+   firmware's P gives as kp/128 or as kp/256 — and reports the best by RMSE, the continuous gain
+   scale per set, and a simple model's effective P. On synthetic runs it names the right one of the
+   four. Two limits: Feetech's set is reconstructed from the replica's quotes, its unquoted
+   frictions borrowed from Luwu (a JSON of the real set replaces it), and a free horn cannot
+   separate the motor constant from the gain, so "kp/128" means the duty per radian the derivation
+   intends, not a register's meaning. The current unit stays open: the analysis does not use it.
 2. **Do not expect the XL330 set to walk.** Gain units, torque, D and supply all differ.
 3. **For a first test only**, the replica's path: the community HD-1910 policy at a P5-equivalent
    gain with D 0 — licence permitting.

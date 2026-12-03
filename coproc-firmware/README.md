@@ -46,6 +46,9 @@ test/                 host unit tests (a small self-written harness; no framewor
 host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal (`--bmi270`: the IMU driver on sim_bmi270.h)
 arduino/coproc/       the sketch: the core wired to USB CDC, millis(), fakes, the Feetech bus, the BMI270
 tools/coproc_tool.py  a Python fake co-processor, a conformance checker, and bench helpers
+                        (`step`: bring-up step 5's torque-on step response)
+tools/step_analysis.py  `step`'s analysis: metrics, a simple model, BAM M6 hypotheses (numpy)
+tools/test_step.py    unittest for both, on synthetic runs and the fake (`python3 -m unittest`)
 tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits and
                         --define for the sketch's build switches
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
@@ -93,7 +96,7 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.17 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.18 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
 Under `--bmi270` the frames are paced by the simulated chip's data-ready pin, as the board's are
 since 0.15 ([below](#pacing-by-the-imus-data-ready-015)); `--drdy-unwired` gives a pin that never
@@ -867,7 +870,12 @@ budget, a silent servo (code 1), bad checksums, an echoing line, error bits, wri
 collide with answers and keep their order, read-only, a partial bus, reboot (Busy, then the gain and
 torque limit re-applied), and not one EPROM write. Since 0.11 also the diagnosis of lost answers
 (coproc.md §6.5): each bad-frame reason, answer timing from hardware stamps, late answers finished
-and counted, a byte lost mid-answer, and the timing knobs. **One servo has been read on the bench**
+and counted, a byte lost mid-answer, and the timing knobs. Since 0.18 (protocol 5) the board also
+reads registers 40..52 back from one servo every 100 ms, between feedback reads: torque enable,
+torque limit and P/D/I, reported as `slow.torque_read` and `bus`' `kp_read`, `kd_read`,
+`limit_read`, `ctl_mismatch` (coproc.md §6.5); `coproc_tool.py step` is step 5's tool and
+`tools/step_analysis.py` its analysis, both tested against a simulated servo
+(`tools/test_step.py`). **One servo has been read on the bench**
 (read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)); **no servo has
 had torque.**
 
@@ -1021,27 +1029,75 @@ torque, has not been done, and needs the owner's go-ahead**, given at the bench 
      seconds of frames and keep the last ones that have them. The current is unverified; at rest it
      read 0 to 32 mA, in steps of 6.5.
    Report `stats`, a few `watch` lines, and the sign and speed observations.
-5. **Torque — only with the owner's approval at the bench.** Rebuild with
-   `--define COPROC_FEETECH_READ_ONLY=0` as well, upload, and start `watch` in one terminal. From
-   another, hold the pose it is in at a low gain and a low cap, then step it by 0.05 rad:
+5. **Torque — only with the owner's approval at the bench: `coproc_tool.py step`.** One scripted
+   run enables torque on one joint, steps it, records every frame, turns torque off and analyses
+   what it recorded. Nothing else in this repository enables torque on the bench.
+
+   **Setup.** Bench supply at **7.4 V, current limit 1 A**, on the URT-2's `TTL` block. **Horn free,
+   nothing attached**, nothing within reach of it. Board USB first, then servo power (step 2).
+   Firmware 0.18 or later — it reads register 40 and the gains back from the servo (coproc.md §6.5),
+   and `step` refuses anything older — built writable for that one joint:
    ```sh
-   python3 - "$P" <<'EOF'
-   import sys, time; sys.path.insert(0, "coproc-firmware/tools"); import coproc_tool as t
-   h = t.Host(t.Link(sys.argv[1], 1_000_000)); time.sleep(0.3)
-   pose = h.latest()["positions"]
-   h.stream_cmds(2.0, targets=pose, torque=None)          # kp/pwm first, torque still off
-   h.cmd(targets=pose, kp=50, torque=True, pwm=300)       # P 2, torque limit 34 %: holds in place
-   h.stream_cmds(3.0, targets=pose, torque=True)
-   step = list(pose); step[3] += 0.05
-   h.stream_cmds(3.0, targets=step, torque=True)         # 0.05 rad, about 3 degrees
-   h.cmd(targets=step, torque=False)                     # limp again
-   EOF
+   P=/dev/ttyACM0
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-rw \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000 \
+     --define COPROC_FEETECH_READ_ONLY=0
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-rw
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P   # want `… usbfix feetech`, replies = cycles
    ```
-   (`stream_cmds` sends no `kp`; the core keeps the 50 it was given.) Want: no movement when torque
-   comes on, a small step that settles, limp at the end. Then `coproc_tool.py stats`: `queue_full`
-   and `refused` 0. The reboot: with torque on, send `{"id":1,"method":"reboot","params":{"servo":23}}`
-   (answer `{}`), a second at once (code 2), and after about a second the servo should be back at
-   P 2 (read register 50 with FD later, or feel it) and limp until a `cmd` asks for torque.
+   **Run** (numpy needed; matplotlib optional, for a plot). Keep a hand on the supply's output switch:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py step --port $P --joint 12 --i-am-at-the-bench \
+     --out step-joint12
+   ```
+   It prints the plan and waits for you to type `torque on`; anything else and nothing that moves
+   is sent. Defaults: kp 50, 100, 200 (robotd's XL330 units: P 2, 4, 7 on the servo, D 0), `pwm`
+   300 (torque limit 33.9 %), and at each kp the steps +0.05 rad, back, −0.05 rad, back, 1 s each,
+   streaming a `cmd` every 20 ms. In order: it checks the board (protocol ≥ 5, a writable
+   `feetech` bus, the joint present, torque off as the servo reads it, supply 6.0–8.6 V, below
+   60 °C, no `hw` bits); it writes the gain and cap with torque still off and waits until the
+   servo reads them back (`bus.kp_read`, `kd_read` 0, `limit_read`, `ctl_mismatch` 0); torque on
+   holding the pose it is in, and waits until the servo reads torque on (`slow.torque_read`);
+   it holds 1 s and aborts if the joint moved more than 0.03 rad; then the steps, re-reading the
+   gain back at each new kp. `--large-steps` adds 0.1 and 0.2 rad steps; `--kp`, `--pwm`,
+   `--amplitude`, `--hold`, `--window` change the rest within caps no flag lifts: kp ≤ 300, a step
+   ≤ 0.3 rad, the window ≤ 0.5 rad around the start; `pwm` above 500 only with
+   `--allow-pwm-above-500`.
+
+   **Abort.** On every frame it checks: the joint within `--window` (0.35 rad) of the start, no
+   `hw` bits, below 60 °C, the board's watchdog `ok` (a `limp`, or three `hold`s running), torque
+   still on, a frame in the last 0.25 s. Any failure, any exception, Ctrl-C or SIGTERM: it sends
+   torque off and waits up to 3 s for the board and the servo to both say off (`torque_read` bit
+   clear) — "torque off, read back from the servo". If they do not, it says so and stops sending:
+   **the board's watchdog is the last resort** — `step` sets its limp time to 500 ms in `hello`,
+   so 500 ms after the last `cmd` (this process killed, USB pulled) the board turns torque off
+   itself. If the horn is still stiff after that, cut the servo supply.
+
+   **What it writes**, in `--out`: `run.json` (format `microduck-step/1`: the frames — host
+   receive time, `seq`, `applied`, `age_us`, position, velocity, current, torque, volts,
+   temperature, torque read back — and per step its kp, P, cap, target and the first `cmd`'s id;
+   with the firmware, supply, temperature and the read-back gains), `frames.csv` (the same frames),
+   and `report.txt` from `tools/step_analysis.py` (`steps.png` too with matplotlib). The report
+   gives each step's rise time, overshoot, settling time, steady error and peak velocity; a simple
+   model's effective P; and which of four BAM M6 hypotheses — LuwuDynamics' or Feetech's
+   parameters, × the gain the firmware's P gives as kp/128 intends or half of it (kp/256) — fits
+   best. `python3 coproc-firmware/tools/step_analysis.py step-joint12/run.json` re-runs it.
+   Expect the kp 50 steps to barely move: P 2 on 0.05 rad is a duty of 1.6 %, under static
+   friction in both parameter sets.
+
+   **Send back:** the whole `--out` directory, the terminal output, and `coproc_tool.py stats` after
+   (`queue_full`, `refused` 0). A dry run of the same path, against a simulated servo, needs no
+   hardware:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py fake --rate 100 --servo-model feetech --link /tmp/coproc-pty &
+   python3 coproc-firmware/tools/coproc_tool.py step --port /tmp/coproc-pty --joint 12 \
+     --i-am-at-the-bench --allow-fake
+   ```
+
+   **The reboot**, after, with the owner's go-ahead too: with torque on, send
+   `{"id":1,"method":"reboot","params":{"servo":12}}` (answer `{}`), a second at once (code 2), and
+   after about a second the servo should be back at the P it had and limp until a `cmd` asks for
+   torque; `stats`' `kp_read` shows the P once the board has read it again.
 
 ### What happened on the bench (2026-12-02)
 
@@ -1110,7 +1166,8 @@ signal quality or level, which needs a scope on the line; none was done. What is
 open: the servo ran at 5 V where the plan said 7.4 V, the signal path is the URT-2's UART header at
 3.3 V, and the servo's registers (mode 33, phase 18, P/D 21/22, firmware 0/1) were not read here.
 
-**Still to do:** step 5 (torque) needs the owner's go-ahead at the bench; the reply rate wants a
+**Still to do:** step 5 (torque) needs the owner's go-ahead at the bench (`coproc_tool.py step`
+since 0.18); the reply rate wants a
 scope on the line and a run at 7.4 V; `feetech_config.h` takes this servo's direction (clockwise,
 seen from the output-shaft end, is the negative one) when a joint is fixed for it; `watch` could
 print `slow` and `hw`. (The reply rate turned out to be the board's receive path, fixed in 0.12:
@@ -1334,7 +1391,7 @@ It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the 
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
 `usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `mbedrx` with its old receive
 path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU, `nodrdy` without the pacing — so
-`microduck-coproc/0.17 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+`microduck-coproc/0.18 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
 and `robotctl health` shows the board's newest `stats` answer (before 0.16, as they were when `robotd`
@@ -1425,7 +1482,9 @@ the signs of step 5, and the time of step 6.
   the URT-2 can sit between the board's UART and the bus, echo, the speed and current units, the
   direction table, the receive interrupt's cost at 1 Mbps, whether a missing servo in a sync read
   delays the ones after it, whether mode 4 honours the torque limit, the gain scale (coproc.md
-  §6.5), and the real joint limits (the core clamps to ±π until then).
+  §6.5), and the real joint limits (the core clamps to ±π until then). The gain scale and the
+  parameter set are what step 5's `coproc_tool.py step` run answers; whether register 40 reads 1
+  while torque is on, and the control read-back, are host-tested on `sim_feetech` only (0.18).
 - **The BMI270 under load**: benched on a bare board (see above), and the default since 0.8. Still
   open: whether the rest thresholds suit a board whose servos hold (a buzzing robot may never look
   still — coproc.md §6.6), and `missed` while the loop also carries the servo bus. 0.8 ran on a

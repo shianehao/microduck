@@ -47,6 +47,12 @@ struct SlowSample {
   float temps_c[NUM_JOINTS];
   bool hasHw;
   uint8_t hw[NUM_JOINTS];  // the XL330's Hardware Error Status layout where a bit has a meaning
+  // Since firmware 0.18 (§3.3.1 `slow.torque_read`): a bit per joint whose servo reads torque on,
+  // from the servos themselves (register 40 read back on a Feetech bus), not from what was last
+  // sent. `hasTorqueRead` false — the core's default — when a present joint has not been read back
+  // since its torque was last written, or the bus cannot read it back.
+  bool hasTorqueRead;
+  uint16_t torqueRead;
 };
 
 enum class BusStatus : uint8_t {
@@ -116,6 +122,24 @@ struct BusStats {
   uint32_t uartOverrun = 0;
   uint32_t uartFraming = 0;
   uint32_t uartBreak = 0;
+
+  // Since firmware 0.18, the control registers read back from the servos (coproc.md §6.5): one
+  // servo per transaction, round-robin. Reported only by a driver that sets `readback`.
+  bool readback = false;
+  uint32_t ctlReads = 0;      // control-block reads sent
+  uint32_t ctlReplies = 0;    // of those, answered
+  uint16_t ctlKnown = 0;      // a bit per joint read back since the last control write went out
+  uint16_t torqueRead = 0;    // of ctlKnown, the joints whose torque enable (40) reads non-zero
+  // Of ctlKnown, the joints holding a torque, Kp, Kd or torque limit other than the driver last
+  // sent (only what it has sent is compared: nothing before the first write of each).
+  uint16_t ctlMismatch = 0;
+  // The first joint of ctlKnown (JOINT_IDS order): its running Kp (50), Kd (51) and torque limit
+  // (48, 0.1 %), as read back. With ctlMismatch 0 every known joint holds what was sent, so one is
+  // enough; on the one-servo bench it is that servo.
+  bool hasCtlValues = false;
+  uint8_t kpRead = 0;
+  uint8_t kdRead = 0;
+  uint16_t limitRead = 0;
 };
 
 // The bounds of BusStats::firstHist's buckets, µs: < 100, < 200, < 500, < 1000, < 2000, and the rest.

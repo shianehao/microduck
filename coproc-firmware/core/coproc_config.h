@@ -41,9 +41,9 @@
 namespace coproc {
 
 // The wire version (`coproc::PROTOCOL` on the host). 2 added `torque` to `state`; 3 added
-// `age_us` (coproc.md §3.3.1, §4); 4 added
-// the `stats` request and `bus.present` (§3.1, §3.2.1).
-constexpr uint32_t PROTOCOL = 4;
+// `age_us` (coproc.md §3.3.1, §4); 4 added the `stats` request and `bus.present` (§3.1, §3.2.1);
+// 5 added `slow.torque_read`, torque as the servos hold it (§3.3.1, firmware 0.18).
+constexpr uint32_t PROTOCOL = 5;
 
 // Joints in `duck_ipc_proto::JOINT_NAMES` order; every array on the wire has this many.
 constexpr size_t NUM_JOINTS = 15;
@@ -75,8 +75,10 @@ constexpr size_t MAX_LINE = 1024;
 // Room for the longest line the core writes: a `state` with every optional member, every number at
 // its longest (`test_state_json` checks it fits), and the hello answer with every counter at its
 // widest (`test_bmi270`). 2048 until 0.11, whose bus diagnosis took that answer to about 2.1 KB at
-// its widest (0.13's CPU meter: 2.4 KB); robotd takes lines up to 8 KB.
-constexpr size_t MAX_OUT_LINE = 3072;
+// its widest (0.13's CPU meter: 2.4 KB); 3072 until 0.18, whose control read-back took it to
+// 2.8 KB at its widest (about 1.7 KB on a bench). robotd takes lines up to 8 KB; the sketch's USB
+// queue is 4 KB, which a line this long still fits.
+constexpr size_t MAX_OUT_LINE = 3584;
 
 // The board sketch's receive ring (byte_ring.h), between the USB receive interrupt and the loop:
 // how much the host may send while the loop is busy elsewhere. A power of two. 4 KB through 0.4,

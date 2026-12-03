@@ -14,6 +14,10 @@
                                           the IMU's data-ready pacing and edges vs samples, 0.15)
     coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
+    coproc_tool.py step --port PATH --joint N --i-am-at-the-bench
+                                          TORQUE ON: a guarded step response of one joint at a few kp,
+                                          recorded and analysed by step_analysis.py (firmware 0.18,
+                                          a writable Feetech build; README "Bringing up one servo" 5)
     coproc_tool.py ages --port PATH       the board's `age_us` over a run: how old servo and IMU readings
                                           are when a frame leaves, and the frames' regularity (firmware
                                           0.14; --stream sends robotd's cmds, torque null, and adds the
@@ -44,8 +48,8 @@ import time
 import tty
 
 # 2 added `torque` to `state`; 3 added `age_us` (coproc.md §3.3.1, §4); 4 added the `stats` request and
-# `bus.present` (§3.1, §3.2.1).
-PROTOCOL = 4
+# `bus.present` (§3.1, §3.2.1); 5 added `slow.torque_read`, torque read back from the servos (0.18).
+PROTOCOL = 5
 NUM_JOINTS = 15
 JOINT_IDS = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
 GOAL_PWM_MAX = 885
@@ -70,9 +74,12 @@ def dumps(obj) -> bytes:
 
 class Fake:
     """The same rules as the firmware core (`core/coproc.cpp`), on a body made of nothing: a joint
-    is where it was told while torque is on, and stays put while it is off."""
+    is where it was told while torque is on, and stays put while it is off. With `servo_model`
+    (`fake --servo-model feetech|luwu`) every joint is instead a simulated HD-1910 on a free horn —
+    step_analysis.py's BAM M6 model, at the P and torque limit the firmware would write — so
+    `step` can be dry-run end to end; it still names its driver "fake"."""
 
-    def __init__(self, rate_hz: float):
+    def __init__(self, rate_hz: float, servo_model: str | None = None, servo_scale: float = 1.0):
         self.period = 1.0 / rate_hz
         self.hold_ms = DEFAULT_HOLD_MS
         self.limp_ms = DEFAULT_LIMP_MS
@@ -93,6 +100,13 @@ class Fake:
         self.out = []
         self.cmds = 0
         self.errors = 0
+        self.joints = None
+        self.sim_at = time.monotonic()
+        if servo_model:
+            import step_analysis as sa
+            self.sa = sa
+            ps = sa.luwu_set() if servo_model == "luwu" else sa.feetech_set()
+            self.joints = [sa.Joint(ps, servo_scale) for _ in range(NUM_JOINTS)]
 
     def now_ms(self) -> float:
         return (time.monotonic() - self.last_cmd) * 1000.0
@@ -146,12 +160,31 @@ class Fake:
         self.hold_ms, self.limp_ms = hold, limp
         # Fake servos and a fake IMU, and it says so as the firmware's fakes do (coproc.md §3.2.1).
         self.send({"id": rid, "result": {"protocol": PROTOCOL, "firmware": "coproc_tool.py fake",
-                                         "bus": {"driver": "fake", "present": (1 << NUM_JOINTS) - 1},
+                                         "bus": self.bus(),
                                          "imu": {"driver": "fake", "state": "running", "ready": True}}})
+
+    def bus(self) -> dict:
+        bus = {"driver": "fake", "present": (1 << NUM_JOINTS) - 1}
+        if self.joints is not None:
+            # The control registers as a 0.18 board reads them back (coproc.md §6.5).
+            bus.update({"ctl_reads": self.seq, "ctl_replies": self.seq,
+                        "ctl_known": (1 << NUM_JOINTS) - 1, "torque_read": self.torque_mask(),
+                        "ctl_mismatch": 0, "kp_read": self.p(), "kd_read": 0,
+                        "limit_read": self.limit()})
+        return bus
+
+    def p(self) -> int:
+        return self.sa.kp_from_xl330(self.kp) if self.kp is not None else 32  # the EPROM's P
+
+    def limit(self) -> int:
+        return self.sa.torque_limit_from_pwm(self.pwm) if self.pwm is not None else 1000
+
+    def torque_mask(self) -> int:
+        return (1 << NUM_JOINTS) - 1 if self.torque else 0
 
     def stats(self, rid, p):
         # The same objects as hello's, no identity, and nothing changed (coproc.md §3.2).
-        self.send({"id": rid, "result": {"bus": {"driver": "fake", "present": (1 << NUM_JOINTS) - 1},
+        self.send({"id": rid, "result": {"bus": self.bus(),
                                          "imu": {"driver": "fake", "state": "running", "ready": True}}})
 
     def cmd(self, rid, p):
@@ -178,6 +211,7 @@ class Fake:
         if pwm is not None and not (isinstance(pwm, int) and not isinstance(pwm, bool) and pwm >= 0):
             return self.error(rid, -32602, "pwm must be a non-negative integer or null")
 
+        self.simulate()  # the joints up to the moment this cmd lands
         self.cmds += 1
         if self.cmds == 1:
             log(f"fake: first cmd: {json.dumps(p)}")
@@ -201,7 +235,12 @@ class Fake:
             self.mode = "following"
         elif self.mode == "following":
             self.mode = "holding"
-        if want and self.mode == "following":
+            if self.joints is not None:
+                self.targets = [j.q for j in self.joints]
+        if self.joints is not None and want and not self.torque and self.mode != "following":
+            # Torque coming on while holding: the goals are where the joints are (the core's rule).
+            self.targets = [j.q for j in self.joints]
+        if want and self.mode == "following" and self.joints is None:
             self.positions = list(self.targets)
         elif want and self.mode == "untouched":
             self.mode = "holding"
@@ -238,15 +277,33 @@ class Fake:
             self.watchdog = "hold"
             if self.mode == "following":
                 self.mode = "holding"  # positions stay where they are: holding them
+                if self.joints is not None:
+                    self.targets = [j.q for j in self.joints]
             log("fake: watchdog hold")
+
+    def simulate(self):
+        """The simulated joints up to now: following their targets while torque is on."""
+        now = time.monotonic()
+        if self.joints is None:
+            self.sim_at = now
+            return
+        dt = now - self.sim_at
+        on = bool(self.torque)
+        cap = self.limit() / 1000.0
+        used = 0.0
+        for i, j in enumerate(self.joints):
+            used = j.advance(dt, self.targets[i], self.p(), cap, 7.4, on)
+        self.sim_at += used
+        self.positions = [j.q for j in self.joints]
 
     def state(self):
         self.seq += 1
         n = self.seq
+        self.simulate()
         params = {
             "seq": n,
             "positions": self.positions,
-            "velocities": [0.0] * NUM_JOINTS,
+            "velocities": [j.dq for j in self.joints] if self.joints else [0.0] * NUM_JOINTS,
             "currents_ma": [40.0 if self.torque else 0.0] * NUM_JOINTS,
             # The gyro moves in its last digit: a frozen gyro is how a stopped sampler shows.
             "imu": {"gyro": [0.0, 0.0, (n % 8) * 1e-4], "gravity": [0.0, 0.0, -1.0], "quat": [1.0, 0.0, 0.0, 0.0]},
@@ -265,6 +322,9 @@ class Fake:
         if now >= self.next_slow:
             self.next_slow = now + 1.0
             params["slow"] = {"volts": 7.6, "temps_c": [30.0] * NUM_JOINTS}
+            if self.joints is not None:
+                params["slow"]["volts"] = 7.4
+                params["slow"]["torque_read"] = self.torque_mask()
             params["hw"] = [0] * NUM_JOINTS
         self.send({"method": "state", "params": params})
 
@@ -285,7 +345,7 @@ def run_fake(args, ready=None):
     print(path, flush=True)
     if ready:
         ready(path)
-    fake = Fake(args.rate)
+    fake = Fake(args.rate, getattr(args, "servo_model", None), getattr(args, "servo_scale", 1.0))
     fake.send({"method": "hello", "params": {"protocol": PROTOCOL}})
     buf = b""
     discarding = False
@@ -316,6 +376,7 @@ def run_fake(args, ready=None):
                     discarding = True
                     buf = b""
             now = time.monotonic()
+            fake.simulate()
             fake.tick()
             if now >= next_state:
                 fake.state()
@@ -1387,6 +1448,379 @@ def run_bench(args) -> int:
     return 1 if errors else 0
 
 
+# --------------------------------------------------------------------------------------------
+# step: one joint's step response, torque on, for the bench (README "Bringing up one servo" step 5)
+
+# Hard limits no flag lifts: the bench's free horn, a 0.05 rad step, a few kp.
+STEP_MAX_AMPLITUDE = 0.3     # rad
+STEP_MAX_WINDOW = 0.5        # rad around the start pose
+STEP_MAX_KP = 300            # robotd's XL330 units: P 11 on the firmware's mapping
+STEP_PWM_SOFT_MAX = 500      # above it only with --allow-pwm-above-500
+STEP_LIMP_MS = 500           # the board's own last resort, sent in hello (robotd's is 2000)
+STEP_CONFIRM = "torque on"   # what the operator types
+STEP_VOLTS = (6.0, 8.6)      # a 2S supply; outside it the run is refused
+STEP_MAX_TEMP_C = 60.0
+
+
+class StepAbort(Exception):
+    pass
+
+
+def step_plan(args) -> list[tuple[int, float]]:
+    """(kp, offset from the start pose) for every step, in order."""
+    amplitudes = [args.amplitude] + ([0.1, 0.2] if args.large_steps else [])
+    plan = []
+    for kp in args.kp:
+        for a in amplitudes:
+            plan += [(kp, a), (kp, 0.0), (kp, -a), (kp, 0.0)]
+    return plan
+
+
+def step_check_args(args) -> str | None:
+    """Why these arguments are refused, or None."""
+    if not 0 <= args.joint < NUM_JOINTS:
+        return f"--joint {args.joint} is not 0..{NUM_JOINTS - 1}"
+    if not args.kp or any(not 1 <= k <= STEP_MAX_KP for k in args.kp):
+        return f"every --kp must be 1..{STEP_MAX_KP}"
+    amplitudes = [args.amplitude] + ([0.1, 0.2] if args.large_steps else [])
+    if any(not 0 < a <= STEP_MAX_AMPLITUDE for a in amplitudes):
+        return f"step amplitudes must be in (0, {STEP_MAX_AMPLITUDE}] rad"
+    if not max(amplitudes) + 0.02 <= args.window <= STEP_MAX_WINDOW:
+        return (f"--window must cover the largest step plus 0.02 rad and be at most "
+                f"{STEP_MAX_WINDOW} rad")
+    if not 0 < args.pwm <= GOAL_PWM_MAX:
+        return f"--pwm must be 1..{GOAL_PWM_MAX}"
+    if args.pwm > STEP_PWM_SOFT_MAX and not args.allow_pwm_above_500:
+        return f"--pwm {args.pwm} is above {STEP_PWM_SOFT_MAX}: add --allow-pwm-above-500 to mean it"
+    if not 0.3 <= args.hold <= 5.0:
+        return "--hold must be 0.3..5 s"
+    return None
+
+
+def run_step(args) -> int:
+    """A scripted, guarded step response of one joint. Torque comes on only after every check
+    passed and the operator typed the confirmation; it goes off at the end, on any error, on
+    Ctrl-C or SIGTERM. If this process dies or the link drops, the board's watchdog turns torque
+    off STEP_LIMP_MS after the last cmd — the limp time this tool sends in hello."""
+    import signal
+
+    if not args.i_am_at_the_bench:
+        log("step: refused. This enables torque on a servo. Run it at the bench, horn free and "
+            "nothing attached, with the supply current-limited, and add --i-am-at-the-bench.")
+        return 2
+    why = step_check_args(args)
+    if why:
+        log(f"step: refused: {why}")
+        return 2
+    import step_analysis as sa
+    j = args.joint
+    plan = step_plan(args)
+    limit = sa.torque_limit_from_pwm(args.pwm)
+
+    def term(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, term)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, term)
+
+    h = Host(Link(args.port, args.baud))
+    time.sleep(0.2)
+    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
+                                 "watchdog_hold_ms": DEFAULT_HOLD_MS,
+                                 "watchdog_limp_ms": STEP_LIMP_MS})
+    a = h.answer(rid, timeout=1.5)
+    hello = (a or {}).get("result")
+    if not isinstance(hello, dict):
+        log(f"step: refused: no hello answer ({json.dumps(a) if a else 'none within 1.5 s'})")
+        return 1
+    firmware = str(hello.get("firmware", ""))
+    protocol = hello.get("protocol")
+    stats = counters_result(h, quiet=True) or {}
+    bus = stats.get("bus") or hello.get("bus") or {}
+    driver = bus.get("driver")
+    log(f"step: firmware {firmware!r}, protocol {protocol}, bus driver {driver!r}")
+    if not isinstance(protocol, int) or protocol < 5:
+        log("step: refused: this needs protocol 5 (firmware 0.18), which reads torque back from "
+            "the servo — flash 0.18 first")
+        return 1
+    if "feetech-ro" in firmware.split() or driver == "feetech read-only":
+        log("step: refused: a read-only build. Rebuild with --define COPROC_FEETECH_READ_ONLY=0 "
+            "(README step 5)")
+        return 1
+    if driver == "fake":
+        if not args.allow_fake:
+            log("step: refused: the bus is a fake (add --allow-fake for a dry run)")
+            return 1
+        log("step: DRY RUN against a fake bus")
+    elif driver != "feetech":
+        log(f"step: refused: bus driver {driver!r} is not the writable Feetech driver")
+        return 1
+    present = bus.get("present")
+    if not isinstance(present, int) or not present >> j & 1:
+        log(f"step: refused: joint {j} is not on the bus ({present_line(present)})")
+        return 1
+
+    # A state with `slow` (volts, temperatures, torque read back): up to 2.5 s.
+    got = h.state_after(time.monotonic() - 0.05,
+                        lambda s: "slow" in s and "torque_read" in (s.get("slow") or {}), timeout=2.5)
+    if got is None:
+        log("step: refused: no `slow` with `torque_read` within 2.5 s")
+        return 1
+    st = got[1]
+    slow = st["slow"]
+    volts, temp = slow.get("volts"), (slow.get("temps_c") or [0] * NUM_JOINTS)[j]
+    hw = (st.get("hw") or [0] * NUM_JOINTS)[j]
+    problems = []
+    if st.get("torque") is True or slow.get("torque_read", 0) >> j & 1:
+        problems.append("torque is already on (someone else is driving): stop it first")
+    if not isinstance(volts, (int, float)) or not STEP_VOLTS[0] <= volts <= STEP_VOLTS[1]:
+        problems.append(f"supply {volts} V is outside {STEP_VOLTS[0]}..{STEP_VOLTS[1]} V")
+    if temp >= STEP_MAX_TEMP_C:
+        problems.append(f"joint {j} is at {temp} °C")
+    if hw:
+        problems.append(f"joint {j} reports hardware error bits {hw:#04x}")
+    if problems:
+        for p in problems:
+            log(f"step: refused: {p}")
+        return 1
+    latest = h.latest()
+    start = float(latest["positions"][j])
+    pose = [float(x) for x in latest["positions"]]
+
+    print(f"step plan, joint {j} (servo {JOINT_IDS[j]}), start {start:+.4f} rad, supply {volts} V, "
+          f"{temp} °C:")
+    print(f"  kp {', '.join(str(k) for k in args.kp)} → P "
+          f"{', '.join(str(sa.kp_from_xl330(k)) for k in args.kp)}; pwm {args.pwm} → torque limit "
+          f"{limit / 10:.1f} %; D 0")
+    print(f"  {len(plan)} steps of {args.hold:g} s: offsets "
+          f"{sorted({round(o, 3) for _, o in plan})} rad; abort beyond ±{args.window} rad of the start, "
+          f"on a hold that moves more than {args.still} rad, on hw bits, {STEP_MAX_TEMP_C:g} °C, a "
+          f"watchdog step, or 0.25 s without a frame")
+    print(f"  torque off at the end, on any error and on Ctrl-C; if this process dies, the board "
+          f"goes limp {STEP_LIMP_MS} ms after the last cmd")
+    print(f"Horn free, nothing attached, supply current-limited? Type '{STEP_CONFIRM}' to start: ",
+          end="", flush=True)
+    try:
+        answer = sys.stdin.readline().strip()
+    except KeyboardInterrupt:
+        answer = ""
+    if answer != STEP_CONFIRM:
+        log("step: not confirmed; nothing was sent that moves")
+        return 1
+
+    segments = []
+    begun = time.monotonic()
+    state = {"torque_on": False, "holds": 0, "on_since": 0.0}
+
+    def check(s, phase):
+        if s is None:
+            raise StepAbort("no state at all")
+        if h.closed:
+            raise StepAbort("the link closed")
+        with h.cv:
+            last_t = h.states[-1][0] if h.states else 0.0
+        if time.monotonic() - last_t > 0.25:
+            raise StepAbort("no frame for 0.25 s")
+        q = float(s["positions"][j])
+        if abs(q - start) > args.window:
+            raise StepAbort(f"joint at {q:+.4f} rad, beyond ±{args.window} of the start ({phase})")
+        wd = s.get("watchdog")
+        state["holds"] = state["holds"] + 1 if state["torque_on"] and wd == "hold" else 0
+        if state["torque_on"] and (wd == "limp" or state["holds"] >= 3):
+            raise StepAbort(f"board watchdog {wd} ({phase}): cmds are not reaching it")
+        hwj = (s.get("hw") or [0] * NUM_JOINTS)[j]
+        if hwj:
+            raise StepAbort(f"hardware error bits {hwj:#04x} ({phase})")
+        sl = s.get("slow") or {}
+        if sl.get("temps_c") and sl["temps_c"][j] >= STEP_MAX_TEMP_C:
+            raise StepAbort(f"{sl['temps_c'][j]} °C ({phase})")
+        # A frame that left before torque on reached the board still says off: judge only those
+        # received 0.1 s after the first torque-on cmd.
+        if state["torque_on"] and last_t > state["on_since"] + 0.1 and s.get("torque") is False:
+            raise StepAbort(f"the board reports torque off ({phase})")
+        return q
+
+    def stream(seconds, targets, torque, kp=None, pwm=None, phase=""):
+        """cmds every 20 ms for `seconds`, checking every frame; returns the first cmd's id."""
+        first = None
+        end = time.monotonic() + seconds
+        nxt = time.monotonic()
+        while time.monotonic() < end:
+            rid, _ = h.cmd(targets=targets, kp=kp, torque=torque, pwm=pwm)
+            first = first or rid
+            kp = pwm = None  # sent once; null after is "leave it"
+            check(h.latest(), phase)
+            nxt += 0.02
+            time.sleep(max(0.0, nxt - time.monotonic()))
+        return first
+
+    def readback(want_p, targets, torque, phase, timeout=3.0):
+        """Hold while the board reads the servo back until Kp, Kd 0 and the torque limit are what
+        was sent."""
+        end = time.monotonic() + timeout
+        seen = None
+        while time.monotonic() < end:
+            stream(0.4, targets, torque, phase=phase)
+            b = (counters_result(h, quiet=True) or {}).get("bus") or {}
+            seen = {k: b.get(k) for k in ("kp_read", "kd_read", "limit_read", "ctl_mismatch")}
+            if (b.get("kp_read") == want_p and b.get("kd_read") == 0
+                    and b.get("limit_read") == limit and not b.get("ctl_mismatch")):
+                return b
+        raise StepAbort(f"the servo does not hold P {want_p}, D 0, limit {limit}: read back {seen}")
+
+    def torque_read(timeout):
+        """Wait for a `slow` that says what the servo holds; its bit for the joint, or None."""
+        got = h.state_after(time.monotonic(), lambda s: "torque_read" in (s.get("slow") or {}),
+                            timeout=timeout)
+        return None if got is None else bool(got[1]["slow"]["torque_read"] >> j & 1)
+
+    result_code = 0
+    abort_reason = None
+    meta_readback = {}
+    try:
+        # 1. Gain and cap, torque still off: nothing moves, and they are read back first.
+        p0 = sa.kp_from_xl330(args.kp[0])
+        stream(0.5, pose, False, kp=args.kp[0], pwm=args.pwm, phase="gain, torque off")
+        meta_readback[args.kp[0]] = readback(p0, pose, False, "gain, torque off")
+        # 2. Torque on, holding where it is.
+        latest = h.latest()
+        pose = [float(x) for x in latest["positions"]]
+        hold_at = pose[j]
+        state["torque_on"] = True
+        state["on_since"] = time.monotonic()
+        print(f"step: torque on at {hold_at:+.4f} rad", flush=True)
+        stream(0.2, pose, True, phase="torque on")
+        on = None
+        t_end = time.monotonic() + 2.5
+        while on is not True and time.monotonic() < t_end:
+            stream(0.2, pose, True, phase="torque on")
+            on = torque_read(0.3)
+        if on is not True:
+            raise StepAbort("the servo does not read torque on")
+        q = check(h.latest(), "hold")
+        if abs(q - hold_at) > args.still:
+            raise StepAbort(f"moved {q - hold_at:+.4f} rad when torque came on")
+        stream(1.0, pose, True, phase="hold")
+        q = check(h.latest(), "hold")
+        if abs(q - hold_at) > args.still:
+            raise StepAbort(f"moved {q - hold_at:+.4f} rad while holding")
+        # 3. The steps.
+        current_kp = args.kp[0]
+        held = hold_at
+        for kp, offset in plan:
+            if kp != current_kp:
+                stream(0.1, [*pose[:j], held, *pose[j + 1:]], True, kp=kp, phase=f"kp {kp}")
+                meta_readback[kp] = readback(sa.kp_from_xl330(kp), [*pose[:j], held, *pose[j + 1:]],
+                                             True, f"kp {kp}")
+                current_kp = kp
+            target = hold_at + offset
+            targets = [*pose[:j], target, *pose[j + 1:]]
+            sent_at = time.monotonic()
+            print(f"step: kp {kp} (P {sa.kp_from_xl330(kp)}) → {target:+.4f} rad", flush=True)
+            rid = stream(args.hold, targets, True, phase=f"kp {kp} step to {target:+.4f}")
+            segments.append({"kp": kp, "p": sa.kp_from_xl330(kp), "pwm": args.pwm, "limit": limit,
+                             "from": held, "target": target, "cmd_id": rid, "sent_at": sent_at,
+                             "hold": args.hold})
+            held = target
+    except StepAbort as e:
+        abort_reason = str(e)
+        log(f"step: ABORT: {e}")
+        result_code = 1
+    except KeyboardInterrupt:
+        abort_reason = "interrupted"
+        log("step: interrupted")
+        result_code = 130
+    except Exception as e:  # anything: torque off first, then the traceback
+        abort_reason = f"{type(e).__name__}: {e}"
+        log(f"step: ERROR: {abort_reason}")
+        result_code = 1
+    finally:
+        # A second Ctrl-C must not cut the torque-off short.
+        for sig in (signal.SIGINT, signal.SIGTERM) + ((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ()):
+            signal.signal(sig, signal.SIG_IGN)
+        off = False
+        try:
+            here = h.latest() or {}
+            hold_pose = [float(x) for x in here.get("positions", pose)]
+            # Off, as the board says (`torque`) and as the servo reads back (`slow.torque_read`,
+            # which only a `slow` frame carries): both from frames received after the first off.
+            sent_off = time.monotonic()
+            deadline = sent_off + 3.0
+            while time.monotonic() < deadline:
+                h.cmd(targets=hold_pose, torque=False)
+                with h.cv:
+                    after = [s for t, s in h.states if t > sent_off + 0.05 and isinstance(s, dict)]
+                said_off = any(s.get("torque") is False for s in after)
+                read_off = any("torque_read" in (s.get("slow") or {})
+                               and not s["slow"]["torque_read"] >> j & 1 for s in after)
+                if said_off and read_off:
+                    off = True
+                    break
+                time.sleep(0.05)
+        except Exception as e:  # the link is gone: the board's watchdog is what is left
+            log(f"step: could not send torque off ({type(e).__name__}: {e})")
+        if off:
+            print("step: torque off, read back from the servo", flush=True)
+        else:
+            log(f"step: WARNING torque off NOT confirmed by the servo. This tool has stopped sending "
+                f"cmds: the board's watchdog turns torque off {STEP_LIMP_MS} ms after the last one. "
+                "Cut the servo supply if the horn is still stiff.")
+            result_code = result_code or 1
+
+    # The recording.
+    with h.cv:
+        states = [(t, s) for t, s in h.states if t >= begun]
+    frames = []
+    last_volts = None
+    for t, s in states:
+        if not isinstance(s, dict) or "positions" not in s:
+            continue
+        sl = s.get("slow") or {}
+        ages = s.get("age_us") or {}
+        if "volts" in sl:
+            last_volts = sl["volts"]
+        frames.append({
+            "t": t, "seq": s.get("seq"), "applied": s.get("applied"),
+            "age_servo": ages.get("servo"), "age_cmd": ages.get("cmd"),
+            "pos": s["positions"][j], "vel": s["velocities"][j],
+            "cur": (s.get("currents_ma") or [None] * NUM_JOINTS)[j],
+            "torque": s.get("torque"), "watchdog": s.get("watchdog"),
+            "volts": sl.get("volts"), "temp": (sl.get("temps_c") or [None] * NUM_JOINTS)[j],
+            "torque_read": (sl["torque_read"] >> j & 1) if "torque_read" in sl else None,
+        })
+    rec = {"format": "microduck-step/1",
+           "meta": {"joint": j, "servo_id": JOINT_IDS[j], "firmware": firmware, "protocol": protocol,
+                    "bus_driver": driver, "start": start, "volts": volts, "volts_last": last_volts,
+                    "temp_c": temp, "kp": args.kp, "p": [sa.kp_from_xl330(k) for k in args.kp],
+                    "pwm": args.pwm, "torque_limit": limit, "readback": meta_readback,
+                    "hold": args.hold, "window": args.window, "watchdog_limp_ms": STEP_LIMP_MS,
+                    "started": time.strftime("%Y-%m-%d %H:%M:%S"), "abort": abort_reason,
+                    "torque_off_confirmed": off, "host_clock": "time.monotonic"},
+           "segments": segments, "frames": frames}
+    out = args.out or time.strftime("step-%Y%m%d-%H%M%S")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "run.json"), "w") as f:
+        json.dump(rec, f)
+    with open(os.path.join(out, "frames.csv"), "w") as f:
+        cols = list(frames[0].keys()) if frames else []
+        f.write(",".join(cols) + "\n")
+        for fr in frames:
+            f.write(",".join("" if fr[c] is None else str(fr[c]) for c in cols) + "\n")
+    print(f"step: {len(frames)} frames, {len(segments)} steps → {out}/run.json, frames.csv", flush=True)
+    if segments and not args.no_analysis:
+        try:
+            result = sa.analyse(rec)
+            text = sa.report(rec, result)
+            with open(os.path.join(out, "report.txt"), "w") as f:
+                f.write(text + "\n")
+            print(text)
+            if sa.plot(rec, result, os.path.join(out, "steps.png")):
+                print(f"plot: {out}/steps.png")
+        except Exception as e:
+            log(f"step: the analysis failed ({type(e).__name__}: {e}); the recording is kept")
+    return result_code
+
+
 def finish(ok: Report, h: Host) -> int:
     if h.hellos:
         print(f"NOTE heard {len(h.hellos)} unprompted hello(s) during the run: the co-processor started or restarted")
@@ -1402,6 +1836,11 @@ def main() -> int:
     f = sub.add_parser("fake", help="a fake co-processor on a pty; prints the pty's path")
     f.add_argument("--link", help="also make this path a symlink to the pty")
     f.add_argument("--rate", type=float, default=50.0, help="state frames a second (default 50)")
+    f.add_argument("--servo-model", choices=("feetech", "luwu"),
+                   help="every joint a simulated HD-1910 on a free horn (step_analysis.py's BAM M6 "
+                        "with that parameter set), for dry-running `step`")
+    f.add_argument("--servo-scale", type=float, default=1.0,
+                   help="with --servo-model: the servo's gain relative to the set's (0.5: as kp/256)")
     c = sub.add_parser("check", help="check a co-processor against the protocol")
     c.add_argument("--port", help="the co-processor's serial port; omitted, a fake is started and checked")
     c.add_argument("--baud", type=int, default=1_000_000, help="serial speed (USB CDC ignores it)")
@@ -1450,8 +1889,35 @@ def main() -> int:
     b.add_argument("--seconds", type=float, default=30.0)
     b.add_argument("--burst", type=int, default=5, help="as for stress")
     b.add_argument("--json", action="store_true", help="the row as one JSON object")
+    sp = sub.add_parser("step", help="TORQUE ON: one joint's step response at a few kp, recorded "
+                                     "and analysed (README step 5; needs --i-am-at-the-bench)")
+    sp.add_argument("--port", required=True)
+    sp.add_argument("--baud", type=int, default=1_000_000)
+    sp.add_argument("--joint", type=int, required=True, help="index in JOINT_NAMES order (0..14)")
+    sp.add_argument("--i-am-at-the-bench", action="store_true",
+                    help="required: you are at the servo, horn free, supply current-limited")
+    sp.add_argument("--kp", type=int, nargs="+", default=[50, 100, 200],
+                    help=f"robotd's XL330-unit gains to step at, each 1..{STEP_MAX_KP} (default 50 100 200)")
+    sp.add_argument("--pwm", type=int, default=300,
+                    help=f"duty cap out of 885 (default 300: torque limit 33.9 %%); above "
+                         f"{STEP_PWM_SOFT_MAX} only with --allow-pwm-above-500")
+    sp.add_argument("--allow-pwm-above-500", action="store_true")
+    sp.add_argument("--amplitude", type=float, default=0.05,
+                    help=f"rad of the small steps (default 0.05; at most {STEP_MAX_AMPLITUDE})")
+    sp.add_argument("--large-steps", action="store_true", help="also steps of 0.1 and 0.2 rad")
+    sp.add_argument("--window", type=float, default=0.35,
+                    help=f"abort beyond this many rad of the start pose (at most {STEP_MAX_WINDOW})")
+    sp.add_argument("--still", type=float, default=0.03,
+                    help="abort if torque on or the hold moves the joint more than this, rad")
+    sp.add_argument("--hold", type=float, default=1.0, help="seconds per step (0.3..5)")
+    sp.add_argument("--out", help="directory for run.json, frames.csv, report.txt (default step-DATE)")
+    sp.add_argument("--no-analysis", action="store_true", help="record only")
+    sp.add_argument("--allow-fake", action="store_true",
+                    help="dry run against a fake bus (`fake --servo-model`)")
     args = ap.parse_args()
 
+    if args.mode == "step":
+        return run_step(args)
     if args.mode == "bench":
         return run_bench(args)
     if args.mode == "stats":

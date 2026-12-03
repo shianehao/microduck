@@ -98,6 +98,20 @@ constexpr uint8_t FB_TEMPERATURE = 7;
 constexpr uint8_t FB_STATUS = 9;
 constexpr uint8_t FB_CURRENT = 13;
 
+// The control block read back (firmware 0.18, coproc.md §6.5): torque enable 40 through the running
+// gains 50..52, one servo per transaction, round-robin, so the board reports what the servos hold —
+// torque, torque limit, gains — and not only what it last sent. Not contiguous with the feedback
+// block (41..55 lie between), and widening the every-10-ms sync read to 40..70 would add 16 bytes
+// a servo to it (2.4 ms on fifteen servos), so it is a separate, slow, small read.
+constexpr uint8_t CONTROL_ADDR = REG_TORQUE_ENABLE;
+constexpr uint8_t CONTROL_LEN = 13;  // 40..52
+constexpr uint8_t CTL_TORQUE = 0;         // 40
+constexpr uint8_t CTL_GOAL = 2;           // 42, 2 B
+constexpr uint8_t CTL_TORQUE_LIMIT = 8;   // 48, 2 B
+constexpr uint8_t CTL_KP = 10;            // 50
+constexpr uint8_t CTL_KD = 11;            // 51
+constexpr uint8_t CTL_KI = 12;            // 52
+
 // Register 65 and a status packet's ERR byte, set = fault. Bits 0-3 [proto] 161-166, [regs] 168;
 // bit 5 [web] 46 and [arch] 158 (from the 2026-08 STS memory table).
 constexpr uint8_t STATUS_VOLTAGE = 1u << 0;

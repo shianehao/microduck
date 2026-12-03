@@ -585,6 +585,7 @@ void Coproc::streamState(uint32_t now) {
   }
   uint32_t imuUs = clock_.nowUs();
   SlowSample ss;
+  ss.hasTorqueRead = false;
   bool haveSlow = false;
   if (since(now, nextSlowMs_) >= 0) {
     nextSlowMs_ = now + cfg_.slowIntervalMs;
@@ -632,6 +633,9 @@ void Coproc::streamState(uint32_t now) {
     slow["volts"] = ss.volts;
     JsonArray temps = slow["temps_c"].to<JsonArray>();
     for (size_t i = 0; i < NUM_JOINTS; ++i) temps.add(ss.temps_c[i]);
+    // Since 0.18 (protocol 5): torque as the servos hold it, read back, a bit per joint; absent
+    // while it is not known for every present joint.
+    if (ss.hasTorqueRead) slow["torque_read"] = ss.torqueRead;
     if (ss.hasHw) {
       JsonArray hw = p["hw"].to<JsonArray>();
       for (size_t i = 0; i < NUM_JOINTS; ++i) hw.add(ss.hw[i]);
@@ -835,6 +839,20 @@ void Coproc::writeCounters(JsonText& t, bool full) {
         t.u32("uart_overrun", bs.uartOverrun);
         t.u32("uart_framing", bs.uartFraming);
         t.u32("uart_break", bs.uartBreak);
+      }
+    }
+    // Since 0.18, the control registers read back from the servos (coproc.md §6.5): torque, the
+    // running Kp and the torque limit as they hold them, a joint at a time.
+    if (bs.readback) {
+      t.u32("ctl_reads", bs.ctlReads);
+      t.u32("ctl_replies", bs.ctlReplies);
+      t.u32("ctl_known", bs.ctlKnown);
+      t.u32("torque_read", bs.torqueRead);
+      t.u32("ctl_mismatch", bs.ctlMismatch);
+      if (bs.hasCtlValues) {
+        t.u32("kp_read", bs.kpRead);
+        t.u32("kd_read", bs.kdRead);
+        t.u32("limit_read", bs.limitRead);
       }
     }
     t.end();

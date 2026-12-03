@@ -844,3 +844,187 @@ TEST(feetech_under_the_core_frames_carry_the_servos_age) {
   std::printf("    servo age at emission: %u..%u µs\n", unsigned(lo), unsigned(hi));
   CHECK(hi <= 12000);
 }
+
+// --- The control block read back (0.18) ------------------------------------------------------------
+
+// One servo's 40..52 per read, round-robin: after a sweep every joint's torque, Kp, Kd and torque
+// limit are what the servos hold. The control reads cost the feedback reads nothing: every one of
+// those still answered, no collision, no feedback timeout.
+TEST(feetech_the_control_block_is_read_back_round_robin) {
+  BusRig r;
+  float g[NUM_JOINTS] = {};
+  r.bus->setGain(200);
+  r.bus->setPwmLimit(300);
+  r.bus->writeGoals(g);
+  r.bus->setTorque(true);
+  coproc::SlowSample ss;
+  ss.hasTorqueRead = true;
+  r.run(20000);
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(!ss.hasTorqueRead);  // nothing read back yet
+  r.run(1600000);            // fifteen servos at one a 100 ms, and some
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(ss.hasTorqueRead);
+  CHECK_EQ(int(ss.torqueRead), 0x7FFF);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK(s.readback);
+  CHECK(s.ctlReads >= 15 && s.ctlReads <= 17);
+  CHECK(s.ctlReplies + 1 >= s.ctlReads);
+  CHECK_EQ(int(s.ctlKnown), 0x7FFF);
+  CHECK_EQ(int(s.torqueRead), 0x7FFF);
+  CHECK_EQ(int(s.ctlMismatch), 0);
+  CHECK(s.hasCtlValues);
+  CHECK_EQ(int(s.kpRead), 7);
+  CHECK_EQ(int(s.kdRead), 0);
+  CHECK_EQ(int(s.limitRead), int(ft::torqueLimitFromPwm(300)));
+  // The feedback reads as before: all answered, the diagnosis's timing theirs alone.
+  CHECK(s.cycles > 150);
+  CHECK_EQ(s.replies, 15 * s.cycles);
+  CHECK_EQ(s.timeouts, uint32_t(0));
+  CHECK_EQ(s.badFrames, uint32_t(0));
+  uint32_t hist = 0;
+  for (uint32_t h : s.firstHist) hist += h;
+  CHECK_EQ(hist, s.cycles);
+  CHECK_EQ(r.line.collisions, uint32_t(0));
+  CHECK_EQ(r.line.epromWrites(), uint32_t(0));
+}
+
+// What the servo holds, not what was sent: a servo that dropped torque by itself (a protection) is
+// reported off and as a mismatch; so is one whose gain is not the one written.
+TEST(feetech_readback_reports_a_servo_that_does_not_hold_what_was_sent) {
+  BusRig r;
+  float g[NUM_JOINTS] = {};
+  r.bus->setGain(200);
+  r.bus->writeGoals(g);
+  r.bus->setTorque(true);
+  r.run(1600000);
+  r.line.byId(33)->mem[ft::REG_TORQUE_ENABLE] = 0;  // joint 8
+  r.line.byId(12)->mem[ft::REG_KP] = 32;            // joint 12, the EPROM's value
+  r.run(1600000);
+  coproc::SlowSample ss;
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(ss.hasTorqueRead);
+  CHECK_EQ(int(ss.torqueRead), 0x7FFF & ~(1 << 8));
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK_EQ(int(s.ctlMismatch), (1 << 8) | (1 << 12));
+}
+
+// A control write makes every reading from before it stale: torque_read disappears the moment the
+// write goes out and comes back once each servo has been read again — never a mask that mixes
+// before and after.
+TEST(feetech_readback_is_forgotten_when_a_control_write_goes_out) {
+  coproc::FeetechOptions o;
+  o.present = 1u << 12;  // the one-servo bench: joint 12, ID 12
+  BusRig r(o);
+  float g[NUM_JOINTS] = {};
+  r.bus->writeGoals(g);
+  r.bus->setTorque(true);
+  r.run(250000);
+  coproc::SlowSample ss;
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(ss.hasTorqueRead);
+  CHECK_EQ(int(ss.torqueRead), 1 << 12);
+  CHECK(r.bus->setTorque(false) == BusStatus::Ok);
+  r.run(3000);  // sent
+  CHECK(!r.line.byId(12)->torque());
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(!ss.hasTorqueRead);
+  r.run(250000);
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(ss.hasTorqueRead);
+  CHECK_EQ(int(ss.torqueRead), 0);
+  // A gain write likewise.
+  CHECK(r.bus->setGain(100) == BusStatus::Ok);
+  r.run(3000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK(!s.hasCtlValues);
+  r.run(250000);
+  r.bus->stats(s);
+  CHECK(s.hasCtlValues);
+  CHECK_EQ(int(s.kpRead), int(ft::kpFromXl330(100)));
+  CHECK_EQ(int(s.ctlMismatch), 0);
+}
+
+// A servo that does not answer its control read costs the feedback nothing: its absence is
+// ctl_reads − ctl_replies, not a `timeout`; a rebooting servo is skipped and forgotten.
+TEST(feetech_readback_of_a_silent_servo_is_not_a_timeout) {
+  coproc::FeetechOptions o;
+  o.present = 1u << 12;
+  BusRig r(o);
+  r.run(250000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK(s.ctlReads >= 2);
+  CHECK_EQ(int(s.ctlKnown), 1 << 12);
+  CHECK_EQ(int(s.torqueRead), 0);  // never enabled: the servo's power-up state
+  r.line.byId(12)->missing = true;
+  r.run(25000);
+  r.bus->stats(s);
+  uint32_t timeouts = s.timeouts, cycles = s.cycles;
+  CHECK(timeouts > 0);  // the feedback reads miss it, as they should
+  uint32_t reads = s.ctlReads, replies = s.ctlReplies;
+  r.run(300000);
+  r.bus->stats(s);
+  CHECK(s.ctlReads > reads);
+  CHECK_EQ(s.ctlReplies, replies);
+  // Timeouts are the feedback reads' only: one a read, none from the control reads.
+  CHECK_EQ(s.timeouts - timeouts, s.cycles - cycles);
+  r.line.byId(12)->missing = false;
+  CHECK(r.bus->reboot(12) == BusStatus::Ok);
+  r.run(20000);
+  r.bus->stats(s);
+  CHECK_EQ(int(s.ctlKnown), 0);  // its RAM is the EPROM's now
+  CHECK_EQ(r.line.collisions, uint32_t(0));
+}
+
+// 0 turns it off: the line carries the feedback reads and the writes only, as before 0.18.
+TEST(feetech_readback_can_be_turned_off) {
+  coproc::FeetechOptions o;
+  o.controlPeriodUs = 0;
+  BusRig r(o);
+  r.run(1000000);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK_EQ(s.ctlReads, uint32_t(0));
+  coproc::SlowSample ss;
+  CHECK(r.bus->readSlow(ss) == BusStatus::Ok);
+  CHECK(!ss.hasTorqueRead);
+  for (const auto& p : r.line.packets) CHECK_EQ(int(p[5]), int(ft::FEEDBACK_ADDR));
+}
+
+// Under the core: `slow.torque_read` follows what the servos hold, and the read-only build reads
+// back too (it only reads).
+TEST(feetech_under_the_core_slow_carries_torque_as_read_back) {
+  coproc::FeetechOptions o;
+  o.present = 1u << 12;
+  CoreRig r(o);
+  r.advance(1200);
+  r.link.lines.clear();
+  r.send(cmdWith(1, 0.0f, "true", "50", "300"));
+  for (int i = 2; i < 120; ++i) {
+    r.advance(20);
+    r.send(cmdWith(static_cast<uint64_t>(i), 0.0f, "true", "50", "300"));
+  }
+  bool sawOn = false;
+  for (auto& d : r.states()) {
+    if (d["params"]["slow"].isNull() || d["params"]["slow"]["torque_read"].isNull()) continue;
+    if (d["params"]["slow"]["torque_read"].as<int>() == (1 << 12)) sawOn = true;
+  }
+  CHECK(sawOn);
+  CHECK(r.line.byId(12)->torque());
+  CHECK_EQ(int(r.line.byId(12)->mem[ft::REG_KP]), 2);
+  CHECK_EQ(r.line.byId(12)->torqueLimit(), uint16_t(339));
+  r.send("{\"id\":500,\"method\":\"stats\"}");
+  r.advance(20);
+  auto a = r.answers();
+  CHECK(!a.empty());
+  auto bus = a.back()["result"]["bus"];
+  CHECK_EQ(bus["kp_read"].as<int>(), 2);
+  CHECK_EQ(bus["kd_read"].as<int>(), 0);
+  CHECK_EQ(bus["limit_read"].as<int>(), 339);
+  CHECK_EQ(bus["torque_read"].as<int>(), 1 << 12);
+  CHECK_EQ(bus["ctl_mismatch"].as<int>(), 0);
+}

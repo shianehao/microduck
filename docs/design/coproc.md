@@ -102,12 +102,12 @@ Sent once on every new link, before anything else — and only then: the host ne
 refresh what the answer reports (§3.2.1).
 
 ```json
-{"id":1,"method":"hello","params":{"protocol":4,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+{"id":1,"method":"hello","params":{"protocol":5,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
 ```
 
 | param | type | meaning |
 |---|---|---|
-| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 4) |
+| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 5) |
 | `joints` | integer | how many joints every array carries (15) |
 | `watchdog_hold_ms` | integer | §5: hold after this long without a `cmd` |
 | `watchdog_limp_ms` | integer | §5: torque off after this long without a `cmd` |
@@ -185,7 +185,7 @@ them except to log.
 #### 3.2.1 `hello` result
 
 ```json
-{"id":1,"result":{"protocol":4}}
+{"id":1,"result":{"protocol":5}}
 ```
 
 | member | type | meaning |
@@ -227,7 +227,12 @@ driver adds its diagnosis of lost answers, whose meaning §6.5 owns: `bad_echo`,
 `first_us_max`, `first_us_hist` (six counts), `done_us_min`, `done_us_max`; and from the board's
 port `rx_bytes` and `rx_overflow`, then, when the port counts in hardware, `uart_rx_bytes`,
 `uart_overrun`, `uart_framing` and `uart_break` (a port that cannot count sends none of its members
-rather than zeros). Since firmware 0.7 a build
+rather than zeros). Since firmware 0.18 the Feetech driver adds what it reads back of the servos'
+control registers (§6.5): `ctl_reads` and `ctl_replies` (the read-back transactions and their
+answers), `ctl_known` and `torque_read` (a bit per joint: read back since the last control write,
+and holding torque on), `ctl_mismatch` (a bit per joint whose Kp, Kd, Ki, torque limit or torque
+differs from what the driver last sent), and, once one joint is known, `kp_read`, `kd_read` and
+`limit_read` — that first known joint's register 50, 51 and 48 as it holds them. Since firmware 0.7 a build
 with the BMI270 driver adds `imu` (§6.6): `driver`, `state` (`running`, `failed`, or the start-up
 step it is on), `last_error` (why the last start-up failed or running stopped), `ready`,
 `ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
@@ -282,7 +287,9 @@ then measures only its own part of §4's ages. A host on 2 ignores `age_us`. A p
 differs is **logged and served**, not refused: the frames are named JSON, so a field that really
 changed fails to parse on its own and says which. Protocol 4 (firmware 0.16) added the `stats`
 request and `bus.present`; a co-processor on 3 answers `stats` with `-32601` and sends no `present`,
-and a host on 3 never sends `stats` and ignores `present`.
+and a host on 3 never sends `stats` and ignores `present`. Protocol 5 (firmware 0.18) added
+`slow.torque_read` (§3.3.1) and the `bus` read-back members above; a co-processor on 4 sends
+neither, which the host reads as unknown, and a host on 4 ignores both.
 
 #### 3.2.2 error
 
@@ -352,6 +359,7 @@ and IMU together — so positions and orientation describe the same moment.
 | `torque` | bool or `null` | no | whether torque is on, as the co-processor last got it onto the bus. `null` is unknown — its boot state (§6.1) and after a servo `reboot`; absent (a protocol 1 co-processor) reads as unknown. Once `applied` reaches the `cmd` that set a torque, a reported torque that disagrees is logged once, and again when they agree |
 | `slow.volts` | number, V | no | supply voltage — the robot's only battery measurement |
 | `slow.temps_c` | 15 × number, °C | with `slow` | per-joint case temperature |
+| `slow.torque_read` | integer, a bit per joint | no | torque enable (register 40) **as the servos hold it**, read back (§6.5; protocol 5, firmware 0.18): bit *j* set is joint *j* holding torque. Sent only when every present joint has been read back since the last control write — absent is unknown, not off. The host keeps it (`CoprocIo::read_back_torque`) and logs once when two `slow`s running disagree with `torque` for the present joints, and again when they agree |
 | `hw` | 15 × integer | no | latched hardware error bits per joint, in the XL330's `Hardware Error Status` layout where a bit has a meaning there |
 | `age_us.servo` | integer, µs | no | how old the **oldest** present servo reading in this frame is as the line goes to the link: from its sampling instant (§4) to emission, on the board's clock |
 | `age_us.imu` | integer, µs | no | the same for the IMU sample the orientation was last updated with. Absent while the IMU has no sample (starting, restarting, failed: `imu_ready` false) |
@@ -378,7 +386,7 @@ is 0 µs old when taken, so their ages are the core's time to emission.
 #### 3.3.2 `hello` notification
 
 ```json
-{"method":"hello","params":{"protocol":4}}
+{"method":"hello","params":{"protocol":5}}
 ```
 
 Sent unprompted when the co-processor starts — reset, brown-out, plugged in. It has lost the
@@ -403,8 +411,8 @@ same — it logs — so a firmware may add its own without a host change.
 ### 3.5 A session
 
 ```text
-host → {"id":1,"method":"hello","params":{"protocol":4,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
-mcu  ← {"id":1,"result":{"protocol":4}}
+host → {"id":1,"method":"hello","params":{"protocol":5,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+mcu  ← {"id":1,"result":{"protocol":5}}
 mcu  ← {"method":"state","params":{"seq":1, …,"imu_ready":false,"watchdog":"ok"}}
 host → {"id":2,"method":"cmd","params":{"kp":120,"torque":null,"pwm":null}}          set_gain
 host → {"id":3,"method":"cmd","params":{"kp":120,"torque":true,"pwm":null}}          set_torque
@@ -685,7 +693,8 @@ The first firmware had to choose in places the list above leaves open. These are
   `firmware`, and degrades the same way, to `{}` at the last. `MAX_OUT_LINE` is 3072 since 0.11
   (2048 before): the bus diagnosis (§6.5) takes the full answer to about 2.05 KB with every counter
   at its widest, about 1.5 KB on a bench; the CPU meter's `cpu` (0.13, §6.7) to about 2.4 KB at its
-  widest, and 0.17's three `link` members to about 2.6 KB. `cpu` goes with `bus` and `imu` when the
+  widest, and 0.17's three `link` members to about 2.6 KB; 0.18's control read-back (§6.5) to
+about 2.8 KB, so `MAX_OUT_LINE` is 3584 since 0.18 (the sketch's USB queue is 4 KB). `cpu` goes with `bus` and `imu` when the
   answer degrades. robotd reads lines up to 8 KB. Through 0.16 these answers were built as a JSON
   document in the arena (3.7 KB of the host's 64-bit build at their widest); since 0.17 they are
   written straight into the line (below) and take no arena.
@@ -1034,6 +1043,27 @@ and anything the core re-sent meanwhile was lost on it, so when it answers again
 re-applies, to that servo, the gain and torque limit last set, and torque (a goal first) only if
 the core asked for torque since the reboot: the core's latch decides torque, not the driver.
 
+**Reading the control registers back** (firmware 0.18, protocol 5). `state.torque` is the core's
+record of what it sent, and a servo that missed a write (a broadcast sync write has no answer), was
+rebooted or browned out holds something else. So the driver also reads registers 40..52 (torque
+enable 40, goal 42, torque limit 48, P/D/I 50..52, 13 bytes) back, **one servo per transaction,
+round-robin, one every 100 ms** (`controlPeriodUs`): fifteen servos in 1.5 s, one servo in 0.1 s.
+It is a sync read of its own because 40..52 is not contiguous with 56..70; widening the feedback
+read to 40..70 would add 16 bytes to every answer, about +2.4 ms a read on fifteen servos. A
+read-back starts only when the line is idle, nothing is queued and the next feedback read is at
+least 2 ms away (`controlGuardUs`), and its answer (about 0.4 ms with the request) does not count
+in `cycles`, `replies`, `timeouts` or the answer timing, nor take a paced read's token; a servo
+that does not answer is simply not read back. A control write — torque, gains, torque limit, not
+goals — sent on the wire forgets every joint's read-back, and a reboot that joint's, so what is
+reported is never older than the last change. `slow.torque_read` (§3.3.1) is sent only when every
+present joint is known again; `bus` carries the counts, the mismatch mask and the first known
+joint's Kp, Kd and limit (§3.2.1). Nothing in the firmware acts on a mismatch: it is reported, and
+the next `cmd` that changes a setting writes it again. The bench's step-response tool
+(`coproc_tool.py step`, `coproc-firmware/README.md` step 5) refuses to start until the gain and
+limit read back as sent and the servo reads torque off, and confirms torque off at the end from
+`torque_read`. Host-tested on `sim_feetech` (whose register 40 reads 1 while torque is on);
+**whether an HD-1910's register 40 reads 1 under torque, and 0 after torque off, is unverified**.
+
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
 but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, the others reading
@@ -1042,7 +1072,9 @@ but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, 
 **Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
 between the board's UART and the bus and whether it echoes; the speed and current units; the
 direction table; whether a missing servo in a sync read delays the ones after it; whether the board's
-own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit; the gain scale.
+own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit; the gain scale
+(kp/128 as derived or half of it) and which BAM parameter set fits, which step 5's `coproc_tool.py
+step` and `tools/step_analysis.py` answer; whether register 40 reads back as the simulator's does.
 
 ### 6.6 The BMI270 and the fusion
 
@@ -1249,6 +1281,8 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −
   IMU|` p99 0.25–0.43 ms). On a robot it is also to be
   taken walking, with fifteen servos and the loop's real load.
-- The firmware's `torque` is its record of what the bus last accepted, not a value read back from
-  the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the
-  56..70 block it reads.
+- The firmware's `torque` is its record of what the bus last accepted; since firmware 0.18 the
+  HD-1910 driver reads torque enable (40), the torque limit and the running gains back as well,
+  round-robin, and reports them as `slow.torque_read` and `bus`' read-back members (§6.5). The
+  host logs a disagreement and shows nothing more: `robot.health` does not carry the read-back yet,
+  and nothing acts on a mismatch. Not yet run against a real servo.
