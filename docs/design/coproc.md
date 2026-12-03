@@ -1174,7 +1174,8 @@ back from the bus's end, which the board stamps in hardware. An edge that comes 
 but before the pass that takes the sample is not the read's (it is the next sample's), so it does
 not unstamp it. The core waits for it: a paced frame leaves once the servo read is done **and** the
 IMU's read is in (`Imu::reading`), so it carries its own edge's sample, not the one 5 ms before, and
-`age_us.imu` is the bus time and a pass — ~0.6 ms where Wire1's blocking read made it ~1.3 ms. A
+`age_us.imu` was expected to be the bus time and a pass, ~0.6 ms where Wire1's blocking read made it
+~1.3 ms; on the board it read 2.2 ms p50 with the TWIM and 2.3 ms with Wire1 (below), unexplained. A
 read that fails ends at once and the frame leaves with the sample before, as a blocking failure did.
 
 The board's port is the nRF52840's **TWIM1, by EasyDMA, with no interrupt**, as the servo bus's
@@ -1205,13 +1206,20 @@ host-tested (`core/twim_port.h`, `test/test_twim.cpp`, on a simulated TWIM, `tes
   than a blocking transaction's deadline and a recovery (~2 ms, the start-up's own cost).
 
 `read_max_us` is, since 0.19, **the loop's share of a data read** — the longest single half of it
-(starting the transfer, or taking its result) with the TWIM, a few µs; the whole read with Wire1, as
-before. `xfer_max_us` is the longest read on the bus, from its start to the bus's end (~623 µs with
-the TWIM). `COPROC_IMU_TWIM_DMA=0` builds Wire1 back, marked `wire1`, for the bench's A/B. The
+(starting the transfer, or taking its result) with the TWIM, 35–52 µs on the board; the whole read
+with Wire1, as before. `xfer_max_us` is the longest read on the bus, from its start to the bus's end
+(~623 µs with the TWIM by count; 680–696 on the board). `COPROC_IMU_TWIM_DMA=0` builds Wire1 back, marked `wire1`, for the bench's A/B. The
 start-up (the 8 KB configuration, the settings) still blocks on either port: each transaction is
-started and polled to its end. **Not yet run on the board**: the repeated start, which the board
-has not sent this chip before (Wire1 sent a stop between the register and the read, as Arduino's
-library does), the bus time and `read_max_us` on the real bus, and the CPU it returns.
+started and polled to its end.
+
+**The TWIM on the board** (2026-12-03, `f0725784`, 60 s of `stats` and 30 s of `ages` each; the
+README has the table). The chip takes the repeated start, which the board had not sent it before
+(Wire1 sent a stop between the register and the read, as Arduino's library does): start-up and reads
+with `i2c_errors` and the three `twim_*` 0 and `missed` 0. `read_max_us` 35–52 against Wire1's 1193,
+`xfer_max_us` 680–696. CPU busy 29.9 % against the `wire1` build's 43.0 % (the `imu` stage's work
+4.4 % against 18.5 %); with the one-servo bench read-only, 32.6 %, every servo read answered, and
+`|servo − IMU|` p50 0.18, p99 0.24 ms, as 0.15's pacing had it. **Still open**: `age_us.imu` p50
+barely moved (2.31 → 2.21 ms), against the ~1.3 → ~0.6 ms expected.
 
 **Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
 load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
@@ -1333,10 +1341,8 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   firmware 0.8, not yet under a robot's servo load. The default build runs on a bare board with
   fake servos and the board's own BMI270. `coproc-firmware/README.md` tracks them.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
-- The BMI270's read on the TWIM (firmware 0.19, §6.6) is host-tested, cross-compiled and run against
-  `coproc_pty --bmi270 --twim`, not yet on the board: the repeated start, the bus time, the CPU it
-  returns, and `twim_errors`/`twim_timeouts` staying 0 are the bench's to see
-  (`coproc-firmware/README.md`, "The BMI270 off the loop").
+- The BMI270's read on the TWIM (firmware 0.19, §6.6) is checked on the board (2026-12-03). Not yet:
+  under a robot's load, and why `age_us.imu` did not fall by the ~0.7 ms the shorter read suggested.
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
   0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −
