@@ -857,7 +857,7 @@ cites file and line for each number. Where they correct the usual STS folklore:
 | register 7 is Return Delay Time; set it to 0 | on the HD-1910's table 7 is the secondary ID (`registers.rs`), on the STS manual a reserved address "not functional on STS" with a default of 0. **Never write it**: there is no return delay to remove |
 | register 44 limits PWM | 44 is goal current (6.5 mA) in the tester, an open-loop PWM speed in servo-web. Not used |
 | status bits: 0 voltage, 2 overheat, 5 overload | also bit 1 magnetic encoder and bit 3 overcurrent |
-| present speed 58 in steps/s | 1 or 50 steps/s depending on phase (18) bit 2; the tester labels it 0.732 RPM (= 50 steps/s). **Measured** on one HD-1910 (2026-12-02, hand-turned horn, ratio 50.3 against the reported position's rate): 50 steps/s, which the driver uses (`SPEED_STEPS_PER_LSB`). Register 18 itself was not read |
+| present speed 58 in steps/s | 1 or 50 steps/s depending on phase (18) bit 2; the tester labels it 0.732 RPM (= 50 steps/s). **Measured** on one HD-1910 (2026-12-02, hand-turned horn, ratio 50.3 against the reported position's rate): 50 steps/s, which the driver uses (`SPEED_STEPS_PER_LSB`). Register 18 of that servo, read on 2026-12-03, is 52: bit 2 set |
 | present current 69 | 6.5 mA a count, sign in bit 15, from the STS manual. **Unverified** on an HD-1910 |
 | SYNC READ 0x82 | supported: the robot's runtimes and servo-web use it; fifteen servos answered one in 4.8 ms through the URT-2 (`调试记录.md`), each with its own status packet |
 
