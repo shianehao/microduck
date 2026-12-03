@@ -36,6 +36,7 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
   feetech_config.h      the per-robot table: each joint's direction and zero (calibration fills it)
   bmi270_regs.h         the BMI270's registers and values, each with its source
   bmi270.h/.cpp         Bmi270 (the chip's start-up and reads over an I2cPort) and Bmi270Imu, a coproc::Imu
+  twim_port.h/.cpp      TwimPort: the I2cPort on the nRF52840's TWIM by EasyDMA, the read off the loop (0.19)
   bmi270_config.cpp     Bosch's 8 KB configuration file as one array (from third_party/bosch_bmi270)
   imu_fusion.h/.cpp     ImuFusion: Mahony, the gyro bias from rest, an honest `ready`
   imu_config.h          the per-robot table: the board's rotation into the trunk
@@ -43,7 +44,9 @@ core/                 the portable core: C++14 (the board's gnu++14), no Arduino
 test/                 host unit tests (a small self-written harness; no framework is needed)
   sim_feetech.h         fifteen simulated HD-1910s on one half-duplex line, for the driver's tests
   sim_bmi270.h          a BMI270 simulated register by register on an I2C bus, for the IMU's tests
-host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal (`--bmi270`: the IMU driver on sim_bmi270.h)
+  sim_twim.h            the nRF52840's TWIM simulated in front of it: bus time, NACK, a held bus
+host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal (`--bmi270`: the IMU driver on
+                        sim_bmi270.h; `--twim`: through the TWIM port on sim_twim.h)
 arduino/coproc/       the sketch: the core wired to USB CDC, millis(), fakes, the Feetech bus, the BMI270
 tools/coproc_tool.py  a Python fake co-processor, a conformance checker, and bench helpers
                         (`step`: bring-up step 5's torque-on step response)
@@ -96,8 +99,12 @@ IMU, on the tests' simulated chip lying flat and still with the chip's noise: it
 `imu_ready` goes true about 1.4 s after start, and `coproc_tool.py stats` prints its `imu` counters.
 The pty keeps the fake IMU by default although the board's build no longer does: what runs against
 the pty is the host, and an IMU that is ready at once keeps that check about the link. Its
-`firmware` says which (`microduck-coproc/0.18 pty fakeimu` or `… pty bmi270-sim`), and so does
+`firmware` says which (`microduck-coproc/0.19 pty fakeimu` or `… pty bmi270-sim`), and so does
 hello's `imu.driver` (`fake` or `bmi270`); its servos are always the fake, `bus.driver` `fake`.
+`--bmi270 --twim` reads the simulated chip through the board's TWIM port (0.19) on a simulated
+TWIM, each data read on the bus for its 623 µs while the loop runs on (`… pty bmi270-sim twim`;
+hello's `imu.i2c` `twim`). The pty's fake servos are sampled as the frame is written, so its
+`ages` there show `|servo - imu|` as the IMU's whole age — a pty artefact, not the board's.
 Under `--bmi270` the frames are paced by the simulated chip's data-ready pin, as the board's are
 since 0.15 ([below](#pacing-by-the-imus-data-ready-015)); `--drdy-unwired` gives a pin that never
 moves (the fallback, `imu.drdy` `free (no edge)`), `--no-drdy` the build without pacing (`… nodrdy`),
@@ -1382,21 +1389,102 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-fakeimu --
 
 | switch | default | meaning |
 |---|---|---|
-| `COPROC_IMU_BMI270` | 1 | 1: the onboard BMI270 on `Wire1`; 0: the fake IMU (upright, still, always ready) |
-| `COPROC_IMU_I2C_HZ` | 400000 | the internal bus's clock; 100000 if `imu.i2c_errors` climbs |
+| `COPROC_IMU_BMI270` | 1 | 1: the onboard BMI270 on the internal I2C; 0: the fake IMU (upright, still, always ready) |
+| `COPROC_IMU_I2C_HZ` | 400000 | the internal bus's clock (390 kHz on the TWIM, errata 219); 100000 if `imu.i2c_errors` climbs |
+| `COPROC_IMU_TWIM_DMA` | 1 | 1 (0.19): the sketch's own TWIM transfers, the data read off the loop (coproc.md §6.6); 0: mbed's `Wire1`, blocking, marked `wire1` |
 | `COPROC_IMU_DRDY_PACING` | 1 | 1 (0.15): the BMI270's data-ready paces the reads and frames (coproc.md §4, §6.6); 0: the 0.14 schedules, marked `nodrdy` |
 | `COPROC_IMU_DRDY_PIN` | 11 | the nRF52840 P0 pin the BMI270's INT1 is on (P0.11 on the Nano 33 BLE Sense Rev2, as Arduino's BMI270 library has it) |
 
 It combines with the bus's switches (`--define COPROC_BUS_FEETECH=1` builds the Feetech driver with
 the BMI270). The markers after hello's `firmware` version name what differs from the default build:
 `usbfix` always, `feetech` or `feetech-ro` with the Feetech driver, `mbedrx` with its old receive
-path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU, `nodrdy` without the pacing — so
-`microduck-coproc/0.18 usbfix` is the plain build. (0.7, where the BMI270 was the switch, marked it
+path (`COPROC_FEETECH_RX_DMA=0`), `fakeimu` with the fake IMU, `nodrdy` without the pacing, `wire1`
+with the BMI270 on mbed's Wire1 (`COPROC_IMU_TWIM_DMA=0`) — so `microduck-coproc/0.19 usbfix` is the
+plain build. (0.7, where the BMI270 was the switch, marked it
 `bmi270` instead.) The markers are for a person; a program reads hello's `bus.driver` and
 `imu.driver`, which name the fakes `fake` since 0.9. `coproc_tool.py stats` prints the driver's counters as `imu` (coproc.md §3.2.1),
 and `robotctl health` shows the board's newest `stats` answer (before 0.16, as they were when `robotd`
 opened the port). The board's rotation
 into the trunk is `core/imu_config.h`, identity until the board is mounted.
+
+### The BMI270 off the loop (0.19)
+
+[`coproc.md`](../docs/design/coproc.md) §6.6 owns the mechanism and what the counters mean. In short:
+the data read goes on the nRF52840's TWIM1 by EasyDMA — the register address, a repeated start, the
+24 bytes — started by one loop pass and taken by a later one, where mbed's Wire1 held the loop for
+~1.3 ms of every 5. A paced frame still leaves with its own edge's sample. Host-tested
+(`test/test_twim.cpp`), cross-compiled, run against `coproc_pty --bmi270 --twim`, and **checked on
+the board on 2026-12-03** ([what it showed](#seen-on-the-board-2026-12-03)). The bench recipe, on a **bare board at 5 V over USB** — nothing wired, the servo bus the
+fake, nothing moves and nothing enables torque (`check`'s watchdog checks touch the fake servos
+only):
+
+1. **Build both and upload the new one.**
+   ```sh
+   P=/dev/ttyACM0   # as `arduino-cli board list` shows it
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-wire1 --define COPROC_IMU_TWIM_DMA=0
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P
+   ```
+   Want `microduck-coproc/0.19 usbfix`, and in `imu`: `state` `running`, `i2c` `twim`, `i2c_errors`
+   0, `twim_errors` / `twim_timeouts` / `twim_recoveries` 0, `drdy` `paced`, `chip_id` 36. What else
+   means:
+   - `last_error` `no answer from the BMI270` with `twim_errors` counting: the chip NACKs the
+     transfers (every start-up probe is one). The repeated start is the new thing on this bus: report
+     it, and try the `wire1` build to tell the chip from the port.
+   - `i2c` `twim unavailable`: something had enabled TWIM1 before setup() — report it.
+   - `twim_timeouts` or `twim_recoveries` counting: a transfer did not end (SCL or SDA held). Note
+     how fast, and whether `--define COPROC_IMU_I2C_HZ=100000` stops it.
+2. **What a read costs the loop**, the board still, a minute:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 60
+   ```
+   `read_max_us` is in the tens of µs, 35–52 on the board (it was ~1200 with Wire1; it is now the
+   loop's share of a read: starting it, then taking 24 bytes), `xfer_max_us` 680–696 (the 27 bytes
+   are ~623 µs at 390 kHz by count; the maximum is what the board stamps) and well under 1 ms,
+   `step_max_us` under 2000 (1870: the start-up still blocks), and over the run `missed` 0,
+   `i2c_errors` and the three `twim_*` 0, the drdy report `paced` with no mismatch. The `cpu` lines
+   show the time come back: the `imu` stage's work 4.4 % of wall time against the `wire1` build's
+   18.5 %, busy 29.9 % against 43.0 %.
+3. **The frame's age**, as the 0.15 recipe's step 3:
+   ```sh
+   python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
+   ```
+   About 98.5 frames a second (paced by the chip's own clock), no `seq` gaps, `imu age at emission`
+   p50 2.2 ms on the board — not above the `wire1` build's 2.3 ms, and never ~5 ms more (that would
+   be the sample before: the frame not waiting for the read). The 0.6–0.7 ms first expected here was
+   not what either build showed. With the fake servos `|servo - imu|` is not the one-servo bench's
+   figure.
+4. **The A/B.** Upload `/tmp/coproc-build-wire1` and repeat steps 1–3: `… usbfix wire1`, `imu.i2c`
+   `wire`, no `twim_*`, `read_max_us` ~1200 and `xfer_max_us` the same (the blocking call is the
+   whole read), and the `cpu` busy figure the one to set step 2's against.
+5. **Record** both runs' `stats --seconds 60` and `ages` outputs with the date and firmware strings
+   in coproc.md §6.6 ("Checked on a bare board"). Then, on the one-servo bench read-only, the 0.15
+   recipe's steps 2–3 again: `|servo - imu|` should be unchanged (the servo read still starts first).
+
+#### Seen on the board (2026-12-03)
+
+Nano 33 BLE Sense Rev2 over USB, lying still on an edge, firmware built from `f0725784`. The HD-1910
+of the one-servo bench stayed wired during the first two columns, whose builds use the fake servos
+and send it nothing; nothing enabled torque anywhere. `stats --seconds 60` and `ages --seconds 30`:
+
+| | `0.19 usbfix` (TWIM) | `0.19 usbfix wire1` | `0.19 usbfix feetech-ro` (TWIM, real servo) |
+|---|---|---|---|
+| `imu.i2c` | `twim` | `wire` | `twim` |
+| `read_max_us` / `xfer_max_us` | 52 / 696 (35 / 680 after boot) | 1193 / 1192 | 52 / 696 |
+| `step_max_us` / `ready_ms` | 1870 / 1524 | 2037 / 1535 | 1879 / 1530 |
+| `missed`, `i2c_errors`, `twim_errors` / `_timeouts` / `_recoveries` | 0, 0, 0 / 0 / 0 | 0, 0, — | 0, 0, 0 / 0 / 0 |
+| drdy | paced, 5928 of 5928 frames, mismatch 0 | the same | the same |
+| CPU busy / `imu` stage share (work) | 29.9 % / 8.8 % (4.4 %) | 43.0 % / 21.9 % (18.5 %) | 32.6 % / 9.7 % (5.3 %) |
+| frames in 30 s, `seq` gaps, mean spacing | 2954, 0, 10.16 ms | 2956, 0, 10.16 ms | 2954, 0, 10.16 ms |
+| `age_us.imu` p50 / p95 / p99 / max, ms | 2.21 / 2.33 / 2.79 / 2.96 | 2.31 / 2.37 / 2.90 / 2.99 | 2.34 / 2.46 / 2.90 / 3.12 |
+| \|servo − imu\| p50 / p95 / p99 / max, ms | 0.81 / 0.93 / 0.96 / 0.96 (fake servos) | 0.90 / 0.95 / 0.96 / 0.97 (fake) | 0.18 / 0.23 / 0.24 / 0.30 |
+
+The repeated start works on this chip: it started up and read with no error on the TWIM. The bus
+answered 5928 of 5928 reads on the real servo, and `|servo - imu|` is where 0.15 had it (0.18 /
+0.23 / 0.25). Two things differ from what was expected: the CPU returned is 13 points of busy, not
+about 20; and the IMU's age at emission barely moved (2.31 → 2.21 ms p50), where ~1.3 → ~0.6 ms was
+expected — why was not looked into.
 
 ### Trying it on a bare board (a plan for the bench)
 
@@ -1493,6 +1581,9 @@ the signs of step 5, and the time of step 6.
   on the board; the bench check is in "What a pass looks like" above.
 - **A `stats` answer that costs no frame** (0.17): host-tested, cross-compiled, run against
   `coproc_pty` and `robotd`; not yet on the board. The bench check is [below](#a-stats-answer-costs-no-frame-017).
+- **The BMI270 off the loop** (0.19): checked on the board on 2026-12-03
+  ([what it showed](#seen-on-the-board-2026-12-03)). Not yet seen: a robot's load, and why
+  `age_us.imu` did not fall as expected.
 - **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
   it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),

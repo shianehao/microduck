@@ -12,11 +12,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(COPROC_FLAGS -Wall -Wextra -Werror -fno-exceptions -fno-rtti)
 
 set(COPROC_CORE_SOURCES core/coproc.cpp core/feetech_protocol.cpp core/feetech_bus.cpp
-  core/bmi270.cpp core/bmi270_config.cpp core/imu_fusion.cpp)
+  core/bmi270.cpp core/bmi270_config.cpp core/imu_fusion.cpp core/twim_port.cpp)
 
 # The IMU's arithmetic is float on the board's single-precision FPU: a double that creeps in is a
 # software routine there, so these files refuse one.
-set_source_files_properties(core/bmi270.cpp core/imu_fusion.cpp PROPERTIES
+set_source_files_properties(core/bmi270.cpp core/imu_fusion.cpp core/twim_port.cpp PROPERTIES
   COMPILE_OPTIONS "-Wdouble-promotion;-Wfloat-conversion")
 
 add_library(coproc_core STATIC ${COPROC_CORE_SOURCES})
@@ -38,6 +38,7 @@ set(COPROC_TEST_SOURCES
   test/test_imu_fusion.cpp
   test/test_bmi270.cpp
   test/test_drdy_pacing.cpp
+  test/test_twim.cpp
   test/test_cpu_meter.cpp)
 
 # The tests themselves use std::function and friends, so they keep exceptions; the core does not.

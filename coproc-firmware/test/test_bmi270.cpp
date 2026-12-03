@@ -558,6 +558,11 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
       // And the data-ready pacing (0.15), its longest state.
       o.drdy = "free (no edge)";
       o.drdyEdges = o.drdyMismatch = o.drdySkewUsMax = 4294967295u;
+      // And the port (0.19): its longest name, the transfer's time, the TWIM's counters.
+      o.i2c = "twim unavailable";
+      o.xferMaxUs = 4294967295u;
+      o.twim = true;
+      o.twimErrors = o.twimTimeouts = o.twimRecoveries = 4294967295u;
       return true;
     }
   };
@@ -566,7 +571,9 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   WideImu imu;
   rig::CaptureLink link;
   coproc::Config config;
-  config.firmware = "microduck-coproc/0.18 usbfix feetech-ro mbedrx nodrdy";  // the longest the sketch builds
+  // Longer than any the sketch builds: " wire1" (COPROC_IMU_TWIM_DMA 0) comes without the TWIM's
+  // counters, which this answer has too.
+  config.firmware = "microduck-coproc/0.19 usbfix feetech-ro mbedrx nodrdy wire1";
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();
@@ -596,6 +603,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   // digits. `cpu.passes` likewise, 9 more.
   CHECK(!rig::parse(link.lines.back())["result"]["cpu"].isNull());
   CHECK(!rig::parse(link.lines.back())["result"]["imu"]["drdy_skew_us_max"].isNull());
+  CHECK(!rig::parse(link.lines.back())["result"]["imu"]["twim_recoveries"].isNull());
   CHECK_EQ(rig::parse(link.lines.back())["result"]["bus"]["limit_read"].as<uint32_t>(), 65535u);
   // And `stats` carries the same objects without protocol and firmware, so it is the shorter line.
   {
@@ -628,7 +636,8 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   CHECK(longest > 1000 && longest < coproc::MAX_OUT_LINE);
   // Since 0.11 (the bus diagnosis) the widest answer passes 2048, the line's size before; 3072
   // kept it whole with room through 0.17 (some 450 bytes after its three `link` members), and 3584
-  // since 0.18's control read-back (`ctl_*`, `kp_read`, …), for a bench's ~1.7 KB.
+  // since 0.18's control read-back (`ctl_*`, `kp_read`, …), for a bench's ~1.7 KB. 0.19's port
+  // members add ~130 bytes.
   CHECK(longest + 384 < coproc::MAX_OUT_LINE);
 }
 

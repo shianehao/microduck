@@ -221,7 +221,10 @@ struct ImuStats {
   uint32_t i2cErrors = 0;       // transactions that failed (NACK, bus error)
   uint32_t saturated = 0;       // samples with an axis at full scale
   uint32_t stillWindows = 0;    // rests long enough to measure the gyro bias
-  uint32_t readMaxUs = 0;       // the longest data read
+  // The longest the loop was held by a data read, µs: the whole read while the port blocks (Wire1);
+  // since firmware 0.19, with a port that reads without blocking, the longest single half of it —
+  // starting the transfer, or taking its result (coproc.md §6.6).
+  uint32_t readMaxUs = 0;
   uint32_t stepMaxUs = 0;       // the longest the driver held the loop in one step
   uint32_t initMs = 0;          // how long the last start-up that succeeded took
   uint32_t readyMs = 0;         // from the driver's first step to the first `ready`; 0: not yet
@@ -238,6 +241,19 @@ struct ImuStats {
   uint32_t drdyEdges = 0;       // edges counted while running
   uint32_t drdyMismatch = 0;    // samples whose edges since the last were not its sample periods
   uint32_t drdySkewUsMax = 0;   // the largest |edge - the sensor time's account of the sample|
+  // Since firmware 0.19 (coproc.md §6.6): the longest data read on the bus, from just before it was
+  // started to the bus's end — the transfer, where readMaxUs is the loop's share of it. Reported by
+  // a driver that sets `i2c`, which names its port: "twim" (the board's own EasyDMA transfers),
+  // "twim unavailable" (they could not be set up), "wire" (mbed's Wire1, blocking).
+  const char* i2c = "";
+  uint32_t xferMaxUs = 0;
+  // The board's TWIM port only (`twim`): transfers ended by the peripheral's ERROR (a NACK, an
+  // overrun) or short of their length; transfers that did not end within their time; and times the
+  // peripheral was power-cycled and the bus cleared because a STOP did not end one.
+  bool twim = false;
+  uint32_t twimErrors = 0;
+  uint32_t twimTimeouts = 0;
+  uint32_t twimRecoveries = 0;
 };
 
 class Imu {
@@ -254,6 +270,10 @@ class Imu {
   }
   // Who to tell of each data-ready edge; an IMU that is not paced by one never calls it.
   virtual void setDrdyListener(DrdyListener* listener) { (void)listener; }
+  // A sample's read is on the bus (firmware 0.19, coproc.md §6.6): a paced frame waits for it, so it
+  // carries the sample of the edge that started it rather than the one before. Never true for an
+  // IMU whose reads are done when its poll returns (the default).
+  virtual bool reading() { return false; }
 };
 
 // The host link: where the core's lines go. `write` is handed one whole line, newline included;

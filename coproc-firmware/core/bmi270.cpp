@@ -100,7 +100,7 @@ bool Bmi270::poll(Bmi270Sample& out) {
   }
   bool got = false;
   if (state_ == State::Running) {
-    got = readData(start, out);
+    got = reading_ ? finishData(out) : readData(start, out);
   } else if (state_ != State::Failed && due(start)) {
     step(start);
   }
@@ -311,12 +311,52 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
     // Before the I2C transaction: the core starts the servo read at this edge's instant.
     if (listener_ != nullptr) listener_->onDrdy(edges);
   }
-  uint8_t buf[b::BURST_LEN];
   ++reads_;
-  uint32_t t0 = port_.micros();
-  bool ok = read(b::BURST_FIRST, buf, sizeof buf);
-  uint32_t t1 = port_.micros();
-  noteMax(readMaxUs_, t1 - t0);
+  rdOnEdge_ = onEdge;
+  rdEdges_ = edges;
+  rdEdgeUs_ = edgeUs;
+  rdNowUs_ = now;
+  rdStartUs_ = port_.micros();
+  bool started = port_.startRead(opt_.address, b::BURST_FIRST, rdBuf_, sizeof rdBuf_);
+  noteMax(readMaxUs_, port_.micros() - rdStartUs_);
+  if (!started) {
+    ++i2cErrors_;
+    return readFailed(now);
+  }
+  reading_ = true;
+  // A port that blocks has the result already: taken in this same poll, as before 0.19.
+  return finishData(out);
+}
+
+// Running, a data read failed: ten in a row restart the chip.
+bool Bmi270::readFailed(uint32_t now) {
+  if (++readFailures_ >= opt_.maxReadFailures) {
+    lastError_ = "data reads failing";
+    restart(now);
+  }
+  return false;
+}
+
+// The second half of a data read: nothing while it is on the bus; then the sample, exactly as a read
+// that blocked would have taken it — the times are the read's own (its start, the bus's end, the
+// poll that started it), not this poll's.
+bool Bmi270::finishData(Bmi270Sample& out) {
+  static_assert(sizeof rdBuf_ == b::BURST_LEN, "the burst's buffer");
+  uint32_t c0 = port_.micros();
+  uint32_t t1 = 0;
+  I2cPort::Xfer x = port_.pollRead(t1);
+  noteMax(readMaxUs_, port_.micros() - c0);
+  if (x == I2cPort::Xfer::Pending) return false;
+  reading_ = false;
+  const uint32_t now = rdNowUs_;
+  const uint32_t t0 = rdStartUs_;
+  const bool onEdge = rdOnEdge_;
+  const uint32_t edges = rdEdges_;
+  const uint32_t edgeUs = rdEdgeUs_;
+  const uint8_t* buf = rdBuf_;
+  bool ok = x == I2cPort::Xfer::Done;
+  if (!ok) ++i2cErrors_;
+  noteMax(xferMaxUs_, t1 - t0);
   // The sample this read found came after the last read that took data began (that one cleared
   // drdy); a failed read took nothing.
   bool bounded = haveDataRead_;
@@ -325,13 +365,7 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
     haveDataRead_ = true;
     lastDataReadUs_ = t0;
   }
-  if (!ok) {
-    if (++readFailures_ >= opt_.maxReadFailures) {
-      lastError_ = "data reads failing";
-      restart(now);
-    }
-    return false;
-  }
+  if (!ok) return readFailed(now);
   readFailures_ = 0;
   if (!(buf[0] & b::STATUS_DRDY_GYR)) {
     ++duplicates_;
@@ -356,11 +390,15 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
   out.atUs = t1 - phaseUs;
   // Paced and no edge during the read: the sample is the edge's, and the edge's captured time is
   // its instant — the data-ready marks the sample. An edge during the read leaves it unclear which
-  // sample the burst took, so the sensor time's account stands for this one.
+  // sample the burst took, so the sensor time's account stands for this one. One edge more whose
+  // time is after the read's end came after it: the burst is still the counted edge's (a split read
+  // is finished a poll or more after its end, and the next edge may be in by then).
   bool stamped = false;
   if (onEdge) {
     uint32_t again = 0, againUs = 0;
-    stamped = opt_.drdy->read(again, againUs) && again == edges;
+    stamped = opt_.drdy->read(again, againUs) &&
+              (again == edges ||
+               (again - edges == 1 && static_cast<int32_t>(againUs - t1) > 0));
   }
   if (stamped) {
     int32_t skew = static_cast<int32_t>(edgeUs - out.atUs);
@@ -422,6 +460,7 @@ void Bmi270::stats(ImuStats& out) const {
   out.i2cErrors = i2cErrors_;
   out.saturated = saturated_;
   out.readMaxUs = readMaxUs_;
+  out.xferMaxUs = xferMaxUs_;
   out.stepMaxUs = stepMaxUs_;
   out.initMs = initMs_;
   out.chipId = chipId_;
@@ -517,6 +556,8 @@ bool Bmi270Imu::read(ImuSample& out) {
 
 bool Bmi270Imu::stats(ImuStats& out) {
   sensor_.stats(out);
+  out.i2c = "wire";  // a port that says otherwise overwrites it
+  port_.stats(out);
   out.ready = sensor_.running() && haveSample_ && fusion_.ready();
   out.readyMs = readyMs_;
   out.stillWindows = fusion_.stillWindows();
