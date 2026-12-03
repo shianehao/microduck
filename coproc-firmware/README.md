@@ -1000,10 +1000,10 @@ torque, has not been done, and needs the owner's go-ahead**, given at the bench 
      about 0.03 — fifty times too small — the speed unit is 50 steps/s, not 1
      (`SPEED_STEPS_PER_LSB`, `feetech_regs.h`). **That is what an HD-1910 did**, and the constant
      has been 50 since this bring-up;
-   - `watch` does not show volts, temperature or `hw`: the `state` frame carries positions,
-     velocities and `currents_ma`, nothing else, so they cannot be read through the co-processor
-     yet (read them with servo-debug if needed). The current is unverified; at rest it read 0 to
-     32 mA, in steps of 6.5.
+   - `watch` does not print volts, temperature or `hw`, but the `state` stream carries them:
+     `slow.volts`, `slow.temps_c` and `hw`, about once a second (coproc.md §3.3.1), so read a few
+     seconds of frames and keep the last ones that have them. The current is unverified; at rest it
+     read 0 to 32 mA, in steps of 6.5.
    Report `stats`, a few `watch` lines, and the sign and speed observations.
 5. **Torque — only with the owner's approval at the bench.** Rebuild with
    `--define COPROC_FEETECH_READ_ONLY=0` as well, upload, and start `watch` in one terminal. From
@@ -1081,11 +1081,12 @@ seq 13199 | joint 12: -2.9974 rad +0.000 rad/s 26 mA | torque False watchdog lim
   the reported positions divided by the reported velocity had a median of **50.3**; the fastest
   turn was 1.44 rad/s and the reported velocity then −0.026. So the unit is 50 steps/s, not 1;
   `SPEED_STEPS_PER_LSB` was 1.0 and is 50.0 in the change that adds this record, pinned by a host
-  test. The servo's phase register 18, which selects the unit, was not read: only its effect was
-  measured.
+  test. The servo's phase register 18, which selects the unit, was not read that day: only its
+  effect was measured (read on 2026-12-03, [below](#zeroed-on-2026-12-03): the bit is set).
 - **Current at rest.** 0 to 32.5 mA, in steps of 6.5 (0 to 5 counts). The unit is still unverified.
-- **Not readable.** Volts, temperature and `hw` are not in the `state` frame, so `watch` cannot
-  show them (the frame has `positions`, `velocities`, `currents_ma`).
+- **Not printed.** `watch` shows no volts, temperature or `hw`. An earlier version of this record
+  said the `state` frame does not carry them; that was wrong, read off a single frame. They are
+  `slow` and `hw`, sent about once a second (coproc.md §3.3.1).
 
 **Where it differs from what the steps expected.** `replies` is 43 % of `cycles`, not equal to it,
 and `bad_frames` is 28 %, not 0, while `bad_checksum` stays at 0. The step's own reading of that is
@@ -1095,8 +1096,35 @@ open: the servo ran at 5 V where the plan said 7.4 V, the signal path is the URT
 
 **Still to do:** step 5 (torque) needs the owner's go-ahead at the bench; the reply rate wants a
 scope on the line and a run at 7.4 V; `feetech_config.h` takes this servo's direction (clockwise,
-seen from the output-shaft end, is the negative one) when a joint is fixed for it; volts and
-temperature need somewhere in `state` (coproc.md §3).
+seen from the output-shaft end, is the negative one) when a joint is fixed for it; `watch` could
+print `slow` and `hw`. (The reply rate turned out to be the board's receive path, fixed in 0.12:
+coproc.md §6.5.)
+
+### Zeroed on 2026-12-03
+
+The same servo, on a PC through the URT-2's USB, with Feetech FD ("FT SCServo Debug" 1.9.8.5):
+the **Offset** button on the Programming tab, torque off, horn left where it sat. FD answered
+"Median calibration successfully". Which instruction the button sends was not checked; the
+[commissioning notes](../docs/ideas/hd1910-commissioning.md) §3 say writing 128 to register 40
+does nothing on firmware 3.46, so check the registers after, whatever the tool says.
+
+| register | before | after, and after a servo power cycle |
+|---|---|---|
+| 31 position offset | 0 | **1970** (= 4018 − 2048) |
+| 56 present position | 4018 | **2048** |
+| 55 lock | 1 | 0 right after the button, 1 after the power cycle |
+
+Also read there: firmware 3.46; register 18 = 52 (bit 2 set, the 50 steps/s speed unit measured
+above); mode (33) 4; position P/D/I (21/22/23) 32/40/0; input voltage limits (14/15) 10.0 and
+4.0 V; torque enable (40) 0.
+
+Back on the Nano (`microduck-coproc/0.16 usbfix feetech-ro`, built from
+`claude/zealous-allen-cyefo6`): joint 12 read **0.0000 rad** in all 443 frames of 4 s, 26 mA,
+torque off, `slow.volts` 5.1, 29 °C, `hw` 0, and 1006 of 1006 reads answered over 10 s. FD had
+shown 4.5 to 4.6 V on the PC setup; neither was checked with a meter.
+
+This is a bench zero, to keep the reading away from the wrap point. An assembled robot is zeroed
+again in its zero pose (commissioning notes §3).
 
 ### How old the readings are (0.14; taken on the one-servo bench, coproc.md §4.3)
 
