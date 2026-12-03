@@ -603,21 +603,21 @@ servos, not now.
 **0.16 against 0.15: the `stats` answer cost frames** (2026-12-03, the same bench, `robotd
 --no-policy` idle about 2 minutes; 0.16 adds `robotd`'s `stats` every 5 s, some 24 in the run):
 
-| | 0.15 | 0.16 | 0.17, expected |
+| | 0.15 | 0.16 | 0.17 |
 |---|---|---|---|
-| repeated reads (a frame used by two ticks) | 1 | 14 | ~1 |
-| IMU stale reads | 1 | 14 | ~1 |
-| `imu.missed` since boot | 1 | 31 | ~1 |
-| frame inter-arrival max | 19.4 ms | 31.1 ms | ~19 ms |
-| servo age at use, max | 22.2 ms | 29.3 ms | ~22 ms |
+| repeated reads (a frame used by two ticks) | 1 of 7232 | 14 of 5108 | 1 of 6119 |
+| IMU stale reads | 1 | 14 | 1 |
+| `imu.missed` since boot | 1 | 31 | 2 |
+| frame inter-arrival max | 19.4 ms | 31.1 ms | 19.3 ms |
+| servo age at use, max | 22.2 ms | 29.3 ms | 21.5 ms |
 
 p50 and p99 did not move; only the tail did, about one frame and one sample per two answers. The
 cause and the fix are §6.1's (a long answer must not cost a frame): 0.16 formatted the answer as
 the request was read, 5–10 ms of loop wherever it landed; 0.17 formats it at about a seventh of the
-cost, right after a frame. The 0.17 column is what the bench should show, not yet a measurement;
-`coproc_tool.py stats` afterwards prints `answers: the longest took … us` (`link.answer_max_us`,
-expected ~1–2 ms) and how long a frame waited in the USB queue (`tx_frame_max_us`, expected under a
-few ms).
+cost, right after a frame. Measured on the bench (2026-12-03, the same 2-minute run): back to
+0.15's tail; servo age at use p50 / p99 8.8 / 14.3 ms as before; `link.answer_max_us` 1727 µs and
+`tx_frame_max_us` 5703 µs since boot (with `check`'s traffic in it), well inside the 10 ms frame
+period.
 
 ## 5. The watchdog is the co-processor's
 
