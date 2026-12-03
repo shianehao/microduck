@@ -40,6 +40,10 @@ constexpr uint8_t REG_ACC_CONF = 0x40;
 constexpr uint8_t REG_ACC_RANGE = 0x41;       // ACC_CONF + 1 (bmi2.c:5470 reads it as data[1])
 constexpr uint8_t REG_GYR_CONF = 0x42;
 constexpr uint8_t REG_GYR_RANGE = 0x43;
+constexpr uint8_t REG_INT1_IO_CTRL = 0x53;   // BMI2_INT1_IO_CTRL_ADDR, bmi2_defs.h:223
+constexpr uint8_t REG_INT2_IO_CTRL = 0x54;   // between the two: bmi2.c:2253 writes 0x53..0x55 at once
+constexpr uint8_t REG_INT_LATCH = 0x55;      // BMI2_INT_LATCH_ADDR, bmi2_defs.h:225
+constexpr uint8_t REG_INT_MAP_DATA = 0x58;   // BMI2_INT_MAP_DATA_ADDR, bmi2_defs.h:228
 constexpr uint8_t REG_INIT_CTRL = 0x59;
 constexpr uint8_t REG_INIT_ADDR_0 = 0x5B;     // config word address bits 3:0
 constexpr uint8_t REG_INIT_ADDR_1 = 0x5C;     // config word address bits 11:4
@@ -82,6 +86,22 @@ constexpr uint8_t ACC_RANGE_8G = 0x02;
 constexpr uint8_t GYR_CONF_200HZ_NORMAL_PERF = 0x80 | 0x40 | (0x02 << 4) | ODR_200HZ;  // 0xE9
 // GYR_RANGE: bits 2:0, 0 is ±2000 dps (bmi2_defs.h:996); bit 3 (the OIS range) 0.
 constexpr uint8_t GYR_RANGE_2000DPS = 0x00;
+
+// Data-ready on INT1 (coproc.md §4, §6.6), as Arduino's Arduino_BMI270_BMM150 1.2.4 sets it on this
+// board (src/BMI270.cpp:280-305, `configure_sensor`): INT1 an active-high push-pull output, its
+// input off, non-latched, and the data-ready interrupt mapped to it. The values are what Bosch's
+// `bmi2_set_int_pin_config` (bmi2.c:2253) and `bmi2_map_data_int` (bmi2.c:3899) write for those
+// settings over the registers' reset value 0:
+// INT1_IO_CTRL: bit 1 lvl (BMI2_INT_ACTIVE_HIGH 1, bmi2_defs.h:1191, BMI2_INT_LEVEL_POS 1), bit 2 od
+// (BMI2_INT_PUSH_PULL 0, :1186), bit 3 output_en (1, :1195, :1211), bit 4 input_en (0, :1212).
+constexpr uint8_t INT1_IO_CTRL_PUSH_PULL_HIGH_OUT = 0x02 | 0x08;  // 0x0A
+// INT2_IO_CTRL untouched: its reset value, which Bosch's read-modify-write leaves as it found it.
+constexpr uint8_t INT2_IO_CTRL_RESET = 0x00;
+// INT_LATCH bit 0: BMI2_INT_NON_LATCH 0 (bmi2_defs.h:1180).
+constexpr uint8_t INT_LATCH_NON_LATCHED = 0x00;
+// INT_MAP_DATA: BMI2_DRDY_INT 0x04 (bmi2_defs.h:1217) in the low nibble is INT1 (the high nibble,
+// << 4, would be INT2).
+constexpr uint8_t INT_MAP_DATA_DRDY_INT1 = 0x04;
 
 // Full scale in counts: ±8 g and ±2000 dps over the i16's 32768.
 constexpr float ACC_G_PER_LSB = 8.0f / 32768.0f;

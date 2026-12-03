@@ -133,8 +133,12 @@ struct FeetechOptions {
   uint8_t ki = 0;
   // A read transaction starts at most this often. 10 ms: one fresh reading for every 100 Hz
   // `state`, about half the line's time, the rest free for writes. The sketch's
-  // COPROC_FEETECH_CYCLE_US, for a bench experiment.
+  // COPROC_FEETECH_CYCLE_US, for a bench experiment. When the core paces the reads
+  // (requestRead(), on the IMU's data-ready, coproc.md §4), this schedule is the backstop: after a
+  // requested read the next of its own waits a period plus `pacedSlackUs`, so it only runs when the
+  // requests stop.
   uint32_t cyclePeriodUs = 10000;
+  uint32_t pacedSlackUs = 5000;
   // A joint whose newest reading is older than this fails the read: three missed transactions.
   uint32_t maxSampleAgeUs = 30000;
   // Per answer, beyond its own bytes: the servo's turnaround and the gap before the next.
@@ -167,6 +171,9 @@ class FeetechBus : public Bus {
   BusStatus setPwmLimit(uint16_t pwm) override;
   BusStatus reboot(size_t joint) override;
   bool stats(BusStats& out) override;
+  // A read as soon as the line is free: now, or after what is queued or the read in progress.
+  uint32_t requestRead() override;
+  bool readDone(uint32_t token) override;
 
   // For the tests.
   bool reading() const { return state_ == State::Reading; }
@@ -193,6 +200,7 @@ class FeetechBus : public Bus {
   bool allFresh(uint32_t now, uint16_t* staleMask) const;
 
   void startRead(uint32_t now);
+  void endRead();
   void takeLate();
   void receive(uint32_t now);
   void onPacket(uint32_t now);
@@ -215,6 +223,11 @@ class FeetechBus : public Bus {
   Joint joints_[NUM_JOINTS];
 
   State state_ = State::Idle;
+  // Reads started and finished (wrapping), for requestRead()'s tokens; whether the next read is a
+  // requested one.
+  uint32_t readsStarted_ = 0;
+  uint32_t readsFinished_ = 0;
+  bool requested_ = false;
   uint32_t readStartUs_ = 0;
   uint32_t deadlineUs_ = 0;
   uint32_t nextReadUs_ = 0;

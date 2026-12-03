@@ -55,6 +55,10 @@ constexpr uint8_t JOINT_IDS[NUM_JOINTS] = {
     10, 11, 12, 13, 14,  // right leg
 };
 
+// IMU samples per `state` frame when the IMU's data-ready paces the frames (coproc.md §4): the
+// BMI270's 200 Hz over the 100 Hz stream. Every this-many-th edge starts a servo read and a frame.
+constexpr uint32_t IMU_SAMPLES_PER_STATE = 2;
+
 // The watchdog before any `hello` has said otherwise: the host's WATCHDOG_HOLD and WATCHDOG_LIMP.
 constexpr uint32_t DEFAULT_WATCHDOG_HOLD_MS = 100;
 constexpr uint32_t DEFAULT_WATCHDOG_LIMP_MS = 2000;

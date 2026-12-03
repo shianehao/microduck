@@ -5,7 +5,8 @@ Status: draft · Date: 2026-11-29 · Updated: 2026-12-02 (firmware 0.8: the BMI2
 firmware 0.10: a hello answer that does not fit degrades, §6.1; firmware 0.11: the bus driver's
 diagnosis of lost answers, §6.5; firmware 0.12: the board's own receive path for the bus, §6.5;
 firmware 0.13: the CPU meter, §6.7; Updated: 2026-12-03, protocol 3 and firmware 0.14: `state`'s
-`age_us` and the age measurement, §3.3.1 and §4)
+`age_us` and the age measurement, §3.3.1 and §4; firmware 0.15: frames paced by the BMI270's
+data-ready, servos and IMU at one instant, §4 and §6.6)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -172,10 +173,11 @@ firmware 0.5 and 4 KB before: most bytes waiting, times it was full), `tx_droppe
 because the host was not draining), `loop_max_us` with its parts `drain_max_us`, `tick_max_us`,
 `pump_max_us`, plus `gap_max_us` (between loop passes) and `rx_isr_max_us` (the receive
 interrupt), `rx_size_fixed` (packets whose length the USB driver misreported and the firmware
-corrected, §6.2), `connects`, and `fast_cmds`
+corrected, §6.2), `connects`, `fast_cmds`
 (`cmd`s read by the firmware's in-place scanner rather than its general JSON parser — every
 `cmd` the host sends should be one; the scanner hands any other line to the parser, so a line's
-answer does not depend on which read it). Since firmware 0.6 a build with a real servo bus
+answer does not depend on which read it), and since firmware 0.15 `frames_paced` (of `frames`,
+those the IMU's data-ready started, §4). Since firmware 0.6 a build with a real servo bus
 driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`, `timeouts`,
 `bad_checksum`, `bad_frames`, `echo_seen`, `queue_full`, `refused`, `reboots`, `cycle_max_us`,
 `poll_max_us`, and `stale` (a bit per joint with no fresh reading). Since firmware 0.11 the Feetech
@@ -191,7 +193,10 @@ step it is on), `last_error` (why the last start-up failed or running stopped), 
 `ready_ms` (from the driver's first step to the first `ready`), `init_ms` (the last start-up that
 succeeded), `init_attempts`, `init_failures`, `restarts`, `reads`, `samples`, `duplicates`,
 `missed`, `i2c_errors`, `saturated`, `still_windows`, `read_max_us`, `step_max_us`, `chip_id`,
-`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame). Since firmware 0.9 the fakes
+`internal_status`, `cross_sense` and `bias` (rad/s, trunk frame); since firmware 0.15 also the
+pacing by its data-ready pin, whose meaning §6.6 owns: `drdy` (`"paced"`, `"waiting"`,
+`"free (no edge)"`, `"off"` in a build without pacing, `"no capture"`), `drdy_edges`,
+`drdy_mismatch` and `drdy_skew_us_max`. Since firmware 0.9 the fakes
 report themselves too, with `driver` `"fake"`: the fake servo bus sends `bus` (`cycles` its joint
 reads, every other counter 0), the fake IMU sends `imu` (`state` `running`, `ready`, and `reads`
 and `samples` its reads). **`driver` is how a host tells a fake from hardware** — the firmware
@@ -297,7 +302,8 @@ It is the last member, added after the rest of the frame is formatted — the co
 frame on the board — just before the line is queued for USB; what still lies ahead (the queue, USB,
 the host's reader) is the link's transit, which §4 bounds. Each part is a sum of two differences: the
 driver's account of its reading's age when the core took it, on the driver's own clock (the bus's
-TIMER3, the I2C port's `micros()`), and the core's time from taking it to emitting, on its own.
+TIMER3; the I2C port's `micros()`, which is that same TIMER3 since firmware 0.15 when the
+data-ready paces, §6.6), and the core's time from taking it to emitting, on its own.
 Always sent, not behind an option: three integers, 30–45 bytes on a 300–750-byte line (the worst
 case grew 692 → 750 bytes, `test_state_json`), about 4 KB/s at 100 Hz on a USB link that carries
 ~70 KB/s of `state` already; a hello option would have been one more thing a bench forgets to set
@@ -364,8 +370,38 @@ randomisation in `microduck_rl` is where it is absorbed.
 
 The co-processor should stream at least at the loop rate (50 Hz) and stamp `state` from one
 sampling instant — servos and IMU together — so positions and orientation describe the same moment.
-It cannot quite: the servos are read every 10 ms and the IMU every 4 ms on their own schedules, and
-a frame carries the newest of each. `age_us` says how far apart they are.
+Through firmware 0.14 it could not quite: the servos were read every 10 ms and the IMU every 4 ms on
+their own schedules, and a frame carried the newest of each, 0–8 ms apart and drifting (§4.3
+measured 2.3 ms typically, 7.8 at most). `age_us` says how far apart they are.
+
+**Since firmware 0.15 the BMI270's data-ready paces the frame** (`COPROC_IMU_DRDY_PACING`, on by
+default; §6.6 owns the pin, its capture and the fallback). The chip makes a sample every 5 ms on its
+own clock and raises INT1; the board stamps the edge in hardware. On every second edge
+(`IMU_SAMPLES_PER_STATE` = 2: 200 Hz over a 100 Hz stream) the loop, seeing it, first starts the
+servo sync read — before the IMU's own ~0.6–1.3 ms I2C read, while the servos answer into the
+receive ring by themselves — then reads the IMU sample, and the frame for that instant is emitted
+once the servo answers are in or the read's deadline has passed. So:
+
+- **The IMU's instant is the edge's captured time** (the data-ready marks the sample; nothing is
+  subtracted), in place of 0.14's account from the sensor time's phase — which the firmware still
+  computes and reports the edge against (`imu.drdy_skew_us_max`).
+- **The servos' instant is unchanged — the end of the sync read's request — and is now the edge
+  plus the loop's notice plus the request**: 90 µs of transmit for one servo, 230 µs for fifteen.
+  `|servo − imu|` is that, ~0.1–0.25 ms, where 0.14 had 0–8 ms (host-tested on simulated chip and
+  servos: 90–138 µs for one, 230–278 µs for fifteen, with a 50 µs loop).
+- **The stream stays 100 Hz**, now on the BMI270's oscillator rather than the board's crystal; the
+  frames are every 10 ms give or take the loop's notice.
+- **Nothing waits.** A frame waiting for its servo read is a flag the loop checks each pass: the
+  watchdog runs, a `cmd` is applied as it arrives, writes queue as before (§6.5). A read whose
+  answers do not all come ends at its deadline as before; a period is the most a frame waits.
+- **The 10 ms schedules become backstops.** The core's frame timer fires only if no paced frame came
+  for a period plus 5 ms (`pacedBackstopMs`), and the bus driver's own read schedule (§6.5) steps
+  back the same way after a requested read. While the IMU is starting, absent, failed, built without
+  pacing, or its pin gives no edge, no edge comes and both run as in 0.14 — frames still flow, with
+  `imu_ready` false where the IMU is not running (§6.6). The handover either way is a frame at most
+  15 ms after the last.
+
+`link.frames_paced` counts the frames an edge started; `imu.drdy` says whether the pacing is on.
 
 ### 4.1 What is measured
 
@@ -380,7 +416,8 @@ A reading's age when a tick uses it, from its **sampling instant**, is three par
 The **sampling instant** is, for the servos, the end of the sync read's request — the moment every
 servo on the line had been asked; a servo answers from 17–66 µs later (§6.5), and the k-th of fifteen
 about k answers later, so the age errs old by at most that. For several joints the oldest is
-reported. For the IMU it is when the BMI270 made the sample: the end of the data read less the
+reported. For the IMU it is when the BMI270 made the sample: paced (firmware 0.15, above), the
+data-ready edge's time as the board captured it; otherwise the end of the data read less the
 sensor time's phase within the 5 ms sample period (`time mod 128` counts of 39.0625 µs — the data
 registers update as bit 7 of the 25.6 kHz count toggles, §6.6), never earlier than the previous
 data read began (that read took the sample before). The chip's filter delay (performance mode,
@@ -430,7 +467,10 @@ are all there is. `coproc_tool.py ages` prints the board's half without `robotd`
 
 By design, before any measurement: the servo reading is up to one read period (10 ms) plus a read
 old when a frame leaves, ~5 ms on average; the IMU up to ~4 ms plus the 4 ms read period; the
-100 Hz stream against the 50 Hz loop adds a wait of 0–10 ms, ~5 ms on average.
+100 Hz stream against the 50 Hz loop adds a wait of 0–10 ms, ~5 ms on average. Paced (0.15), a
+frame leaves once the servos have answered — ~0.4 ms after the edge for one servo, ~4–5 ms for
+fifteen, or after the IMU's I2C read if that is longer — so both board ages are about that, and
+`|servo − imu|` is the request's ~0.1–0.25 ms.
 
 ### 4.3 Bench result
 
@@ -462,6 +502,13 @@ and the IMU are not one sampling instant: they differ by 2.3 ms typically and up
 - *Not yet the robot's number.* One servo, no policy, no load: fifteen servos add up to ~4 ms of
   read, the servo's own filtering and the BMI270's filter delay are not in it, and a walking loop
   is busier. To be taken again on the robot, walking (§7).
+
+This table is firmware 0.14's record and stays so. **Pending bench for 0.15** (pacing by the
+data-ready, above): the same one-servo bench, read-only, to confirm on the board that `imu.drdy`
+reads `paced` with `drdy_edges` equal to the samples the chip made and `drdy_mismatch` 0 (the pin is
+the data-ready), and that `|servo − IMU|` falls from the 2.3 / 7.8 ms above to the request's time —
+p99 under ~0.5 ms — with the bus still answering every read; then the A/B with
+`COPROC_IMU_DRDY_PACING=0`. The README's "Pacing by the IMU's data-ready" has the recipe.
 
 ## 5. The watchdog is the co-processor's
 
@@ -721,10 +768,18 @@ superseded before they were sent are replaced. What still blocks is handing a pa
 0.53 ms for a tick's goals, about 2 ms for the `cmd` that turns torque on with a new gain and cap,
 5 ms at most (the 512-byte queue full). `bus.poll_max_us` reports it.
 
+**Paced reads** (firmware 0.15, §4). The core asks for a read on every second data-ready edge of the
+IMU (`Bus::requestRead`): it starts at once if the line is free — else after the read in progress,
+the queued writes and the quiet time, in that order — and the core's frame waits, without waiting,
+until `Bus::readDone` says that read has finished. After a requested read the driver's own 10 ms
+schedule steps back by `pacedSlackUs` (5 ms), so it starts reads only when the requests stop; then
+it is the schedule above again. A cmd's writes still go between two reads.
+
 The sample a frame carries is up to one read period plus one read old (≤ ~15 ms, ~7 ms on
-average), and its fifteen positions span the ~4 ms of the read — the same order as `DynamixelIo`'s
-single sync read. §4's measurement covers it: `age_us.servo` runs from the end of the sync read's
-request, and the span of the read is not in it.
+average) — paced, one read old (the frame waits for it) — and its fifteen positions span the ~4 ms
+of the read — the same order as `DynamixelIo`'s single sync read. §4's measurement covers it:
+`age_us.servo` runs from the end of the sync read's request, and the span of the read is not in
+it.
 
 **Half-duplex.** The board's `HalfDuplexPort` writes, reads without waiting, flushes and tells the
 time; the direction switching is the adapter's. Whether the line hands back what was sent is the
@@ -866,6 +921,44 @@ The configuration file is vendored unchanged with its BSD-3-Clause licence in
 portable and host-testable; Bosch's 328-byte "maximum FIFO" variant was not chosen, because the
 8 KB file is the one proven on this board (Arduino's library loads it).
 
+**The data-ready pin** (firmware 0.15, `COPROC_IMU_DRDY_PACING`, 1 by default; §4 says what it paces).
+The BMI270's INT1 is wired to the nRF52840's **P0.11** (`COPROC_IMU_DRDY_PIN`, 11) — as Arduino's
+`Arduino_BMI270_BMM150` 1.2.4 has it on this board (`src/BMI270.cpp:25`, `BMI270_INT1 = p11`, an
+`InterruptIn` pulled down, on the rising edge). The schematic is not the source; the run is: a pin
+that is not INT1 gives no edge or edges that do not match the samples, and both are reported
+(below). With the pin built in, the start-up writes, before PWR_CONF, what Bosch's
+`bmi2_set_int_pin_config` and `bmi2_map_data_int` write for Arduino's settings, and reads them back
+with the rest (`test/test_drdy_pacing.cpp` checks each write):
+
+| register | value | meaning |
+|---|---|---|
+| INT1_IO_CTRL 0x53 | 0x0A | output enabled, push-pull, active high, input off |
+| INT2_IO_CTRL 0x54 | 0x00 | its reset value |
+| INT_LATCH 0x55 | 0x00 | non-latched: a pulse per sample |
+| INT_MAP_DATA 0x58 | 0x04 | data-ready on INT1 |
+
+**Capturing the edge, in hardware.** The sketch (`DrdyCapture`) uses no interrupt: GPIOTE watches
+P0.11 for a rising edge (one IN channel, high accuracy, pull-down), and one PPI channel routes that
+event to **TIMER3's CAPTURE[3]** — TIMER3 being the sketch's free-running 1 MHz clock, the same the
+UART capture and, with the pin built in, the I2C port's `micros()` read (§3.3.1) — and, by PPI's fork,
+to **TIMER2's COUNT**, TIMER2 a 32-bit counter of edges. The GPIOTE and PPI channels come from nrfx's
+allocators, so they cannot collide with mbed's own; TIMER2 is used in mbed only by the BLE stack
+(Cordio's `pal_timer`, not started by this firmware), and the capture refuses it if its interrupts
+are set. Reading is the count, the stamp, the count again, until the two counts agree. The driver
+sees it as a `DrdyPin` (`core/bmi270.h`): edges so far, and the time of the last; the host's
+simulated chip has the same pin, pulsed or level, unwired, uncaptured or glitched.
+
+**How the driver uses it.** Running, it waits up to 50 ms for a first edge. With edges (`paced`)
+it reads once per edge, right after it — telling the core first, which starts the servo read on
+every second (§4) — and stamps the sample with the edge's time when no further edge came during the
+read; a sample whose edge it missed is read 7.5 ms after the last edge, as a backstop. No edge in
+50 ms — at start (`free (no edge)`) or after edges stop — and it falls back to the 4 ms schedule
+below with the sensor-time stamp, as 0.14; the next start of the chip tries the pin again. The
+counters: `drdy_edges`; `drdy_mismatch`, reads whose edges since the last did not equal the sample
+periods the sensor time says passed (a glitch, or a pin that is not the data-ready); and
+`drdy_skew_us_max`, the largest gap between the edge and the sensor-time estimate of the same
+instant. A build without the pin reports `off`, one whose capture could not be set up `no capture`.
+
 **Settings, and why.**
 
 | setting | value | why |
@@ -874,16 +967,16 @@ portable and host-testable; Bosch's 328-byte "maximum FIFO" variant was not chos
 | gyro range | ±2000 °/s | a saturated gyro corrupts the integrated attitude, and a fall reaches several hundred °/s; at 0.061 °/s a count the resolution is still finer than the noise (~0.07 °/s rms) |
 | output rate | 200 Hz, both | four samples per 50 Hz control tick and two per 100 Hz `state` frame; the integration error at the rates a fall reaches is small at 5 ms |
 | filters | performance mode, `normal` bandwidth (−3 dB about 80 Hz accelerometer, 75 Hz gyro) | the datasheet's performance-mode recipe; no extra lag on the gyro the policy reads |
-| reads | one 24-byte burst (status, data, sensor time) every 4 ms | faster than the 5 ms sample period, so none is missed while the loop keeps up; the drdy bit says whether a read found a new sample (about one in five does not) |
+| reads | one 24-byte burst (status, data, sensor time) per data-ready edge; without edges, every 4 ms | paced, each sample read once, right after it is made; free, faster than the 5 ms sample period, so none is missed while the loop keeps up; the drdy bit says whether a read found a new sample (about one in five does not) |
 
 **Time.** A sample's interval is the chip's, not the loop's. The Bosch IMUs update their data
 registers on the sensor time's tick — at 200 Hz, as bit 7 of the 25.6 kHz count toggles — so
 `time >> 7` numbers the samples and the difference since the last says how many 5 ms periods a
-sample stands for. A loop that stalls loses samples (`missed`) but not time. Should the BMI270's
+sample stands for — paced or not. A loop that stalls loses samples (`missed`) but not time. Should the BMI270's
 updates not line up with bit 7, an edge read counts a period too few or too many and the next
 corrects it, so the total stays right (on the bare board, 3 missed in a minute at rest). A read
 is ~0.6 ms of I2C at 400 kHz by count and blocks the loop for up to ~1.3 ms on the real bus
-(`read_max_us`), every 4 ms; a start-up step ~2 ms at most (`step_max_us`), so even a restart
+(`read_max_us`), every 4 ms (paced, every 5 ms); a start-up step ~2 ms at most (`step_max_us`), so even a restart
 mid-walk never holds the loop for longer, and a start-up takes about 0.5 s.
 
 **Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
@@ -956,7 +1049,8 @@ core 4.6.0's `libmbed.a`) count only the RTOS idle thread, which a spinning loop
 **What is measured.** Each loop pass is cut into stages that tile it with no hole, each mark
 closing the stage that ran since the last: `other` (the host-connected check, the status LEDs),
 `drain` (requests read and answered), `bus` (the servo bus driver's poll), `imu` (the IMU driver's
-poll: a BMI270 read and the fusion), `tick` (the watchdog and a `state` frame), `pump` (output
+poll: a BMI270 read and the fusion; paced, since 0.15, also the servo read the core requests at the
+edge, whose request is transmitted from inside it), `tick` (the watchdog and a `state` frame), `pump` (output
 handed to USB), `gap` (from the last mark to the next pass: the sketch's bookkeeping and anything
 between passes), and `wait` (the loop blocked waiting for input on purpose: only the pty simulator
 has it). For each stage the meter keeps its total time and its **cheapest single pass** since boot
@@ -1007,8 +1101,10 @@ the one after is not.
   request would make them live.
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
-  taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). On a robot it is also to be taken walking, with fifteen servos and the
-  loop's real load.
+  taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
+  0.15's pacing by the data-ready (§4) is host-tested and built, not yet benched: the pin, its
+  capture and `|servo − IMU|` on the board are §4.3's pending bench. On a robot it is also to be
+  taken walking, with fifteen servos and the loop's real load.
 - The firmware's `torque` is its record of what the bus last accepted, not a value read back from
   the servos; the HD-1910 driver does not read torque enable (40) back yet — it is outside the
   56..70 block it reads.

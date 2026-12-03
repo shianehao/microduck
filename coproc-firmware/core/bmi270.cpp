@@ -190,9 +190,20 @@ void Bmi270::step(uint32_t now) {
       const uint8_t acc[2] = {b::ACC_CONF_200HZ_NORMAL_PERF, b::ACC_RANGE_8G};
       const uint8_t gyr[2] = {b::GYR_CONF_200HZ_NORMAL_PERF, b::GYR_RANGE_2000DPS};
       if (!write1(b::REG_PWR_CTRL, b::PWR_CTRL_ACC_GYR) || !write(b::REG_ACC_CONF, acc, 2) ||
-          !write(b::REG_GYR_CONF, gyr, 2) || !write1(b::REG_PWR_CONF, b::PWR_CONF_RUN)) {
+          !write(b::REG_GYR_CONF, gyr, 2)) {
         return fail(now, "settings write failed");
       }
+      // Data-ready on INT1, as Bosch's API writes it (bmi270_regs.h): INT1_IO_CTRL, INT2_IO_CTRL and
+      // INT_LATCH in one transaction, then the map. Only with a pin to capture it.
+      if (opt_.drdy != nullptr) {
+        const uint8_t pins[3] = {b::INT1_IO_CTRL_PUSH_PULL_HIGH_OUT, b::INT2_IO_CTRL_RESET,
+                                 b::INT_LATCH_NON_LATCHED};
+        if (!write(b::REG_INT1_IO_CTRL, pins, 3) ||
+            !write1(b::REG_INT_MAP_DATA, b::INT_MAP_DATA_DRDY_INT1)) {
+          return fail(now, "interrupt pin write failed");
+        }
+      }
+      if (!write1(b::REG_PWR_CONF, b::PWR_CONF_RUN)) return fail(now, "settings write failed");
       state_ = State::Verify;
       return;
     }
@@ -210,6 +221,17 @@ void Bmi270::step(uint32_t now) {
         return fail(now, "settings did not read back");
       }
       if (err != 0) return fail(now, "ERR_REG set after configuring");
+      if (opt_.drdy != nullptr) {
+        uint8_t pins[3];
+        uint8_t map = 0;
+        if (!read(b::REG_INT1_IO_CTRL, pins, sizeof pins) || !read(b::REG_INT_MAP_DATA, &map, 1)) {
+          return fail(now, "interrupt pin read-back failed");
+        }
+        if (pins[0] != b::INT1_IO_CTRL_PUSH_PULL_HIGH_OUT ||
+            pins[2] != b::INT_LATCH_NON_LATCHED || map != b::INT_MAP_DATA_DRDY_INT1) {
+          return fail(now, "interrupt pin did not read back");
+        }
+      }
       state_ = State::Settle;
       waitFor(opt_.settleUs);
       return;
@@ -223,6 +245,7 @@ void Bmi270::step(uint32_t now) {
       haveDataRead_ = false;
       readFailures_ = 0;
       waitUntilUs_ = now;
+      startPacing(now);
       return;
     case State::Retry:
     case State::Running:
@@ -232,9 +255,62 @@ void Bmi270::step(uint32_t now) {
   }
 }
 
+// Running begins: with a pin whose capture answers, wait for its first edge. What it counted before
+// (the settle time's samples, nobody reading them) is not this run's.
+void Bmi270::startPacing(uint32_t now) {
+  drdy_ = Drdy::Off;
+  edgesSinceSample_ = 0;
+  pairing_ = false;
+  if (opt_.drdy == nullptr) return;
+  uint32_t edges = 0, at = 0;
+  if (!opt_.drdy->read(edges, at)) {
+    noCapture_ = true;
+    return;
+  }
+  drdy_ = Drdy::Waiting;
+  edgesSeen_ = edges;
+  lastEdgeUs_ = now;
+  drdySinceUs_ = now;
+}
+
 bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
-  if (!due(now)) return false;
+  // Paced (coproc.md §4): a new edge is a read now, whatever the period says; none, a read only as
+  // a backstop. Waiting: the first edge starts pacing; none in `drdyProbeUs`, free.
+  uint32_t edges = 0, edgeUs = 0, fresh = 0;
+  if (drdy_ == Drdy::Waiting || drdy_ == Drdy::Paced) {
+    if (opt_.drdy->read(edges, edgeUs)) {
+      fresh = edges - edgesSeen_;
+    } else {
+      drdy_ = Drdy::Off;
+      noCapture_ = true;
+    }
+  }
+  if (drdy_ == Drdy::Waiting) {
+    if (fresh > 0) {
+      drdy_ = Drdy::Paced;
+    } else if (static_cast<int32_t>(now - drdySinceUs_) >= static_cast<int32_t>(opt_.drdyProbeUs)) {
+      drdy_ = Drdy::Free;
+    }
+  }
+  bool onEdge = drdy_ == Drdy::Paced && fresh > 0;
+  if (drdy_ == Drdy::Paced && !onEdge) {
+    int32_t quiet = static_cast<int32_t>(now - lastEdgeUs_);
+    if (quiet >= static_cast<int32_t>(opt_.drdyLostUs)) {
+      drdy_ = Drdy::Free;
+    } else if (quiet < static_cast<int32_t>(opt_.drdyBackstopUs)) {
+      return false;
+    }
+  }
+  if (!onEdge && !due(now)) return false;
   waitUntilUs_ = now + opt_.readPeriodUs;  // a period from this read's start
+  if (onEdge) {
+    edgesSeen_ = edges;
+    lastEdgeUs_ = edgeUs;
+    drdyEdges_ += fresh;
+    edgesSinceSample_ += fresh;
+    // Before the I2C transaction: the core starts the servo read at this edge's instant.
+    if (listener_ != nullptr) listener_->onDrdy(edges);
+  }
   uint8_t buf[b::BURST_LEN];
   ++reads_;
   uint32_t t0 = port_.micros();
@@ -278,6 +354,19 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
   uint32_t phaseUs = ((time % b::TICKS_PER_SAMPLE) * 625u) / 16u;
   if (bounded && phaseUs > t1 - after) phaseUs = t1 - after;
   out.atUs = t1 - phaseUs;
+  // Paced and no edge during the read: the sample is the edge's, and the edge's captured time is
+  // its instant — the data-ready marks the sample. An edge during the read leaves it unclear which
+  // sample the burst took, so the sensor time's account stands for this one.
+  bool stamped = false;
+  if (onEdge) {
+    uint32_t again = 0, againUs = 0;
+    stamped = opt_.drdy->read(again, againUs) && again == edges;
+  }
+  if (stamped) {
+    int32_t skew = static_cast<int32_t>(edgeUs - out.atUs);
+    noteMax(drdySkewUsMax_, static_cast<uint32_t>(skew < 0 ? -skew : skew));
+    out.atUs = edgeUs;
+  }
   uint32_t periods = 1;
   if (haveIndex_) {
     uint32_t d = (index - lastIndex_) & INDEX_MASK;
@@ -286,6 +375,11 @@ bool Bmi270::readData(uint32_t now, Bmi270Sample& out) {
       missed_ += d - 1;
     }
   }
+  // Edges against samples: since the last sample, as many edges as sample periods by the chip's
+  // clock — or the pin is not the data-ready, or edges went missing (coproc.md §6.6).
+  if (pairing_ && drdy_ == Drdy::Paced && edgesSinceSample_ != periods) ++drdyMismatch_;
+  pairing_ = drdy_ == Drdy::Paced;
+  edgesSinceSample_ = 0;
   haveIndex_ = true;
   lastIndex_ = index;
   lastNewUs_ = now;
@@ -333,6 +427,32 @@ void Bmi270::stats(ImuStats& out) const {
   out.chipId = chipId_;
   out.internalStatus = internalStatus_;
   out.crossSense = crossSense_;
+  if (opt_.drdy == nullptr) {
+    out.drdy = "off";
+  } else if (noCapture_) {
+    out.drdy = "no capture";
+  } else if (state_ != State::Running) {
+    out.drdy = "waiting";
+  } else {
+    switch (drdy_) {
+      case Drdy::Paced:
+        out.drdy = "paced";
+        break;
+      case Drdy::Free:
+        out.drdy = "free (no edge)";
+        break;
+      case Drdy::Waiting:
+        out.drdy = "waiting";
+        break;
+      case Drdy::Off:
+      default:
+        out.drdy = "off";
+        break;
+    }
+  }
+  out.drdyEdges = drdyEdges_;
+  out.drdyMismatch = drdyMismatch_;
+  out.drdySkewUsMax = drdySkewUsMax_;
 }
 
 // ---------------------------------------------------------------------------------------------

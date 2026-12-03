@@ -140,6 +140,17 @@ class Bus {
     (void)out;
     return false;
   }
+
+  // Paced reads (coproc.md §4): a read of every joint started as soon as the line is free, ahead of
+  // the driver's own schedule, so the servos are sampled at the IMU's instant. Returns a token for
+  // readDone(), which is true once the read begun after the request has finished — every answer
+  // in, or its deadline passed. Neither waits. The default, for a bus whose reads are instant (the
+  // fake), is always done.
+  virtual uint32_t requestRead() { return 0; }
+  virtual bool readDone(uint32_t token) {
+    (void)token;
+    return true;
+  }
 };
 
 // The IMU after fusion, already in the trunk frame (§3.3.1 `imu`).
@@ -153,6 +164,17 @@ struct ImuSample {
   // false when there is no sample (an IMU starting, restarting or failed).
   bool hasAge;
   uint32_t ageUs;
+};
+
+// Told of each data-ready edge of an IMU that is paced by one (coproc.md §4): the core, which
+// starts the servo read and the frame there.
+class DrdyListener {
+ public:
+  virtual ~DrdyListener() = default;
+  // A data-ready edge the IMU is about to read; `edge` counts them (wrapping, gaps where edges came
+  // faster than the loop). Called before the IMU's own read of the sample, so a servo read started
+  // here starts at the sample's instant, not after the IMU's I2C transaction.
+  virtual void onDrdy(uint32_t edge) = 0;
 };
 
 // What a real IMU driver can say about itself, for a person reading the hello result's `imu`
@@ -180,6 +202,14 @@ struct ImuStats {
   int16_t crossSense = 0;       // the gyro's cross-axis factor, from the chip
   bool ready = false;
   float bias[3] = {};           // the gyro bias in use, rad/s, trunk frame
+  // Pacing by the data-ready pin (coproc.md §4, §6.6), since firmware 0.15. `drdy` "" reports none
+  // of these (a driver without a pin); otherwise "off" (no pin, or no capture), "waiting" (starting,
+  // or running and no edge yet), "paced", "free (no edge)" (none came, or they stopped); "no
+  // capture" when the board could not set its capture up.
+  const char* drdy = "";
+  uint32_t drdyEdges = 0;       // edges counted while running
+  uint32_t drdyMismatch = 0;    // samples whose edges since the last were not its sample periods
+  uint32_t drdySkewUsMax = 0;   // the largest |edge - the sensor time's account of the sample|
 };
 
 class Imu {
@@ -194,6 +224,8 @@ class Imu {
     (void)out;
     return false;
   }
+  // Who to tell of each data-ready edge; an IMU that is not paced by one never calls it.
+  virtual void setDrdyListener(DrdyListener* listener) { (void)listener; }
 };
 
 // The host link: where the core's lines go. `write` is handed one whole line, newline included;

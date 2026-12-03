@@ -16,7 +16,13 @@
 //   with bias, noise and the cross-axis error the driver must take back out; drdy bits set on a new
 //   sample and cleared by reading the data; the 24-bit sensor time at 25.6 kHz;
 // - faults: absent, a wrong chip id, a config that will not load, failing reads or writes, data
-//   that stops.
+//   that stops;
+// - INT1 (firmware 0.15, coproc.md §6.6): once INT1_IO_CTRL enables its output and INT_MAP_DATA maps
+//   data-ready to it, a rising edge at each sample's instant, as the board's capture would count
+//   and stamp it (`int1`, a coproc::DrdyPin). Two behaviours, since the datasheet leaves it to be
+//   seen on the bench: `Pulse`, an edge every sample whatever was read, and `Level`, the pin held
+//   high until the data is read (an edge only when it had been read since). `intWired` false is a
+//   pin that never reaches the board; `glitch()` an edge that is no sample.
 #pragma once
 
 #include <stdint.h>
@@ -63,6 +69,10 @@ class Bmi270 : public coproc::I2cPort {
   int failReads = 0;         // the next N reads fail
   int failWrites = 0;        // the next N writes fail
   bool failAllReads = false;
+  enum class IntMode { Pulse, Level };
+  IntMode intMode = IntMode::Pulse;
+  bool intWired = true;     // INT1 reaches the board's pin
+  bool intCapture = true;   // the board's capture could be set up
 
   // --- What it saw ----------------------------------------------------------------------------------
   uint32_t resets = 0;
@@ -75,10 +85,63 @@ class Bmi270 : public coproc::I2cPort {
 
   void advance(uint64_t us) { t_us += us; }
 
+  // The board's capture of INT1: edges counted, the newest stamped on micros().
+  struct Int1 : coproc::DrdyPin {
+    explicit Int1(Bmi270* c) : chip(c) {}
+    bool read(uint32_t& edges, uint32_t& lastUs) override {
+      if (!chip->intCapture) return false;
+      chip->updatePin();
+      edges = chip->intWired ? chip->intEdges_ : 0;
+      lastUs = chip->intWired ? chip->intLastEdgeUs_ : 0;
+      return true;
+    }
+    Bmi270* chip;
+  };
+  Int1 int1{this};
+
+  // An edge that is no sample: noise, or the wrong pin.
+  void glitch() {
+    updatePin();
+    ++intEdges_;
+    intLastEdgeUs_ = micros();
+  }
+  uint32_t intEdges() {
+    updatePin();
+    return intEdges_;
+  }
+  bool intHigh() {
+    updatePin();
+    return pinHigh_;
+  }
+
+  // Brings INT1 up to now: an edge for each sample instant since the last look, as the mode has it.
+  void updatePin() {
+    uint64_t k = ticks() / b::TICKS_PER_SAMPLE;
+    bool enabled = sampling() && !frozen && (regs_[b::REG_INT1_IO_CTRL] & 0x08) != 0 &&
+                   (regs_[b::REG_INT_MAP_DATA] & b::INT_MAP_DATA_DRDY_INT1) != 0;
+    if (!enabled || !havePinK_) {
+      pinK_ = k;
+      havePinK_ = true;
+      if (!enabled) pinHigh_ = false;
+      return;
+    }
+    if (k <= pinK_) return;
+    if (intMode == IntMode::Pulse) {
+      intEdges_ += static_cast<uint32_t>(k - pinK_);
+      intLastEdgeUs_ = instantMicros(k);
+    } else if (!pinHigh_) {
+      ++intEdges_;
+      intLastEdgeUs_ = instantMicros(pinK_ + 1);
+      pinHigh_ = true;
+    }
+    pinK_ = k;
+  }
+
   // --- I2cPort --------------------------------------------------------------------------------------
   bool write(uint8_t addr, uint8_t reg, const uint8_t* data, size_t len) override {
     ++transactions;
     charge(len + 2);
+    updatePin();
     if (!present(addr)) return false;
     if (failWrites > 0) {
       --failWrites;
@@ -110,6 +173,7 @@ class Bmi270 : public coproc::I2cPort {
   bool read(uint8_t addr, uint8_t reg, uint8_t* data, size_t len) override {
     ++transactions;
     charge(len + 3);
+    updatePin();
     if (!present(addr)) return false;
     if (failAllReads) return false;
     if (failReads > 0) {
@@ -125,6 +189,7 @@ class Bmi270 : public coproc::I2cPort {
     }
     if (coversData) {
       ++dataReads;
+      pinHigh_ = false;  // `Level`: the read releases the pin
       regs_[b::REG_STATUS] &= static_cast<uint8_t>(~(b::STATUS_DRDY_ACC | b::STATUS_DRDY_GYR));
     }
     return true;
@@ -144,6 +209,12 @@ class Bmi270 : public coproc::I2cPort {
     return loadedOk() && (regs_[b::REG_PWR_CTRL] & b::PWR_CTRL_ACC_GYR) == b::PWR_CTRL_ACC_GYR;
   }
   uint64_t ticks() const { return t_us * b::SENSORTIME_HZ / 1000000u + tickOffset; }
+  // When sample k (the sensor time reaching k · 128) was made, on micros().
+  uint32_t instantMicros(uint64_t k) const {
+    uint64_t at = k * b::TICKS_PER_SAMPLE;
+    uint64_t t = at > tickOffset ? ((at - tickOffset) * 1000000u + b::SENSORTIME_HZ - 1) / b::SENSORTIME_HZ : 0;
+    return static_cast<uint32_t>(t) + microsOffset;
+  }
 
   // A power cycle: what a brown-out of the chip alone would do.
   void powerUp() {
@@ -161,6 +232,7 @@ class Bmi270 : public coproc::I2cPort {
     loadPending_ = false;
     page_ = 0;
     haveLatch_ = false;
+    pinHigh_ = false;
   }
 
  private:
@@ -303,6 +375,11 @@ class Bmi270 : public coproc::I2cPort {
   bool haveLatch_ = false;
   uint64_t latched_ = 0;
   uint64_t rng_ = 0x9E3779B97F4A7C15ull;
+  bool havePinK_ = false;
+  uint64_t pinK_ = 0;
+  bool pinHigh_ = false;
+  uint32_t intEdges_ = 0;
+  uint32_t intLastEdgeUs_ = 0;
 };
 
 }  // namespace sim

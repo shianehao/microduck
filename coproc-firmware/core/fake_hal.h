@@ -150,8 +150,27 @@ class FakeBus : public Bus {
 
 // An upright, motionless trunk. The gyro carries a counter in its last digit so it is never a
 // constant block: a frozen gyro is how the host notices a stopped sampler.
+//
+// Paced (`paced` and a `clock`, for the pty's `--paced` and the tests): a simulated data-ready at
+// `periodUs` on the clock's µs (coproc.md §4) — poll() tells the listener of each edge, in turn, as
+// the BMI270 driver does, and a sample's age runs from its edge.
 class FakeImu : public Imu {
  public:
+  void setDrdyListener(DrdyListener* l) override { listener = l; }
+
+  // Every loop pass, when paced: the edges since the last call, the newest told.
+  void poll() {
+    if (!paced || clock == nullptr) return;
+    uint32_t now = clock->nowUs();
+    uint32_t edge = now / periodUs;
+    if (haveEdge && edge == lastEdge) return;
+    edges += haveEdge ? edge - lastEdge : 1;
+    haveEdge = true;
+    lastEdge = edge;
+    lastEdgeUs = edge * periodUs;
+    if (listener != nullptr) listener->onDrdy(edges);
+  }
+
   bool read(ImuSample& out) override {
     if (fail) return false;
     ++n;
@@ -166,9 +185,10 @@ class FakeImu : public Imu {
     out.quat[2] = 0.0f;
     out.quat[3] = 0.0f;
     out.ready = ready;
-    // Made up as it is read, like the fake servos.
+    // Made up as it is read, like the fake servos; paced, as of its simulated edge.
     out.hasAge = true;
     out.ageUs = sampleAgeUs;
+    if (paced && clock != nullptr && haveEdge) out.ageUs = clock->nowUs() - lastEdgeUs;
     return true;
   }
   // Names itself, for the same reason as FakeBus: its upright trunk is not a measurement.
@@ -178,13 +198,26 @@ class FakeImu : public Imu {
     out.state = "running";
     out.ready = ready;
     out.reads = n;
-    out.samples = n;
+    out.samples = paced ? edges : n;  // paced, a sample is made at each edge
+    if (paced) {
+      out.drdy = "paced";
+      out.drdyEdges = edges;
+    }
     return true;
   }
   bool ready = true;
   bool fail = false;
   uint32_t sampleAgeUs = 0;  // what read says its sample's age is
   uint32_t n = 0;
+  // The simulated data-ready.
+  bool paced = false;
+  Clock* clock = nullptr;
+  uint32_t periodUs = 5000;
+  DrdyListener* listener = nullptr;
+  bool haveEdge = false;
+  uint32_t lastEdge = 0;
+  uint32_t lastEdgeUs = 0;
+  uint32_t edges = 0;
 };
 
 }  // namespace coproc

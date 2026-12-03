@@ -67,7 +67,10 @@ Coproc::Coproc(Bus& bus, Imu& imu, Clock& clock, Link& link, const Config& confi
       clock_(clock),
       link_(link),
       cfg_(config),
-      arena_(arenaBuf_, sizeof arenaBuf_) {}
+      arena_(arenaBuf_, sizeof arenaBuf_) {
+  drdyHook_.core = this;
+  imu_.setDrdyListener(&drdyHook_);
+}
 
 void Coproc::begin() {
   uint32_t now = clock_.nowMs();
@@ -108,6 +111,22 @@ void Coproc::restartInput() {
 void Coproc::tick() {
   uint32_t now = clock_.nowMs();
   runWatchdog(now);
+  if (framePending_) {
+    // A paced frame waits for the servo read its edge started — without holding anything up: the
+    // watchdog above has run and a `cmd` is applied as it arrives. The bus's own deadline ends a
+    // read whose answers do not all come; a period is the most this waits even so.
+    if (!bus_.readDone(frameToken_) &&
+        since(clock_.nowUs(), frameAtUs_) < static_cast<int32_t>(cfg_.stateIntervalMs * 1000u)) {
+      return;
+    }
+    framePending_ = false;
+    uint32_t sent = counters_.framesSent;
+    streamState(now);
+    if (counters_.framesSent != sent) ++counters_.framesPaced;
+    // The timer becomes the backstop: it fires only if the next paced frame is late.
+    nextStateMs_ = now + cfg_.stateIntervalMs + cfg_.pacedBackstopMs;
+    return;
+  }
   if (since(now, nextStateMs_) >= 0) {
     streamState(now);
     nextStateMs_ += cfg_.stateIntervalMs;
@@ -115,6 +134,21 @@ void Coproc::tick() {
     // now rather than bursting frames to catch up — a burst is only older frames.
     if (since(now, nextStateMs_) >= 0) nextStateMs_ = now + cfg_.stateIntervalMs;
   }
+}
+
+// The IMU is about to read the sample whose data-ready edge this is (coproc.md §4). Every
+// IMU_SAMPLES_PER_STATE-th edge starts the servo read now — before the IMU's I2C transaction, so both
+// are sampled at the edge — and the frame waits in tick() for the read to finish. Edges counted by
+// the hardware, so one the loop was too late to see apart still moves the count on.
+void Coproc::onDrdy(uint32_t edge) {
+  bool frame = !haveEdge_ || edge / IMU_SAMPLES_PER_STATE != lastEdge_ / IMU_SAMPLES_PER_STATE;
+  haveEdge_ = true;
+  lastEdge_ = edge;
+  if (!frame) return;
+  // A frame still waiting (its read not finished in a whole period) is replaced by this one.
+  frameToken_ = bus_.requestRead();
+  frameAtUs_ = clock_.nowUs();
+  framePending_ = true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -677,6 +711,7 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
   link["rx_size_fixed"] = linkStats_.rxSizeFixed;
   link["connects"] = linkStats_.connects;
   link["fast_cmds"] = counters_.fastCmds;
+  link["frames_paced"] = counters_.framesPaced;
   if (detail == HelloDetail::Link) return;
   // A real bus driver's counters beside the link's, for the same reader: what the servo bus has
   // been through, off a board whose only port is this one.
@@ -712,8 +747,17 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
       b["deadline_us"] = bs.deadlineUs;
       b["first_us_min"] = bs.firstUsMin;
       b["first_us_max"] = bs.firstUsMax;
-      JsonArray hist = b["first_us_hist"].to<JsonArray>();
-      for (size_t i = 0; i < BusStats::FIRST_HIST; ++i) hist.add(bs.firstHist[i]);
+      // One raw value rather than an array of six: an array costs the arena a slot an element,
+      // which the widest answer (test_bmi270) cannot spare.
+      char hist[BusStats::FIRST_HIST * 11 + 2];
+      size_t hn = 0;
+      for (size_t i = 0; i < BusStats::FIRST_HIST; ++i) {
+        int k = snprintf(hist + hn, sizeof hist - hn, "%c%lu", i == 0 ? '[' : ',',
+                         static_cast<unsigned long>(bs.firstHist[i]));
+        if (k > 0) hn += static_cast<size_t>(k);
+      }
+      if (hn + 1 < sizeof hist) hist[hn++] = ']';
+      b["first_us_hist"] = ArduinoJson::serialized(static_cast<const char*>(hist), hn);
       b["done_us_min"] = bs.doneUsMin;
       b["done_us_max"] = bs.doneUsMax;
       if (bs.portCounts) {
@@ -755,6 +799,13 @@ void Coproc::fillHello(JsonDocument& doc, uint64_t id, HelloDetail detail) {
     m["cross_sense"] = ims.crossSense;
     JsonArray bias = m["bias"].to<JsonArray>();
     for (size_t i = 0; i < 3; ++i) bias.add(ims.bias[i]);
+    // Since 0.15, pacing by the data-ready pin (coproc.md §4, §6.6), from a driver that has one.
+    if (ims.drdy[0] != '\0') {
+      m["drdy"] = ims.drdy;
+      m["drdy_edges"] = ims.drdyEdges;
+      m["drdy_mismatch"] = ims.drdyMismatch;
+      m["drdy_skew_us_max"] = ims.drdySkewUsMax;
+    }
   }
   // Since 0.13, where the loop's time goes (coproc.md §6.7), when the sketch runs the meter: each
   // stage's total µs and cheapest pass in ns, in CpuMeter::Stage's order. Counts and totals wrap
