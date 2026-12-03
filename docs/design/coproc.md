@@ -279,8 +279,9 @@ is not a fault, and the verdict does not change. `slow.torque_read` (§3.3.1) is
 not part of the snapshot: `coproc.torque_read` is the newest `slow`'s mask, `torque_read_age_ms` how
 long ago it arrived, and `torque_read_agrees` whether it agrees with the torque the board's latch
 reports (a mask with any joint on reads as on). All three are absent while the firmware sends none —
-unknown, not off. They are reported, never judged: a disagreement is not in `concerns` and does not
-reach `healthy`. `robotctl health` prints `torque read back: on 0x1000 (agrees, 0.3 s ago)`, says
+unknown, not off. They are not in `concerns` and do not reach `healthy`, but `robot.enable` judges
+them at the one moment that matters (§7): a fresh mask that says a present joint holds no torque
+while the latch says the robot is torqued refuses the start of walking. `robotctl health` prints `torque read back: on 0x1000 (agrees, 0.3 s ago)`, says
 `DISAGREES` when it does not, and a `ctl` line with the bus' read-back members. The snapshot's age
 is told to the second under a minute (`just now` only for the first two).
 
@@ -1440,4 +1441,11 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   round-robin, and reports them as `slow.torque_read` and `bus`' read-back members (§6.5). The
   host logs a disagreement and `robot.health` carries the read-back (`coproc.torque_read`,
   `torque_read_agrees` and the bus' `ctl_*` members, §3.2.1; API 77, `robotctl health`'s `torque read
-  back` line), reported and never judged: nothing acts on a mismatch. Not yet run against a real servo.
+  back` line). One thing acts on it: `robot.enable` turning the policy on is refused, as an ordinary
+  `IntentResult` refusal (no API change), when the read-back is present, no older than 3 s
+  (`TORQUE_READ_MAX_AGE_MS`; older is unknown) and says a present joint holds no torque while the
+  latch says the robot is torqued; the reason names the joints and says to run `robotctl health`,
+  check the servo supply and `robot.init` again. Absent, stale or latch-unknown read-backs never
+  refuse, and neither does a robot already walking: a disagreement that starts mid-walk is only
+  logged and does not stop the robot. Whether it should is an open question for the owner. Not yet
+  run against a real servo.

@@ -1684,6 +1684,60 @@ impl CoprocSample {
     }
 }
 
+/// How old the servos' torque read-back may be and still count as evidence when `robot.enable`
+/// is asked to start walking (`docs/design/coproc.md` §7). The firmware sends it about once a
+/// second while the bus is healthy, so three seconds is a few missed reports; older than that the
+/// link is down or the firmware stopped sending, and a stale mask says nothing about now. Older
+/// reads as unknown, and unknown never refuses.
+const TORQUE_READ_MAX_AGE_MS: u64 = 3_000;
+
+/// Why the servos' read-back torque forbids starting to walk, or `None` to let it start.
+///
+/// Refuses only on a claim that is present and wrong: a read-back that is fresh, a latch that says
+/// the robot is torqued, and a present joint the servos say is not holding torque. No co-processor
+/// (Dynamixel bus), no read-back (firmware before 0.18, or not every joint re-read since the last
+/// write), an old one, or a latch that says limp (a robot about to be brought up from limp reads
+/// zero, which is the truth) are all unknown or fine, not evidence.
+fn torque_read_refusal(health: Option<&proto::CoprocHealth>) -> Option<String> {
+    let health = health?;
+    let mask = health.torque_read?;
+    if health.torque_read_age_ms? > TORQUE_READ_MAX_AGE_MS {
+        return None;
+    }
+    // The latch is not on the wire, but it follows from the mask and whether they agree (a mask
+    // with any joint on reads as on): agreeing means latch == (mask != 0).
+    let latch = if health.torque_read_agrees? {
+        mask != 0
+    } else {
+        mask == 0
+    };
+    if !latch {
+        return None;
+    }
+    // The present joints when the firmware says (0.16+); else all the read-back can show is that
+    // none of them hold torque.
+    let missing = match health.bus.as_ref().and_then(|b| b.present) {
+        Some(present) => present & !mask,
+        None if mask == 0 => (1u32 << proto::JOINT_NAMES.len()) - 1,
+        None => 0,
+    };
+    if missing == 0 {
+        return None;
+    }
+    let names: Vec<&str> = proto::JOINT_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| missing & (1 << i) != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    Some(format!(
+        "not starting to walk: the servos report no torque on {} (read-back mask {mask:#06x}) \
+         while the robot is meant to be torqued — run `robotctl health`, check the servo supply, \
+         then `robotctl robot init` again",
+        names.join(", ")
+    ))
+}
+
 /// The co-processor backend's status in the wire's vocabulary. Field for field: the backend
 /// keeps its own types because `duck-control` does not speak IPC.
 fn coproc_health(status: &duck_control::coproc::CoprocStatus) -> proto::CoprocHealth {
@@ -7005,7 +7059,16 @@ fn dispatch(
             // Never refused for being down. Start on a robot lying on the floor is exactly
             // how someone asks it to stand back up, and it brings the robot up and hands it
             // to the standing policy like any other enable.
-            let result = {
+            // Starting to walk is refused when the servos' own read-back says a joint is not
+            // holding the torque the robot is meant to have. Turning off is never refused, and
+            // neither is an enable on a robot already walking: if the read-back starts to
+            // disagree mid-walk the board's warning is logged and nothing else acts on it yet.
+            let refusal = (on && !intents.enabled())
+                .then(|| torque_read_refusal(state.coproc.load_full().map(|s| s.now()).as_ref()))
+                .flatten();
+            let result = if let Some(reason) = refusal {
+                proto::IntentResult::refused(reason)
+            } else {
                 intents.set_enabled(on);
                 // No init here: stopping is what returns the robot to its home pose (the
                 // loop commands it directly on the disable — the prototype's "returning
@@ -9137,6 +9200,149 @@ mod tests {
         // The latch not known: nothing to compare with.
         status.torque = None;
         assert_eq!(coproc_health(&status).torque_read_agrees, None);
+    }
+
+    /// Ask `robot.enable` on, as the pad's Start or `autod` does, with the co-processor sample the
+    /// loop would have published.
+    fn enable_with_read_back(
+        mask: Option<u32>,
+        latch: Option<bool>,
+        age: Duration,
+        present: Option<u32>,
+    ) -> (proto::IntentResult, bool) {
+        use duck_control::coproc::{BoardCounters, BusCounters, CoprocStatus};
+        let s = state();
+        let intents = Intents::new();
+        let status = CoprocStatus {
+            connected: true,
+            links: 1,
+            stats: Some(BoardCounters {
+                bus: Some(BusCounters {
+                    present,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            stats_age: Some(Duration::from_secs(1)),
+            torque_read: mask,
+            torque_read_age: mask.map(|_| age),
+            torque: latch,
+            ..Default::default()
+        };
+        s.coproc.store(Some(Arc::new(CoprocSample::of(&status))));
+        let result: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotEnable(proto::EnableParams {
+                on: true,
+                toggle: false,
+            }),
+        )
+        .result_as()
+        .expect("robot.enable answers with an IntentResult");
+        (result, intents.enabled())
+    }
+
+    /// A fresh read-back that says a present joint holds no torque while the latch says the robot
+    /// is torqued refuses the start, naming the joints and what to do; the intent stays off.
+    #[test]
+    fn enable_is_refused_when_the_servos_read_back_disagrees() {
+        let fresh = Duration::from_millis(300);
+        // Every servo off while the latch is on.
+        let (result, enabled) = enable_with_read_back(Some(0), Some(true), fresh, Some(0x7fff));
+        assert!(!result.accepted);
+        assert!(!enabled, "the policy must not be started");
+        let reason = result.reason.unwrap();
+        for part in [
+            "left_hip_yaw",
+            "0x0000",
+            "robotctl health",
+            "servo supply",
+            "robotctl robot init",
+        ] {
+            assert!(reason.contains(part), "{part:?} missing from {reason:?}");
+        }
+        // One present joint off, the rest on: the mask still says "on" overall, and the joint is
+        // named alone.
+        let (result, enabled) =
+            enable_with_read_back(Some(0b0111), Some(true), fresh, Some(0b1111));
+        assert!(!result.accepted && !enabled);
+        let reason = result.reason.unwrap();
+        assert!(reason.contains(proto::JOINT_NAMES[3]), "{reason}");
+        assert!(!reason.contains(proto::JOINT_NAMES[2]), "{reason}");
+        // Firmware that does not say which joints are present: all-off is still plain.
+        let (result, _) = enable_with_read_back(Some(0), Some(true), fresh, None);
+        assert!(!result.accepted);
+    }
+
+    /// Agreeing, absent, stale and limp read-backs all let the start through: only a claim that is
+    /// present and wrong refuses.
+    #[test]
+    fn enable_is_allowed_unless_the_read_back_is_present_fresh_and_wrong() {
+        let fresh = Duration::from_millis(300);
+        let present = Some(0b1111);
+        let allowed = |case: (Option<u32>, Option<bool>, Duration, Option<u32>)| {
+            let (result, enabled) = enable_with_read_back(case.0, case.1, case.2, case.3);
+            assert!(result.accepted, "{case:?}: {:?}", result.reason);
+            assert!(enabled, "{case:?}");
+        };
+        // Agrees.
+        allowed((Some(0b1111), Some(true), fresh, present));
+        // Absent: the firmware sends none, or has not re-read every joint.
+        allowed((None, Some(true), fresh, present));
+        // The latch unknown: nothing to compare with.
+        allowed((Some(0), None, fresh, present));
+        // Stale: a disagreement older than the bound is unknown.
+        allowed((
+            Some(0),
+            Some(true),
+            Duration::from_millis(TORQUE_READ_MAX_AGE_MS + 1),
+            present,
+        ));
+        // Limp and reading limp: enable is how a robot is brought up from there.
+        allowed((Some(0), Some(false), fresh, present));
+        // Not walking-relevant: a joint that is not present is not missed.
+        allowed((Some(0b0111), Some(true), fresh, Some(0b0111)));
+    }
+
+    /// No co-processor (Dynamixel bus): nothing published, nothing judged; and turning the policy
+    /// off or enabling a robot already walking is never refused.
+    #[test]
+    fn enable_is_unchanged_without_a_coprocessor_and_off_is_never_refused() {
+        let s = state();
+        let intents = Intents::new();
+        assert!(s.coproc.load_full().is_none());
+        let enable = |intents: &Intents, on| -> proto::IntentResult {
+            dispatch(
+                &s,
+                intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotEnable(proto::EnableParams { on, toggle: false }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        assert!(enable(&intents, true).accepted);
+        assert!(intents.enabled());
+
+        // Already walking, and the read-back now disagrees: not acted on.
+        use duck_control::coproc::CoprocStatus;
+        let status = CoprocStatus {
+            torque_read: Some(0),
+            torque_read_age: Some(Duration::ZERO),
+            torque: Some(true),
+            ..Default::default()
+        };
+        s.coproc.store(Some(Arc::new(CoprocSample::of(&status))));
+        assert!(enable(&intents, true).accepted, "mid-walk is not acted on");
+        assert!(intents.enabled());
+        assert!(enable(&intents, false).accepted, "off is never refused");
+        assert!(!intents.enabled());
+        assert!(
+            !enable(&intents, true).accepted,
+            "but a start from stopped is"
+        );
     }
 
     /// `robot.rest` on a robot that cannot sit (no policy driving) is what is left of a rest: a
