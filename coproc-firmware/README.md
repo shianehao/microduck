@@ -1112,9 +1112,19 @@ here enables torque, and neither `robot init` nor anything else that does is run
    servo sits at one phase, 9.8 ms), the IMU's between 0 and ~9 ms, frames every ~10 ms with no
    `seq` gaps. `--stream` sends `cmd`s with torque null and no targets — nothing moves — and adds
    the link's round trip, expected around a millisecond.
-3. **`robotd` on the board**, idle for N minutes (5 is enough for the percentiles):
+3. **`robotd` on the board**, idle for N minutes (5 is enough for the percentiles).
+
+   > **Warning: with a real servo below 6.6 V, `robotd` powers off the machine it runs on.** The
+   > board reports the servo's own supply, so a 5 V bench supply reads as an empty battery;
+   > `safety.battery_empty_shutdown` is on by default, and `robotd` then runs
+   > `systemctl poweroff`, which a desktop session is allowed to do. It happens within a second of
+   > starting, because the average is seeded from the first reading (2026-12-03: it shut the bench
+   > computer down at 5.1 V). The fake bus reports 7.6 V, so runs without a servo never show this.
+   > For a bench run, turn the rule off in the bench's params file, as below, or feed the servo
+   > above 6.6 V. **Never copy that setting to a robot on a battery.**
+
    ```sh
-   printf '[bus]\ncoproc = "/dev/ttyACM0"\n' > /tmp/robotd.toml
+   printf '[bus]\ncoproc = "/dev/ttyACM0"\n\n[safety]\nbattery_empty_shutdown = false\n' > /tmp/robotd.toml
    cargo build -p robotd -p robotctl
    RUST_LOG=info target/debug/robotd --params /tmp/robotd.toml --no-policy \
      --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json
