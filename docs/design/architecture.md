@@ -534,6 +534,10 @@ designed in than retrofitted.
   "sit" — never raw joint commands. `robotd` remains authoritative on fall
   detection, joint/thermal limits, and safe poses. A confused agent must not be
   able to command something the robot will execute into a wall.
+- **Powering the machine off is authorised explicitly.** `robotd` shuts the board down (on
+  `robot.shutdown`, or an empty pack) only when started with `--allow-poweroff`, which the robot's
+  unit passes and nothing else does; without it the sequence ends limp and `robot.health` says so
+  (`robotd-design.md` §2.4).
 - **Explicit authority arbitration.** Physical controller, app, remote peer, and
   the autonomous behaviour layer all want control. Defined priority and handoff,
   not last-writer-wins. Local/physical should be able to preempt remote.

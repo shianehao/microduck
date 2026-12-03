@@ -704,7 +704,18 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// robot shows nothing. Nothing is refused in either direction. On the co-processor itself, a
 /// firmware before 0.14 sends no `age_us` and its board parts stay absent; a protocol that
 /// differs is logged and served.
-pub const API_VERSION: u32 = 71;
+///
+/// # v72 — a power-off that was asked for and not done
+///
+/// [`HealthResult::poweroff_suppressed`]: `robotd` powers the machine off, on `robot.shutdown` or an
+/// empty pack, only when it was started with `--allow-poweroff` (the robot's unit does; a laptop, a
+/// simulator and a bench run from a terminal do not). Without it the sequence stops at a limp
+/// robot and this says which trigger it was. Reported, never judged. Optional and absent
+/// otherwise, so a v71 client reading a v72 robot ignores it and a v72 client reading a v71 robot
+/// shows nothing. **Install consequence:** a `robotd` that replaces a v71 one on a robot must come
+/// with the v72 `robotd.service`, whose `ExecStart` carries `--allow-poweroff`; a v72 `robotd`
+/// under the old unit file no longer powers the robot off. Nothing is refused in either direction.
+pub const API_VERSION: u32 = 72;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -4999,6 +5010,13 @@ pub struct HealthResult {
     /// from an older `robotd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coproc: Option<CoprocHealth>,
+    /// Set when a power-off was asked for — `robot.shutdown`, or an empty pack — and not done
+    /// because this `robotd` was not started with `--allow-poweroff`: which trigger it was
+    /// (`robot.shutdown` or `battery empty`). The robot has sat, cut torque and gone limp as it
+    /// would before a power-off; the machine is still on. Reported, never judged. Absent
+    /// otherwise, and from an older `robotd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poweroff_suppressed: Option<String>,
 }
 
 /// The control loop's rate and timing.
@@ -5334,6 +5352,24 @@ impl CoprocHealth {
             .is_some_and(|b| b.driver.as_deref() == Some(Self::FAKE_DRIVER))
     }
 
+    /// The `driver` a co-processor built with the Feetech driver in its read-only mode names
+    /// itself with (`coproc.md` §3.2.1).
+    pub const READ_ONLY_DRIVER: &'static str = "feetech read-only";
+
+    /// The co-processor said its servo bus is **read-only**: the firmware reads the servos and
+    /// sends nothing that moves them, and so refuses every `cmd` that carries goals or gain. On
+    /// such a bus a refused count that climbs with the ticks is the design, not a fault. `false`
+    /// when it said otherwise or said nothing.
+    pub fn bus_is_read_only(&self) -> bool {
+        self.bus
+            .as_ref()
+            .is_some_and(|b| b.driver.as_deref() == Some(Self::READ_ONLY_DRIVER))
+            || self
+                .firmware
+                .as_deref()
+                .is_some_and(|f| f.split_whitespace().any(|w| w == "feetech-ro"))
+    }
+
     /// The co-processor said its IMU is a fake (an upright, still trunk), as for
     /// [`Self::bus_is_fake`].
     pub fn imu_is_fake(&self) -> bool {
@@ -5372,7 +5408,9 @@ impl CoprocHealth {
                 plural(self.garbled, "line", "lines")
             ));
         }
-        if self.refused > 0 {
+        // Not on a read-only bus: refusing every `cmd` with goals or gain is what that build does,
+        // and the count stays visible next to the line that says so.
+        if self.refused > 0 && !self.bus_is_read_only() {
             out.push(format!(
                 "it refused {}",
                 plural(self.refused, "request", "requests")
@@ -9129,6 +9167,37 @@ mod tests {
             ..fake
         };
         assert!(half.bus_is_fake() && !half.imu_is_fake());
+    }
+
+    /// A read-only build refuses every `cmd` with goals or gain: that is recognised from the bus
+    /// driver or the firmware string, and its refusals are not a concern; a writable bus's are.
+    #[test]
+    fn a_read_only_bus_is_recognised_and_its_refusals_are_not_a_concern() {
+        let ro = CoprocHealth {
+            connected: true,
+            refused: 15371,
+            firmware: Some("microduck-coproc/0.15 usbfix feetech-ro".into()),
+            ..Default::default()
+        };
+        assert!(ro.bus_is_read_only());
+        assert_eq!(ro.concerns(), Vec::<String>::new());
+
+        let by_driver = CoprocHealth {
+            firmware: None,
+            bus: Some(CoprocBusCounters {
+                driver: Some("feetech read-only".into()),
+                ..Default::default()
+            }),
+            ..ro.clone()
+        };
+        assert!(by_driver.bus_is_read_only());
+
+        let writable = CoprocHealth {
+            firmware: Some("microduck-coproc/0.15 usbfix feetech".into()),
+            ..ro
+        };
+        assert!(!writable.bus_is_read_only());
+        assert_eq!(writable.concerns(), vec!["it refused 15371 requests"]);
     }
 
     /// A `robot.state` frame from a `robotd` predating odometry has no `odom`

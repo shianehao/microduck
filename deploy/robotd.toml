@@ -392,9 +392,11 @@ mode = "walk"
 # limp_fall_standup_retries = 3
 # limp_fall_standup_resume_ms = 1000
 
-# Sit down gracefully and power the machine off when the battery EMA reaches the empty
-# floor (6.6 V — the same value the battery percentage maps to 0%). The EMA moves over
-# ~10 s, so a load sag cannot trip it; reaching 6.6 requires a genuinely spent pack.
+# Sit down gracefully and shut down when the battery EMA reaches the empty floor (6.6 V —
+# the same value the battery percentage maps to 0%), once it has been fed for ~10 s. The EMA
+# moves over ~10 s, so a load sag cannot trip it; reaching 6.6 requires a genuinely spent
+# pack. The machine is powered off only by a robotd started with `--allow-poweroff`, which the
+# robot's unit is; any other robotd stops at limp and says so in `robotctl health`.
 # battery_empty_shutdown = true
 
 [audio]

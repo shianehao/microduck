@@ -744,8 +744,27 @@ over — it must never be what strands a robot paused.
 
 A spent pack is the other thing that moves the robot without being asked: with
 `safety.battery_empty_shutdown` (on by default), reaching the empty floor on the smoothed
-voltage sits the robot down and powers the board off. The EMA moves over ~10 s, so a load sag
-cannot trip it — reaching 6.6 V requires a genuinely empty pack.
+voltage sits the robot down and shuts it down, as `robot.shutdown` does. The EMA moves over
+~10 s, so a load sag cannot trip it — reaching 6.6 V requires a genuinely empty pack. That holds
+only once the EMA has settled: it is seeded from the first reading, so a supply that *starts* low
+is that reading. The check therefore waits until the EMA has been fed for
+`BATTERY_EMPTY_WARMUP_SAMPLES` (10, one time constant, ~10 s at one sample a second) before it
+may act.
+
+**Powering the machine off needs `--allow-poweroff`.** The shutdown sequence — sit, torque off
+(`cut_torque_before_poweroff`), the goodbye peck, limp — runs for both triggers (`robot.shutdown`
+and the empty pack) whatever the flags; its last step, `systemctl poweroff`, runs only when
+`robotd` was started with `--allow-poweroff`, checked in one place (`power_off_if_allowed`). The
+robot's unit (`robotd/systemd/robotd.service`) passes it, so a robot behaves as before; a laptop,
+a simulator container (`scripts/duck-sim`) and a robotd run from a terminal on a bench do not, and
+cannot switch off the machine they run on. Without it the last step is an ERROR in the log ("would
+power off now … not started with --allow-poweroff"), the robot stays limp and `powered_off`, and
+`robot.health` carries `poweroff_suppressed` (the trigger: `robot.shutdown` or `battery empty`),
+which `robotctl health` prints as a `power` line. Reported, never judged. This exists because on a
+bench the co-processor reports the servo's own supply as the battery, so one servo on 5 V looked
+like an empty pack and a terminal `robotd` powered the desktop off within a second
+([`coproc-firmware/README.md`](../../coproc-firmware/README.md)). A dev push installs the same
+unit file, flag included, which is intended: it is the robot.
 
 ### 2.5 The robot model
 

@@ -1127,17 +1127,16 @@ here enables torque, and neither `robot init` nor anything else that does is run
    the link's round trip, expected around a millisecond.
 3. **`robotd` on the board**, idle for N minutes (5 is enough for the percentiles).
 
-   > **Warning: with a real servo below 6.6 V, `robotd` powers off the machine it runs on.** The
-   > board reports the servo's own supply, so a 5 V bench supply reads as an empty battery;
-   > `safety.battery_empty_shutdown` is on by default, and `robotd` then runs
-   > `systemctl poweroff`, which a desktop session is allowed to do. It happens within a second of
-   > starting, because the average is seeded from the first reading (2026-12-03: it shut the bench
-   > computer down at 5.1 V). The fake bus reports 7.6 V, so runs without a servo never show this.
-   > For a bench run, turn the rule off in the bench's params file, as below, or feed the servo
-   > above 6.6 V. **Never copy that setting to a robot on a battery.**
+   > **Note:** the board reports the servo's own supply as the battery, so a 5 V bench supply
+   > reads as an empty pack. `robotd` run like this, without `--allow-poweroff`, never powers the
+   > machine off: it sits, cuts torque and goes limp, logs an ERROR, and `robotctl health` shows a
+   > `power` line saying it would have. (2026-12-03: before that flag, a terminal `robotd` shut the
+   > bench computer down at 5.1 V within a second.) The empty check also waits ~10 s for the
+   > battery average to settle. Never add `--allow-poweroff` to a bench run; only the robot's unit
+   > passes it. No `battery_empty_shutdown = false` is needed.
 
    ```sh
-   printf '[bus]\ncoproc = "/dev/ttyACM0"\n\n[safety]\nbattery_empty_shutdown = false\n' > /tmp/robotd.toml
+   printf '[bus]\ncoproc = "/dev/ttyACM0"\n' > /tmp/robotd.toml
    cargo build -p robotd -p robotctl
    RUST_LOG=info target/debug/robotd --params /tmp/robotd.toml --no-policy \
      --socket /tmp/robotd.sock --vetbook /tmp/vetbook.json

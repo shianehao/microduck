@@ -141,6 +141,15 @@ const HOME_RAMP: Duration = Duration::from_secs(2);
 /// `microduck_runtime`.
 const BATTERY_EMA_ALPHA: f64 = 0.1;
 
+/// How many slow samples ([`RATE_WINDOW`] apart) the battery EMA must have been fed before the
+/// empty-pack check may act on it: one time constant of [`BATTERY_EMA_ALPHA`], ~10 s.
+///
+/// The EMA is seeded from the first reading, so for its first seconds it *is* that reading and a
+/// supply that starts low — a bench servo on 5 V, a pack plugged in under load — would read as
+/// an empty pack at once. A real pack is spent for far longer than this, and waiting costs
+/// nothing; powering the machine off on a first sample cannot be taken back.
+const BATTERY_EMPTY_WARMUP_SAMPLES: u32 = (1.0 / BATTERY_EMA_ALPHA + 0.5) as u32;
+
 /// How often Goal PWM follows the battery ([`duck_control::goal_pwm_for`]). The EMA it reads
 /// already moves over ~10 s, and a pack drains over an hour: anything faster rewrites fifteen
 /// servos to learn nothing, anything much slower leaves a fresh pack's first minutes uncapped.
@@ -422,6 +431,18 @@ struct Args {
     /// Report that it is not safe to restart, as if the robot were moving.
     #[arg(long)]
     busy: bool,
+
+    /// Allow this `robotd` to power the machine off: on `robot.shutdown`, and on an empty pack
+    /// (`[safety] battery_empty_shutdown`).
+    ///
+    /// **Off unless given.** Without it the whole shutdown sequence still runs — sit, torque off,
+    /// the goodbye peck, limp — and the last step is an ERROR in the log and
+    /// `robot.health`'s `poweroff_suppressed` instead of `systemctl poweroff`. The robot's unit
+    /// (`robotd/systemd/robotd.service`) passes it; a laptop, a simulator container and a bench
+    /// robotd run from a terminal do not, so none of them can switch off the machine they run on.
+    /// `docs/design/robotd-design.md` has the mechanism.
+    #[arg(long)]
+    allow_poweroff: bool,
 
     /// Where the vet book lives — the robot's lifetime record (`vetbook.rs`). Defaults to
     /// `/var/lib/robot/vetbook.json` on a robot; under `--fake` and `--sim` the book is kept in
@@ -787,6 +808,16 @@ struct RobotState {
     /// distinction that has to survive to the wire, since zero volts and unknown volts look
     /// nothing alike to whoever is deciding whether to charge the robot.
     battery_v: AtomicU64,
+    /// Slow samples the battery EMA has been fed since startup. The empty-pack check waits for
+    /// [`BATTERY_EMPTY_WARMUP_SAMPLES`] of them.
+    battery_samples: AtomicU32,
+    /// Whether this `robotd` may power the machine off (`--allow-poweroff`). Set once at startup;
+    /// false everywhere but a robot's unit.
+    allow_poweroff: AtomicBool,
+    /// Why a power-off was asked for and not done, once one has been: `robot.shutdown` or the
+    /// empty pack, because [`Self::allow_poweroff`] is off. Stays until `robotd` restarts, like the
+    /// `powered_off` it goes with. Reported in `robot.health`, never judged.
+    poweroff_suppressed: ArcSwapOption<String>,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
     /// joint it was. Zero means *not read yet*, same as the battery.
     motor_max_c: AtomicU64,
@@ -986,6 +1017,9 @@ impl RobotState {
             bus_missing: ArcSwap::from_pointee(Vec::new()),
             imu_missing: AtomicBool::new(false),
             battery_v: AtomicU64::new(0),
+            battery_samples: AtomicU32::new(0),
+            allow_poweroff: AtomicBool::new(false),
+            poweroff_suppressed: ArcSwapOption::empty(),
             motor_max_c: AtomicU64::new(0),
             motor_mean_c: AtomicU64::new(0),
             motor_hottest: AtomicU32::new(0),
@@ -1079,6 +1113,10 @@ impl RobotState {
                     missing: self.imu_missing.load(Ordering::Relaxed),
                 }),
                 coproc: self.coproc.load_full().map(|sample| sample.now()),
+                poweroff_suppressed: self
+                    .poweroff_suppressed
+                    .load_full()
+                    .map(|why| (*why).clone()),
             };
 
         let unhealthy = |reason: String| describe(false, false, Some(reason));
@@ -1388,8 +1426,21 @@ async fn main() -> ExitCode {
         (!args.fake && args.sim.is_none()).then(|| PathBuf::from(vetbook::DEFAULT_PATH))
     });
     state.vetbook = vetbook::Book::open(vetbook_path, env!("CARGO_PKG_VERSION"));
+    state
+        .allow_poweroff
+        .store(args.allow_poweroff, Ordering::Relaxed);
     let state = Arc::new(state);
 
+    if args.allow_poweroff {
+        tracing::info!(
+            "--allow-poweroff: robot.shutdown and an empty pack will power this machine off"
+        );
+    } else {
+        tracing::warn!(
+            "started without --allow-poweroff: this robotd will never power the machine off \
+             (robot.shutdown and an empty pack stop at limp and say so in robot.health)"
+        );
+    }
     if args.unhealthy {
         tracing::warn!("--unhealthy: will report unhealthy, so updates will roll back");
     }
@@ -2586,6 +2637,27 @@ fn try_controller(
     }
 }
 
+/// The last step of a shutdown: power the machine off — if this `robotd` was started with
+/// `--allow-poweroff` — or say, loudly and in `robot.health`, that it would have.
+///
+/// The single place the flag is checked, so both triggers (`robot.shutdown`, an empty pack) and
+/// both paths (sit first, or nothing to sit with) are covered by one rule. Everything before this
+/// call has already happened either way: torque is cut, the goodbye peck played, the robot limp.
+fn power_off_if_allowed(state: &RobotState, poweroff: &PowerOff, why: &str) {
+    if state.allow_poweroff.load(Ordering::Relaxed) {
+        poweroff();
+        return;
+    }
+    tracing::error!(
+        why,
+        "would power off now ({why}), but this robotd was not started with --allow-poweroff; \
+         the robot stays limp and the machine stays on"
+    );
+    state
+        .poweroff_suppressed
+        .store(Some(Arc::new(why.to_owned())));
+}
+
 /// How many times the torque cut on the way to a power-off is tried before giving up.
 const POWEROFF_TORQUE_ATTEMPTS: u32 = 3;
 
@@ -2833,6 +2905,8 @@ async fn control_loop<T: RobotIo>(
     // Whether the sequence under way ends in a power-off (`robot.shutdown`, an empty pack) or limp
     // with the servos rebooted (`robot.rest`). Both sit and ease into the rest pose first.
     let mut shutdown_power_off = true;
+    // What asked for the power-off under way, for the log and `robot.health` if it is suppressed.
+    let mut shutdown_why = "robot.shutdown";
     let mut shutdown_rest: Option<RestRamp> = None;
     // What the previous tick commanded, which is where the rest ramp starts.
     let mut last_targets = DEFAULT_POSITION;
@@ -3715,9 +3789,13 @@ async fn control_loop<T: RobotIo>(
 
         // The sit-then-power-off sequence: `robot.shutdown`, or a genuinely empty pack.
         // The battery reading is a ~10 s EMA refreshed once a second, so a load sag cannot
-        // reach the floor — a pack that gets there is spent.
+        // reach the floor — a pack that gets there is spent. That holds only once the EMA has
+        // settled: it is seeded from the first reading, so a supply that *starts* low is
+        // `BATTERY_EMPTY_WARMUP_SAMPLES` of readings from being believed. The final step is
+        // `power_off_if_allowed`, which does nothing to the machine without `--allow-poweroff`.
         let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
         let battery_empty = params.safety.battery_empty_shutdown
+            && state.battery_samples.load(Ordering::Relaxed) >= BATTERY_EMPTY_WARMUP_SAMPLES
             && battery_v > 0.0
             && battery_v <= duck_control::model::BATTERY_EMPTY_V;
         //
@@ -3725,10 +3803,15 @@ async fn control_loop<T: RobotIo>(
         // powered off. A power-off asked for during a rest stays latched and runs once the rest
         // has ended — on a limp robot, so straight to the power-off.
         let (shutdown, rest) = if !powered_off && shutdown_sit.is_none() {
-            (
-                intents.take_shutdown() || battery_empty,
-                intents.take_rest(),
-            )
+            let asked = intents.take_shutdown();
+            if asked || battery_empty {
+                shutdown_why = if asked {
+                    "robot.shutdown"
+                } else {
+                    "battery empty"
+                };
+            }
+            (asked || battery_empty, intents.take_rest())
         } else {
             (false, false)
         };
@@ -3780,7 +3863,7 @@ async fn control_loop<T: RobotIo>(
                 bringup = Bringup::Limp;
                 powered_off = true;
                 vettally.power_off();
-                poweroff();
+                power_off_if_allowed(&state, &poweroff, shutdown_why);
             }
         }
         let shutdown_sit_hold = controller.as_ref().map_or(SHUTDOWN_SIT, |c| {
@@ -3815,7 +3898,7 @@ async fn control_loop<T: RobotIo>(
                     bringup = Bringup::Limp;
                     powered_off = true;
                     vettally.power_off();
-                    poweroff();
+                    power_off_if_allowed(&state, &poweroff, shutdown_why);
                 }
                 _ => {}
             }
@@ -5118,6 +5201,21 @@ fn limit_name(limit: duck_control::safety::Limit) -> &'static str {
     }
 }
 
+/// The mean of the servo temperatures that were read, as the readout's `mean`.
+///
+/// A joint that is not on the bus reports exactly 0.0 (the co-processor sends zero for it, and
+/// `hello`'s `bus` carries no present mask to say otherwise), and a servo case is never at
+/// 0 °C, so zero is read as "no reading" and left out: one servo on a bench is 29 °C, not
+/// 2 °C. No readings at all is 0.0, which [`RobotState::motor_thermal`] already reads as
+/// "not read yet".
+fn mean_present_c(temps_c: &[f64]) -> f64 {
+    let (sum, n) = temps_c
+        .iter()
+        .filter(|&&t| t != 0.0)
+        .fold((0.0, 0u32), |(sum, n), &t| (sum + t, n + 1));
+    if n == 0 { 0.0 } else { sum / f64::from(n) }
+}
+
 /// Sample and publish everything that does not need sampling every tick, once per
 /// [`RATE_WINDOW`].
 ///
@@ -5166,6 +5264,7 @@ fn publish_slow_sensors<T: RobotIo>(
                 slow.volts
             };
             state.battery_v.store(smoothed.to_bits(), Ordering::Relaxed);
+            state.battery_samples.fetch_add(1, Ordering::Relaxed);
 
             // Temperature is not smoothed: a servo's case is already a slow signal, and an
             // EMA would only delay the one reading anybody cares about — the joint climbing
@@ -5176,7 +5275,7 @@ fn publish_slow_sensors<T: RobotIo>(
                     if t > high { (joint, t) } else { (best, high) }
                 },
             );
-            let mean_c = slow.temps_c.iter().sum::<f64>() / slow.temps_c.len() as f64;
+            let mean_c = mean_present_c(&slow.temps_c);
             state.motor_max_c.store(max_c.to_bits(), Ordering::Relaxed);
             state
                 .motor_mean_c
@@ -8467,6 +8566,7 @@ mod tests {
             false,
             false,
         ));
+        s.allow_poweroff.store(true, Ordering::Relaxed);
         let intents = Arc::new(Intents::new());
         intents.request_shutdown();
 
@@ -8497,6 +8597,190 @@ mod tests {
             powered.load(Ordering::Relaxed),
             "poweroff must have been asked for"
         );
+    }
+
+    /// Runs the control loop on a fake robot with no policy, and returns what a power-off test
+    /// watches: the loop, whether `poweroff` was called, and (after the loop ends) the torque the
+    /// bus was last told.
+    fn spawn_power_loop(
+        s: &Arc<RobotState>,
+        intents: &Arc<Intents>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicBool>,
+        std::sync::mpsc::Receiver<Option<bool>>,
+    ) {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        let powered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&powered);
+        let poweroff: PowerOff = Arc::new(move || observed.store(true, Ordering::Relaxed));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (loop_state, loop_intents) = (Arc::clone(s), Arc::clone(intents));
+        let handle = tokio::spawn(async move {
+            let mut io = FakeIo::at(DEFAULT_POSITION);
+            control_loop(
+                Borrowed(&mut io),
+                loop_state,
+                loop_intents,
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(2),
+                poweroff,
+            )
+            .await;
+            tx.send(io.torque).unwrap();
+        });
+        (handle, powered, rx)
+    }
+
+    /// Lets the loop tick `n` more times.
+    async fn tick_more(s: &RobotState, n: u64) {
+        let until = s.ticks.load(Ordering::Relaxed) + n;
+        while s.ticks.load(Ordering::Relaxed) < until {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn fresh_state() -> Arc<RobotState> {
+        Arc::new(state())
+    }
+
+    /// **Without `--allow-poweroff` nothing powers the machine off** — the bench report was a
+    /// desktop switching off under a terminal `robotd`. Everything else of the shutdown still
+    /// happens: torque is cut and the robot is left limp, and `robot.health` says the power-off
+    /// was asked for and not done.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_without_the_flag_cuts_torque_and_never_powers_off() {
+        let s = fresh_state();
+        let intents = Arc::new(Intents::new());
+        intents.request_shutdown();
+        let (handle, powered, rx) = spawn_power_loop(&s, &intents);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.health().poweroff_suppressed.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tick_more(&s, 20).await;
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert!(!powered.load(Ordering::Relaxed), "poweroff must not run");
+        assert_eq!(rx.recv().unwrap(), Some(false), "torque was cut");
+        let health = s.health();
+        assert_eq!(
+            health.poweroff_suppressed.as_deref(),
+            Some("robot.shutdown")
+        );
+        assert!(
+            health.healthy,
+            "reported, never judged: {:?}",
+            health.reason
+        );
+    }
+
+    /// With the flag the same request powers off, and `robot.health` has nothing to report.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_with_the_flag_powers_off_and_reports_nothing_suppressed() {
+        let s = fresh_state();
+        s.allow_poweroff.store(true, Ordering::Relaxed);
+        let intents = Arc::new(Intents::new());
+        intents.request_shutdown();
+        let (handle, powered, rx) = spawn_power_loop(&s, &intents);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !powered.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert!(powered.load(Ordering::Relaxed), "poweroff was asked for");
+        assert_eq!(rx.recv().unwrap(), Some(false), "torque was cut first");
+        assert_eq!(s.health().poweroff_suppressed, None);
+    }
+
+    /// **A supply that starts low is not an empty pack.** The battery EMA is seeded from the first
+    /// reading, so a bench servo on 5 V reads as under `BATTERY_EMPTY_V` from the first sample;
+    /// the empty check waits until the EMA has been fed for `BATTERY_EMPTY_WARMUP_SAMPLES`
+    /// (about ten seconds) and acts after it, with the flag.
+    #[tokio::test(start_paused = true)]
+    async fn a_supply_that_starts_low_is_not_empty_until_the_warm_up_has_passed() {
+        let s = fresh_state();
+        s.allow_poweroff.store(true, Ordering::Relaxed);
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        s.battery_samples
+            .store(BATTERY_EMPTY_WARMUP_SAMPLES - 1, Ordering::Relaxed);
+        let intents = Arc::new(Intents::new());
+        let (handle, powered, _rx) = spawn_power_loop(&s, &intents);
+
+        tick_more(&s, 50).await;
+        assert!(
+            !powered.load(Ordering::Relaxed),
+            "5 V inside the warm-up must not power off"
+        );
+
+        s.battery_samples
+            .store(BATTERY_EMPTY_WARMUP_SAMPLES, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !powered.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+        assert!(powered.load(Ordering::Relaxed), "5 V after it is empty");
+    }
+
+    /// An empty pack without the flag is the same as `robot.shutdown` without it: limp, said so,
+    /// the machine left on — and the reason names the pack.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_pack_without_the_flag_never_powers_off() {
+        let s = fresh_state();
+        s.battery_v.store(5.0f64.to_bits(), Ordering::Relaxed);
+        s.battery_samples
+            .store(BATTERY_EMPTY_WARMUP_SAMPLES, Ordering::Relaxed);
+        let intents = Arc::new(Intents::new());
+        let (handle, powered, rx) = spawn_power_loop(&s, &intents);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.health().poweroff_suppressed.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tick_more(&s, 20).await;
+        s.shutdown.store(true, Ordering::Relaxed);
+        handle.await.unwrap();
+
+        assert!(!powered.load(Ordering::Relaxed));
+        assert_eq!(rx.recv().unwrap(), Some(false));
+        assert_eq!(
+            s.health().poweroff_suppressed.as_deref(),
+            Some("battery empty")
+        );
+    }
+
+    /// The warm-up counts samples as they are published, and the temperature mean covers only
+    /// the joints that report: one servo at 29 °C on a bench is 29 °C, not 2 °C.
+    #[test]
+    fn slow_sensors_count_the_warm_up_and_average_only_present_joints() {
+        let s = state();
+        let mut io = FakeIo::at(DEFAULT_POSITION);
+        let mut temps_c = [0.0; NUM_JOINTS];
+        temps_c[12] = 29.0;
+        io.slow = Some(duck_control::SlowSensors {
+            volts: 5.1,
+            temps_c,
+        });
+        let mut safety = Safety::new(io, SafetyConfig::default());
+
+        for n in 1..=BATTERY_EMPTY_WARMUP_SAMPLES {
+            publish_slow_sensors(&mut safety, &s);
+            assert_eq!(s.battery_samples.load(Ordering::Relaxed), n);
+        }
+        let motors = s.health().motors.expect("a reading");
+        assert_eq!((motors.max_c, motors.mean_c), (29.0, 29.0));
+
+        assert_eq!(mean_present_c(&[0.0; NUM_JOINTS]), 0.0);
+        assert_eq!(mean_present_c(&[30.0, 0.0, 40.0]), 35.0);
     }
 
     /// `robot.rest` on a robot that cannot sit (no policy driving) is what is left of a rest: a
@@ -8559,6 +8843,7 @@ mod tests {
             false,
             false,
         ));
+        s.allow_poweroff.store(true, Ordering::Relaxed);
         let intents = Arc::new(Intents::new());
         intents.set_enabled(true);
         intents.request_shutdown();
