@@ -891,7 +891,7 @@ torque limit and P/D/I, reported as `slow.torque_read` and `bus`' `kp_read`, `kd
 `tools/step_analysis.py` its analysis, both tested against a simulated servo
 (`tools/test_step.py`). **One servo has been read on the bench**
 (read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), and **has had
-torque once**, in step 5's run on 2026-12-04.
+torque twice**, in step 5's runs on 2026-12-04.
 
 **The build switch.** Off by default. In the sketch, or without editing it:
 
@@ -932,9 +932,10 @@ Each step says what it can move. **Steps 1–4 cannot move anything**: the build
 goals, torque on and gains never leave the board; at most torque *off* is sent. **Steps 1–4 were
 done on 2026-12-02, on ID 12 and at 5 V; what was seen, and where it differs from what the steps
 expected, is in [the bench record](#what-happened-on-the-bench-2026-12-02) below. Step 5 enables
-torque and needs the owner's go-ahead**, given at the bench for that step; it was run once, on
+torque and needs the owner's go-ahead**, given at the bench for that step; it was run twice, on
 2026-12-04, on a battery instead of the current-limited supply ([what it
-showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)).
+showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [and at P 5 and
+6](#step-5-at-p-5-and-6-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1193,7 +1194,7 @@ What this run cannot settle, and the bench run that would: whether the gain foll
 BAM assumes (the same run current-limited at 7.4 V: rise times should be 8.3/7.4 = 1.12× longer,
 the fitted `s` unchanged); friction against delay, and how friction grows with load and speed
 (`--large-steps`, and a known mass on an arm, BAM's own pendulum — the only way to separate kt from
-the gain); P 5 and 6 themselves (`--kp 142 170`); and another servo.
+the gain); P 5 and 6 themselves (run since, below); and another servo.
 
 - **Read-back under torque**: `slow.torque_read` read 1 for this joint under torque and 0 after —
   the question coproc.md §6.5 had open. The gains read back as sent at each kp (2, 4, 7; D 0;
@@ -1204,6 +1205,55 @@ the gain); P 5 and 6 themselves (`--kp 142 170`); and another servo.
 servo's RAM still held the run's last settings** (`kp_read` 7, `kd_read` 0, `limit_read` 339) after
 the board was re-flashed: the read-only build does not restore them; a servo power cycle does.
 Not done: the reboot, `--large-steps`, and anything on a current-limited supply.
+
+### Step 5 at P 5 and 6, 2026-12-04, 8.3 V battery, no current limit
+
+**Again on the 2S Li battery at 8.3 V with no current limit.** Same servo, board and firmware
+(0.21), 80 minutes after the run above, the owner typing `torque on`: `step --kp 142 170`, defaults
+otherwise, from −0.4249 rad. Files in
+[`bench/2026-12-04-step-joint12-p56/`](bench/2026-12-04-step-joint12-p56/).
+
+**Around the run.** The servo's power was cycled first; read-only, it then read `kp_read` 32,
+`kd_read` 40, `limit_read` 1000, torque off, `ctl_mismatch` 0, no `hw` bits, 8.3 V, 30 °C, 1990 of
+1990 answered. One start was refused with `no hello answer`: a second copy of the tool, left waiting
+at its prompt, held the port; nothing moved. The run: 1187 frames, no abort, torque off read back,
+largest current reading 442 mA (unit unverified), and the owner heard no buzzing or other unusual
+noise. After: 19460 of 19460 answered, 34 °C at most, `twim_*` 0 (`read_max_us` 484). Back on the
+read-only build the servo's RAM held `kp_read` 6, `kd_read` 0, `limit_read` 339; after a second
+power cycle, 32 / 40 / 1000.
+
+| kp (P) | moved | steady error | dead time, ms | rise, s | settling, s | overshoot | peak, rad/s |
+|---|---|---|---|---|---|---|---|
+| 142 (5) | 0.97–1.03 | 1 step (1.5 mrad) | 16–22 | 0.17–0.28 | 0.26–0.59 | ≤ 0.06 | 0.30–0.40 |
+| 170 (6) | 0.97 | 1 step (1.5 mrad) | 20–26 | 0.13–0.15 | 0.20–0.24 | ≤ 0.03 | 0.39–0.50 |
+
+The one outlier is the first −0.05 rad step at P 5 (rise 0.28 s, settling 0.59 s, overshoot 0.06):
+near the end it crept back and forth by a few encoder steps once, passing the target by up to 3
+steps before resting 1 step past it. It did not repeat; cause unknown.
+
+**Analysis** ([`report.txt`](bench/2026-12-04-step-joint12-p56/report.txt) is this run alone;
+[`report-pooled.txt`](bench/2026-12-04-step-joint12-p56/report-pooled.txt) fits both runs' 20 steps
+together — `step_analysis.py` takes one recording, so the pooling was a throwaway wrapper around its
+`analyse`, which on the first run alone reproduces `report-refit.txt`'s fits):
+
+| friction-fitted | first run (P 2/4/7) | this run (P 5/6) | pooled |
+|---|---|---|---|
+| best: Feetech kp/128, RMSE | 1.50 mrad | 1.79 mrad | 1.65 mrad |
+| next best, as a multiple | 1.60× | 1.20× | 1.53× |
+| free scale `s`, Feetech | 0.90 | 0.79 | 0.87 |
+| free scale `s`, LuwuDynamics | 0.71 | 0.62 | 0.68 |
+| delay, Feetech / Luwu, ms | 11.0 / 6.8 | 6.5 / 2.0 | 10.5 / 5.3 |
+
+Per kp at the pooled friction and delay, `s` is 0.91 / 0.89 / **0.80 / 0.82** / 0.87 (Feetech) and
+0.73 / 0.70 / **0.63 / 0.64** / 0.67 (LuwuDynamics) at P 2 / 4 / **5 / 6** / 7.
+
+- **The verdict is unchanged: kp/128, Feetech's parameters**, friction fitted (as published, still
+  the friction: 14.7 mrad alone, 21.8 pooled).
+- **`s` did not stay at 0.90 / 0.71.** This run gives about 12 % less. It is not a trend in P (P 7
+  of the first run sits above P 5 and 6), so it reads as a difference between the two runs: P 5's
+  rise times overlap P 4's. What differs is the start angle (−0.38 against −0.42 rad), a servo
+  power cycle and the time; supply (8.3 V both) and temperature (32–34 against 33 °C) read alike.
+  The data cannot say which, if any. Interleaving kp in one sitting, at two start angles, would.
 
 ### What happened on the bench (2026-12-02)
 
