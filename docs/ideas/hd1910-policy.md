@@ -33,8 +33,9 @@ page is what that costs, what the microduck-replica project (`fanhao375/microduc
 
 Sources: R/docs/HD-1910训练前数据清单.md and the replica's actuator-selection notes, coproc.md §6.5. The co-processor's
 mapping is P ≈ kp · 0.0353, so `gain 200` → P 7; the replica's BAM script reads the XL330 as
-kp/256, on which 200 → 4. Neither has been checked against a step response yet; the bench tool
-that will (step 1 of §4) compares both, under both parameter sets.
+kp/256, on which 200 → 4. The first step response (2026-12-04, §4.1) measured the HD-1910's side:
+the P written gives 0.90 of the duty per radian the derivation intends, and 0.71 of what
+LuwuDynamics' model — the one the replica trained on — assumes.
 
 ## 3. What the replica found
 
@@ -70,9 +71,11 @@ that will (step 1 of §4) compares both, under both parameter sets.
    frictions borrowed from Luwu (a JSON of the real set replaces it), and a free horn cannot
    separate the motor constant from the gain, so "kp/128" means the duty per radian the derivation
    intends, not a register's meaning. The current unit stays open: the analysis does not use it.
+   **Run once** (2026-12-04, at 8.3 V with no current limit, not the 7.4 V / 1 A planned): §4.1.
 2. **Do not expect the XL330 set to walk.** Gain units, torque, D and supply all differ.
 3. **For a first test only**, the replica's path: the community HD-1910 policy at a P5-equivalent
-   gain with D 0 — licence permitting.
+   gain with D 0 — licence permitting. Equivalent to its training model's P 5, on the one servo
+   measured, is P 7 (§4.1).
 4. **To own it, retrain** in `microduck_rl` from the replica's HD-1910 task, with our measured
    conditions: our mass, our action scale and filters (the community policy was trained at scale 1
    with filters off and run at ~0.83 effective), D 0, a 7.0–8.4 V supply, and the actuator
@@ -89,8 +92,8 @@ that will (step 1 of §4) compares both, under both parameter sets.
      installed set), absent or an unknown bus is accepted.
    - An HD-1910 bus resolves `gain` 142 (P 5 through P = kp · 0.0353, with D 0 in the firmware) and
      `action_scale` 0.83 (the community policy's effective scale) when `[policy]` does not set
-     them; an explicit value wins. **Both are provisional**, until step 1's step response measures
-     the gain mapping.
+     them; an explicit value wins. **Both are provisional**; step 1's first step response proposes
+     200 and 0.83 (§4.1), and the defaults are unchanged until the owner decides.
    - Voltage adapt needed no change: `nominal_voltage` is 7.4 V, which is also the HD-1910's
      nominal, and the 6.0–9.5 V clamp covers its 7.0–8.4 V. Whether the rule itself — scale the
      action by nominal/measured — fits a Feetech servo at a fixed P is not known (§5).
@@ -101,10 +104,60 @@ that will (step 1 of §4) compares both, under both parameter sets.
 6. **Power** before any of it walks: a battery or ≥ 10 A bus, a soft start, input capacitance
    (see the commissioning page).
 
+### 4.1 What step 5 says about the presets
+
+One servo (ID 12), one run, a free horn, ±0.05 rad, kp 50 / 100 / 200 (P 2 / 4 / 7), on a 2S
+battery at **8.3 V with no current limit** — `coproc-firmware/README.md` "Step 5 seen on the bench"
+has the data and the reasoning, coproc.md §6.5 the summary. What it measured, as far as the
+policy is concerned:
+
+- **The servo's gain against the training model.** At a given P the HD-1910 gives **0.71** of the
+  duty per radian LuwuDynamics' BAM M6 assumes (0.73 / 0.71 / 0.67 at P 2 / 4 / 7), with the
+  supply's 8.3 V taken into account. Against Feetech's own nominal it is 0.90: the register does
+  what Feetech says; LuwuDynamics' fitted error gain (1.32 × Feetech's) is what is high.
+- **Friction** on a free horn is 2–7 % of what either parameter set carries. The training model is
+  much stickier than this servo at small loads; how the friction grows under a walking load was
+  not measured.
+- **Tracking.** The servo stops 1–2 encoder steps (1.5–3 mrad) short of its goal and does not
+  overshoot: there is no static shortfall for an action scale to make up.
+
+**Gain (provisional 142, P 5).** The community policy was trained at `kp_fw` 5 on LuwuDynamics'
+model. To give this servo that model's duty per radian — the same stiffness and time constant
+against back-EMF — P would be 5 / 0.71 ≈ **7.0**, i.e. **gain 200** (any gain from 185 to 211 writes
+P 7). At 142 (P 5) the servo is 0.71 × the trained stiffness, its time constant 1.4 × the
+trained one. So the data **proposes 200**, with the confidence split:
+
+- that P 5 is softer than the training model by about 0.7: **fair** — the linear part of the
+  response is measured well (both parameter sets imply the same g/kt, within 4 %), but on one
+  servo, at one supply, on a free horn;
+- that matching the model's linear stiffness is the right target: **low**. The model is 30–60 ×
+  stickier at small loads than the servo, so a policy trained against it may already push harder
+  than this servo needs, and more gain on a servo with little friction makes shaking more likely.
+  The replica, on the real robot, went the other way — P5/D20 shook, P3/D0 did not (§3) — though
+  its shaking came with D 20, which ours never writes.
+
+So: 200 is the number the bench supports; whether to move the default from 142 is the owner's,
+and the honest next step is the robot — the community policy at 142, 170 (P 6) and 200 (P 7),
+watching tremor and stance — or first a loaded bench run (below). The code defaults are unchanged.
+
+**`action_scale` (provisional 0.83).** The step response does not measure it. The servo reaches its
+goal within 1–2 steps, so there is no static loss to scale up for; the dynamic lag is the gain's
+to fix, not the action scale's. Keep **0.83** (the community policy's effective scale, which is what
+the policy saw); if the gain goes up, do not raise the action scale with it.
+
+**What would settle more** (bench, not run): the same step at 7.4 V on a current-limited supply —
+if the gain follows the supply as BAM assumes, rise times stretch by 8.3/7.4 and the fitted scale
+stays 0.71, and voltage adapt's nominal/measured rule (§5) gets its first evidence;
+`--large-steps` and a known mass on an arm (BAM's pendulum), for friction under load and to
+separate the motor constant from the gain; `--kp 142 170` for P 5 and 6 themselves; a second servo
+for the spread.
+
 ## 5. Open
 
-The gain mapping (the 142 preset stands on it); whether voltage adapt's nominal/measured scale is
-right for a servo whose torque follows the supply at a fixed P; which actuator fit matches our servos; the HD-1910's internal PD loop rate
+Whether the 142 preset should become 200 (§4.1: the bench's linear gain says so, the friction and
+the replica's tremor say be careful); whether voltage adapt's nominal/measured scale is
+right for a servo whose torque follows the supply at a fixed P; which actuator fit matches our servos under load (on a free horn: neither set's friction, Feetech's
+gain); the HD-1910's internal PD loop rate
 (factory reg 81 unread); our build's mass and inertia (the replica changed eight printed parts);
 the community policy's licence for anything beyond a test; and whether the replica's intermittent
 sync-read failures were its board's or would follow the bus to the Nano 33 BLE.

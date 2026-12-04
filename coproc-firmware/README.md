@@ -1097,9 +1097,11 @@ showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)).
    gives each step's rise time, overshoot, settling time, steady error and peak velocity; a simple
    model's effective P; and which of four BAM M6 hypotheses — LuwuDynamics' or Feetech's
    parameters, × the gain the firmware's P gives as kp/128 intends or half of it (kp/256) — fits
-   best. `python3 coproc-firmware/tools/step_analysis.py step-joint12/run.json` re-runs it.
-   Expect the kp 50 steps to barely move: P 2 on 0.05 rad is a duty of 1.6 %, under static
-   friction in both parameter sets.
+   best, first with each set's friction as published, then with the friction scaled by a fitted
+   factor (the verdict), with the gain scale per kp. `python3
+   coproc-firmware/tools/step_analysis.py step-joint12/run.json` re-runs it (about a minute).
+   Both parameter sets predicted that the kp 50 steps would barely move (P 2 on 0.05 rad is a duty
+   of 1.6 %, under their static friction); on the bench they moved 94 % (below).
 
    **Send back:** the whole `--out` directory, the terminal output, and `coproc_tool.py stats` after
    (`queue_full`, `refused` 0). A dry run of the same path, against a simulated servo, needs no
@@ -1140,21 +1142,59 @@ first start was answered `torque` rather than `torque on`, and nothing that move
 **The run** (defaults: kp 50, 100, 200 → P 2, 4, 7, D 0; `pwm` 300 → torque limit 33.9 %; ±0.05
 rad from −0.3835 rad): 1671 frames over 17 s, no abort, **"torque off, read back from the servo"**.
 
-| kp (P) | moved | steady error, mrad | dead time, ms | rise, s | settling, s | overshoot | peak, rad/s |
-|---|---|---|---|---|---|---|---|
-| 50 (2) | 0.94–0.95 | 2.4–3.1 | 32–58 | 0.37–0.39 | 0.47–0.51 | ≤ 0.03 | 0.31–0.33 |
-| 100 (4) | 0.97–0.98 | 0.9–1.5 | 16–25 | 0.19–0.22 | 0.28–0.29 | ≤ 0.03 | 0.31–0.34 |
-| 200 (7) | 0.97–0.98 | 0.9–1.5 | 16–26 | 0.11–0.13 | 0.16–0.18 | ≤ 0.03 | 0.60–0.74 |
+The table is the re-analysis ([`report-refit.txt`](bench/2026-12-04-step-joint12/report-refit.txt),
+below; the first [`report.txt`](bench/2026-12-04-step-joint12/report.txt) is kept as it came off the
+bench): moved and steady error against the goal **as sent**, in whole encoder steps (±0.05 rad from
+−0.3835 rad is ±32.6 steps, sent as ±33), and peak speed as a 45 ms slope.
 
-- **kp 50 moved**, 95 % of the step: step 5 expected it to barely move.
-- **Simple model** (steps below the cap): RMSE 1.4 mrad with either set's friction form; gain scale
-  s = 0.71 (LuwuDynamics' `b`) or 0.90 (Feetech's).
-- **BAM M6**: best of the four, Feetech's parameters at kp/128, RMSE **25.4 mrad** (LuwuDynamics
-  kp/128 29.6, Feetech kp/256 36.5, LuwuDynamics kp/256 40.2), delay fitted 0.0 ms; with a
-  continuous scale both sets run to s = 3.00 (RMSE 8.5 Feetech, 11.2 LuwuDynamics). The tool's
-  verdict is kp/128, but **read it as weak**: the best of the four misses by half the 50 mrad step,
-  and a fit that ends at s = 3.00 has not found its minimum inside what it searched. For the
-  analysis to settle.
+| kp (P) | moved | steady error | dead time, ms | rise, s | settling, s | overshoot | peak, rad/s |
+|---|---|---|---|---|---|---|---|
+| 50 (2) | 0.94 | 2 steps (3.1 mrad) | 32–58 | 0.37–0.39 | 0.47–0.51 | ≤ 0.03 | 0.15–0.21 |
+| 100 (4) | 0.97 | 1 step (1.5 mrad) | 16–25 | 0.19–0.22 | 0.28–0.29 | ≤ 0.03 | 0.27–0.31 |
+| 200 (7) | 0.97 | 1 step (1.5 mrad) | 16–26 | 0.11–0.13 | 0.16–0.18 | ≤ 0.03 | 0.41–0.52 |
+
+**What the data shows** (re-analysed 2026-12-04; one servo, one run, 8.3 V, no current limit):
+
+- **Why the first BAM fit was poor: the parameter sets' friction.** Both sets put a static loss of
+  16–25 mN·m on the joint (LuwuDynamics' identified on a loaded pendulum; Feetech's `friction_base`
+  is borrowed from LuwuDynamics', `step_analysis.py` says so). At P 2 on 0.05 rad that is more than
+  the whole drive, so the simulated servo stayed put at kp 50 and stopped 12–33 mrad short at kp
+  100–200, while the real one moved 94–98 %. The first report's best of four (Feetech's set at
+  kp/128) missed by 25.4 mrad RMSE, half the step; the fit could only answer by raising the gain (s
+  ran to the 3.00 bound; 3.0–3.9 with the bound widened) and zeroing the delay (also at its bound). With
+  every friction term scaled by a fitted factor, BAM M6 fits to **1.4–1.5 mrad**, the simple
+  model's figure and near the reading's own quantisation (~0.9 mrad): the free horn shows **2–7 %**
+  of the sets' friction (0.4–1.1 mN·m static). No bug in the simulation itself: units (rad, P as
+  read back), the 8.3 V supply, the duty cap, signs, time base and initial state were checked.
+- **The gain mapping: kp/128, not kp/256.** With friction fitted, Feetech's parameters at kp/128
+  fit to 1.50 mrad; at kp/256 every set misses (3.5–5.6 mrad) even with no friction and no delay
+  (both end at their bounds): the response is too fast for half the duty. The free scale is
+  **s = 0.90** on Feetech's set and **0.71** on LuwuDynamics' — the same servo on both: the ratio
+  g/kt they imply agrees (0.26 and 0.25 duty/(P·rad) per N·m/A). So P does what Feetech's "full
+  duty at 4000 steps of error" says, within 10 %, and gives 0.71 of the duty per P that
+  LuwuDynamics' model (the replica's training model) assumes.
+- **Linear in P.** At the fitted friction and delay the scale per kp is 0.91 / 0.90 / 0.87
+  (Feetech) and 0.73 / 0.71 / 0.67 (LuwuDynamics) at P 2 / 4 / 7: within 5–8 %.
+- **No saturation.** The model's largest duty is 5 % of full, 15 % of the 33.9 % cap. The first
+  report's equal peak speeds at kp 50 and 100 (0.31–0.34 rad/s) were an artefact: the reading moves
+  two encoder steps at a time at these speeds (3.07 mrad; one step at rest), so a 0.15 rad/s ramp
+  read at 100 Hz differs by 0 or 0.31 rad/s frame to frame. As a slope, peak speed grows with P.
+  Whether the HD-1910 caps its speed in proportion to P (its velocity register reads about P × 50
+  steps/s at the start of each step) cannot be told from this data: a capped model fits no better
+  than an uncapped one (1.28 against 1.29 mrad).
+- **Stopping short** by 2 steps at P 2 and 1 at P 4 and 7 — P × error about 4–7 step·P, a duty of
+  0.1–0.2 % — is what a small static friction does; a fixed dead band would not depend on P.
+- **Delay.** The fitted delay from the board applying the `cmd` to the servo moving is 6–11 ms
+  (it trades with friction: 6.8 ms LuwuDynamics, 11.0 ms Feetech, 6–16 ms across the fits) — a
+  goal waits up to 10 ms for its slot between two reads. The 16–58 ms dead times include the time
+  to cover the first two steps.
+
+What this run cannot settle, and the bench run that would: whether the gain follows the supply as
+BAM assumes (the same run current-limited at 7.4 V: rise times should be 8.3/7.4 = 1.12× longer,
+the fitted `s` unchanged); friction against delay, and how friction grows with load and speed
+(`--large-steps`, and a known mass on an arm, BAM's own pendulum — the only way to separate kt from
+the gain); P 5 and 6 themselves (`--kp 142 170`); and another servo.
+
 - **Read-back under torque**: `slow.torque_read` read 1 for this joint under torque and 0 after —
   the question coproc.md §6.5 had open. The gains read back as sent at each kp (2, 4, 7; D 0;
   limit 339). Largest current reading 552 mA (unit unverified).

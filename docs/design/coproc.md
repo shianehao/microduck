@@ -907,7 +907,10 @@ limp 50 is 2 — next to the P 5–6 the replica's robot walks at (its policy wa
 Kp the driver writes Kd and Ki 0, as the XL330 backend pins them: the policy's actuator model has no
 D, and D 0 is what stopped the replica's shaking (`踩坑记录.md`, 2026-10-13/14). The replica's
 training BAM script models the XL330 at `kp/256` rather than the e-manual's `kp/128`; on that
-reading the scale would halve (200 → 4). The bench decides.
+reading the scale would halve (200 → 4). The bench's step response (2026-12-04, below) found that the
+P written gives the HD-1910 0.90 of the duty per radian the derivation intends, not half of it;
+which reading of the XL330 a policy was trained on is a fact about its training, not measurable on
+an HD-1910.
 
 **Duty cap.** `pwm` (out of 885) becomes the torque limit 48 (out of 1000): `round(pwm·1000/885)`.
 The EPROM's max torque (16) is only 48's power-up value.
@@ -1087,11 +1090,18 @@ limit read back as sent and the servo reads torque off, and confirms torque off 
 **seen on the bench, 2026-12-04, 8.3 V battery, no current limit**: the HD-1910's register 40 read 1
 under torque and 0 after torque off.
 
-**The step run, seen on the bench, 2026-12-04, 8.3 V battery, no current limit** (the README's step 5
-has the table and files): kp 50 / 100 / 200 (P 2 / 4 / 7) moved 94–98 % of ±0.05 rad, rise 0.37 /
-0.2 / 0.12 s, overshoot ≤ 3 %, steady error 0.9–3.1 mrad. The simple model fits to 1.4 mrad RMSE
-with gain scale 0.71–0.90; the best BAM M6 hypothesis (Feetech's, kp/128) only to 25.4 mrad, and its
-continuous-scale fits end at s = 3.00, so the mapping and the parameter set are **not settled**.
+**The step run, seen on the bench, 2026-12-04, 8.3 V battery, no current limit** — one servo, one
+run, a free horn (the README's step 5 has the table, the files and the reasoning): kp 50 / 100 / 200
+(P 2 / 4 / 7) moved 94–97 % of ±0.05 rad, stopping 2 / 1 / 1 encoder steps short of the goal as
+sent, rise 0.37 / 0.2 / 0.12 s, overshoot ≤ 3 %, nowhere near the duty cap. **The gain mapping is
+kp/128 as derived** (the HD-1910's side of it): with BAM M6's friction fitted, Feetech's parameters
+at kp/128 reproduce it to 1.5 mrad RMSE (the reading's resolution is 1.5 mrad), kp/256 misses under
+either set even with no friction and no delay, and the free gain scale is 0.90 on Feetech's set
+(0.71 on LuwuDynamics', the same g/kt), linear in P within 8 %. What the published sets get wrong on
+this horn is the **friction**: the servo shows 2–7 % of it, and with all of it the first analysis
+(25.4 mrad, scale pushed to its bound) measured the friction rather than the gain. Delay from the
+board applying a `cmd` to the servo moving: 6–11 ms. Not settled by it: whether the gain follows the
+supply, friction under load, and the spread between servos.
 
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
@@ -1100,10 +1110,11 @@ but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, 
 
 **Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
 between the board's UART and the bus and whether it echoes; the speed and current units; the
-direction table; whether a missing servo in a sync read delays the ones after it; whether the board's
-own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit; the gain scale
-(kp/128 as derived or half of it) and which BAM parameter set fits, which step 5's `coproc_tool.py
-step` and `tools/step_analysis.py` have a first, weak answer to (above).
+direction table; whether a missing servo in a sync read delays the ones after it; whether the
+board's own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit
+(step 5 stayed far below it); whether the gain follows the supply, and the servo's friction under
+load, which a free horn's small steps cannot show (above: the gain scale itself is answered, kp/128,
+on one servo).
 
 ### 6.6 The BMI270 and the fusion
 
