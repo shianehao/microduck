@@ -1093,6 +1093,9 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    so 500 ms after the last `cmd` (this process killed, USB pulled) the board turns torque off
    itself. If the horn is still stiff after that, cut the servo supply.
 
+   `step` refuses, before it connects, an `--out` that already holds a recording (`run.json`,
+   `frames.csv` or `report.txt`), so a re-run needs a new folder.
+
    **What it writes**, in `--out`: `run.json` (format `microduck-step/1`: the frames — host
    receive time, `seq`, `applied`, `age_us`, position, velocity, current, torque, volts,
    temperature, torque read back — and per step its kp, P, cap, target and the first `cmd`'s id;

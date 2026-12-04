@@ -395,6 +395,47 @@ class StepTool(FakeStep):
             self.assert_never_torqued(p, out)
             self.assertIn("not confirmed", p.stderr)
 
+    def test_refused_when_out_already_holds_a_recording(self):
+        for name in ("run.json", "frames.csv", "report.txt"):
+            out = os.path.join(self.dir, "out")
+            shutil.rmtree(out, ignore_errors=True)
+            os.makedirs(out)
+            path = os.path.join(out, name)
+            with open(path, "w") as f:
+                f.write("precious")
+            for extra in (("--allow-fake",), ()):  # dry run or not: refused before the board
+                p, _ = self.step("--i-am-at-the-bench", *extra)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn(f"step: refused: {out} already holds a recording ({name})", p.stderr)
+                self.assertIn("give a new --out", p.stderr)
+                self.assertNotIn("step: torque on at", p.stdout)
+                self.assertNotIn("torque on", p.stdout)  # not even the prompt
+                with open(path) as f:
+                    self.assertEqual(f.read(), "precious")
+                self.assertEqual(os.listdir(out), [name])
+
+    def test_nothing_is_sent_when_out_is_taken(self):
+        out = os.path.join(self.dir, "out")
+        os.makedirs(out)
+        with open(os.path.join(out, "run.json"), "w") as f:
+            f.write("{}")
+        # No board at all: a refusal before connecting does not care that the port is missing.
+        p = subprocess.run([sys.executable, TOOL, "step", "--port", os.path.join(self.dir, "nope"),
+                            "--joint", "12", "--out", out, "--i-am-at-the-bench", "--allow-fake"],
+                           input="torque on\n", capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("already holds a recording", p.stderr)
+
+    def test_an_existing_empty_or_unrelated_directory_is_fine(self):
+        out = os.path.join(self.dir, "out")
+        os.makedirs(out)
+        with open(os.path.join(out, "notes.txt"), "w") as f:
+            f.write("unrelated")
+        p, _ = self.step("--i-am-at-the-bench", "--allow-fake", "--kp", "200", "--hold", "0.5")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(os.path.exists(os.path.join(out, "run.json")))
+        self.assertTrue(os.path.exists(os.path.join(out, "notes.txt")))
+
     def test_caps(self):
         for extra in (("--amplitude", "0.31"), ("--pwm", "501"), ("--kp", "301"),
                       ("--window", "0.6"), ("--amplitude", "0.2", "--window", "0.2")):
