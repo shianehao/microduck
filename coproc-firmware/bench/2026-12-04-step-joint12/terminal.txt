@@ -1,0 +1,29 @@
+Terminal output of the step run, 2026-12-04, transcribed from a screenshot of the operator's
+terminal. Supply: 2S Li battery, 8.3 V, no current limit. The operator typed the confirmation.
+A first run was answered "torque" instead of "torque on": "step: not confirmed; nothing was sent
+that moves". The second:
+
+$ python3 coproc-firmware/tools/coproc_tool.py step --port /dev/ttyACM1 --joint 12 --i-am-at-the-bench --out step-joint12
+step: firmware 'microduck-coproc/0.21 usbfix feetech', protocol 5, bus driver 'feetech'
+step plan, joint 12 (servo 12), start -0.3835 rad, supply 8.3 V, 33 °C:
+  kp 50, 100, 200 → P 2, 4, 7; pwm 300 → torque limit 33.9 %; D 0
+  12 steps of 1 s: offsets [-0.05, 0.0, 0.05] rad; abort beyond ±0.35 rad of the start, on a hold that moves more than 0.03 rad, on hw bits, 60 °C, a watchdog step, or 0.25 s without a frame
+  torque off at the end, on any error and on Ctrl-C; if this process dies, the board goes limp 500 ms after the last cmd
+Horn free, nothing attached, supply current-limited? Type 'torque on' to start: torque on
+step: torque on at -0.3835 rad
+step: kp 50 (P 2) → -0.3335 rad
+step: kp 50 (P 2) → -0.3835 rad
+step: kp 50 (P 2) → -0.4335 rad
+step: kp 50 (P 2) → -0.3835 rad
+step: kp 100 (P 4) → -0.3335 rad
+step: kp 100 (P 4) → -0.3835 rad
+step: kp 100 (P 4) → -0.4335 rad
+step: kp 100 (P 4) → -0.3835 rad
+step: kp 200 (P 7) → -0.3335 rad
+step: kp 200 (P 7) → -0.3835 rad
+step: kp 200 (P 7) → -0.4335 rad
+step: kp 200 (P 7) → -0.3835 rad
+step: torque off, read back from the servo
+step: 1671 frames, 12 steps → step-joint12/run.json, frames.csv
+
+(then the report, as in report.txt)

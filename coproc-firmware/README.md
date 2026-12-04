@@ -9,8 +9,8 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 
 **Status: step 1, and both drivers written.** The protocol core is complete and tested on the
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
-host-tested on simulated servos and has **read one servo** (2026-12-02, read-only: torque has
-never been enabled on a servo); the BMI270 driver and fusion
+host-tested on simulated servos, has **read one servo** (2026-12-02, read-only) and **driven it
+through the step run of step 5** (2026-12-04, [what it showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)); the BMI270 driver and fusion
 (0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
 agrees with the accelerometer on every axis. Since 0.8 the default build runs **fake servos and
 the board's own BMI270**; `--define COPROC_IMU_BMI270=0` puts the fake IMU back. See [The Feetech
@@ -890,8 +890,8 @@ torque limit and P/D/I, reported as `slow.torque_read` and `bus`' `kp_read`, `kd
 `limit_read`, `ctl_mismatch` (coproc.md §6.5); `coproc_tool.py step` is step 5's tool and
 `tools/step_analysis.py` its analysis, both tested against a simulated servo
 (`tools/test_step.py`). **One servo has been read on the bench**
-(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)); **no servo has
-had torque.**
+(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), and **has had
+torque once**, in step 5's run on 2026-12-04.
 
 **The build switch.** Off by default. In the sketch, or without editing it:
 
@@ -932,7 +932,9 @@ Each step says what it can move. **Steps 1–4 cannot move anything**: the build
 goals, torque on and gains never leave the board; at most torque *off* is sent. **Steps 1–4 were
 done on 2026-12-02, on ID 12 and at 5 V; what was seen, and where it differs from what the steps
 expected, is in [the bench record](#what-happened-on-the-bench-2026-12-02) below. Step 5 enables
-torque, has not been done, and needs the owner's go-ahead**, given at the bench for that step.
+torque and needs the owner's go-ahead**, given at the bench for that step; it was run once, on
+2026-12-04, on a battery instead of the current-limited supply ([what it
+showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1112,6 +1114,56 @@ torque, has not been done, and needs the owner's go-ahead**, given at the bench 
    `{"id":1,"method":"reboot","params":{"servo":12}}` (answer `{}`), a second at once (code 2), and
    after about a second the servo should be back at the P it had and limp until a `cmd` asks for
    torque; `stats`' `kp_read` shows the P once the board has read it again.
+
+### Step 5 seen on the bench, 2026-12-04, 8.3 V battery, no current limit
+
+**Every number here is on a 2S Li battery at 8.3 V with no current limit** — step 5 was written for
+7.4 V from a supply limited to 1 A. The owner chose to run it that way, horn free, a hand on the
+battery connector, and typed `torque on` themselves. The same HD-1910 (ID 12, zeroed 2026-12-03),
+Nano 33 BLE Sense Rev2, URT-2, firmware 0.21 from `main` (`92dd132`). The run's files are in
+[`bench/2026-12-04-step-joint12/`](bench/2026-12-04-step-joint12/): `run.json`, `frames.csv`,
+`report.txt`, the terminal output, and `stats` afterwards. No plot (no matplotlib there).
+
+**Before, read-only (`0.21 usbfix feetech-ro`, no torque).** 1970 of 1970 reads answered; read-back
+`ctl_known` 0x1000, `torque_read` 0, `ctl_mismatch` 0, `kp_read` 32, `kd_read` 40, `limit_read`
+1000; 8.3 V, 33 °C, no `hw` bits. `stats --seconds 20`: 1990 of 1990, and `ctl_known` now shows
+0x1000. [Reading the IMU's counters after `check`](#reading-the-imus-counters-after-check), here on
+the read-only Feetech build rather than a bare board: `restarts`, `i2c_errors` and the `twim_*` 0
+throughout; `read_max_us` 144 after boot, 452 after `check --skip-overlong`, 489 after `check`
+(tens of µs were expected; 51 after boot on the writable build later; not looked into); `missed`
+0, 0, 1; `drdy_mismatch` 0; `loop_max_us` 2260, 2260, 11223. Each `check` failed one item, `torque
+true brings it back: torque False`: a read-only build refuses torque.
+
+**Writable (`0.21 usbfix feetech`), before the run:** 1000 of 1000, torque read off, 33 °C. The
+first start was answered `torque` rather than `torque on`, and nothing that moves was sent.
+
+**The run** (defaults: kp 50, 100, 200 → P 2, 4, 7, D 0; `pwm` 300 → torque limit 33.9 %; ±0.05
+rad from −0.3835 rad): 1671 frames over 17 s, no abort, **"torque off, read back from the servo"**.
+
+| kp (P) | moved | steady error, mrad | dead time, ms | rise, s | settling, s | overshoot | peak, rad/s |
+|---|---|---|---|---|---|---|---|
+| 50 (2) | 0.94–0.95 | 2.4–3.1 | 32–58 | 0.37–0.39 | 0.47–0.51 | ≤ 0.03 | 0.31–0.33 |
+| 100 (4) | 0.97–0.98 | 0.9–1.5 | 16–25 | 0.19–0.22 | 0.28–0.29 | ≤ 0.03 | 0.31–0.34 |
+| 200 (7) | 0.97–0.98 | 0.9–1.5 | 16–26 | 0.11–0.13 | 0.16–0.18 | ≤ 0.03 | 0.60–0.74 |
+
+- **kp 50 moved**, 95 % of the step: step 5 expected it to barely move.
+- **Simple model** (steps below the cap): RMSE 1.4 mrad with either set's friction form; gain scale
+  s = 0.71 (LuwuDynamics' `b`) or 0.90 (Feetech's).
+- **BAM M6**: best of the four, Feetech's parameters at kp/128, RMSE **25.4 mrad** (LuwuDynamics
+  kp/128 29.6, Feetech kp/256 36.5, LuwuDynamics kp/256 40.2), delay fitted 0.0 ms; with a
+  continuous scale both sets run to s = 3.00 (RMSE 8.5 Feetech, 11.2 LuwuDynamics). The tool's
+  verdict is kp/128, but **read it as weak**: the best of the four misses by half the 50 mrad step,
+  and a fit that ends at s = 3.00 has not found its minimum inside what it searched. For the
+  analysis to settle.
+- **Read-back under torque**: `slow.torque_read` read 1 for this joint under torque and 0 after —
+  the question coproc.md §6.5 had open. The gains read back as sent at each kp (2, 4, 7; D 0;
+  limit 339). Largest current reading 552 mA (unit unverified).
+
+**After:** torque read off, 32633 of 32633 reads answered, `ctl_mismatch` 0, `reboots` 0, 33 °C,
+`twim_*` 0 (`read_max_us` 491, `xfer_max_us` 1115). The board is back on the read-only build. **The
+servo's RAM still held the run's last settings** (`kp_read` 7, `kd_read` 0, `limit_read` 339) after
+the board was re-flashed: the read-only build does not restore them; a servo power cycle does.
+Not done: the reboot, `--large-steps`, and anything on a current-limited supply.
 
 ### What happened on the bench (2026-12-02)
 
