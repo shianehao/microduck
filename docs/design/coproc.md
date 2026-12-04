@@ -8,7 +8,8 @@ firmware 0.13: the CPU meter, §6.7; Updated: 2026-12-03, protocol 3 and firmwar
 `age_us` and the age measurement, §3.3.1 and §4; firmware 0.15: frames paced by the BMI270's
 data-ready, servos and IMU at one instant, §4 and §6.6; Updated: 2026-12-03, protocol 4 and firmware
 0.16: the `stats` request and `bus.present`, §3.1.4 and §3.2.1; firmware 0.17: a long answer
-costs no frame and no IMU sample, §6.1)
+costs no frame and no IMU sample, §6.1; Updated: 2026-12-04, protocol 6 and firmware 0.22: a
+`hello` opens a session, `present` and `write`, §3.1.1)
 
 A fourth implementation of `duck_control::io::RobotIo`, beside `DynamixelIo` (the bus on the
 board's own UART), `RemoteIo` (a body in MuJoCo, [`simulation.md`](simulation.md)) and `FakeIo`.
@@ -107,18 +108,56 @@ Sent once on every new link, before anything else — and only then: the host ne
 refresh what the answer reports (§3.2.1).
 
 ```json
-{"id":1,"method":"hello","params":{"protocol":5,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
+{"id":1,"method":"hello","params":{"protocol":6,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000,"write":true}}
 ```
 
 | param | type | meaning |
 |---|---|---|
-| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 5) |
+| `protocol` | integer | the host's wire version (`coproc::PROTOCOL`, currently 6) |
 | `joints` | integer | how many joints every array carries (15) |
 | `watchdog_hold_ms` | integer | §5: hold after this long without a `cmd` |
 | `watchdog_limp_ms` | integer | §5: torque off after this long without a `cmd` |
+| `present` | integer, a bit per joint, **optional** | protocol 6: the joints this session reads and writes, in `JOINT_IDS` order. Only narrows the build's (`COPROC_FEETECH_PRESENT`): a bit outside it is `-32602`. Absent: the build's |
+| `write` | bool, **optional** | protocol 6: this session may write. Absent or `false`: read-only. `true` on a build compiled read-only (`COPROC_FEETECH_READ_ONLY=1`) is `-32602`, naming why |
 
 The co-processor should adopt the watchdog durations it is given rather than its own, so the numbers
-live in one place. Answer: [§3.2.1](#321-hello-result).
+live in one place. A `hello` is all or nothing (§6.1): one refused for any param changes no setting,
+the session included. Answer: [§3.2.1](#321-hello-result).
+
+**The session** (protocol 6, firmware 0.22). Each `hello` opens one, and a new `hello` replaces it
+whole: the joints it drives (`present`) and whether it writes (`write`). The build's switches are
+its bounds, never widened by a host. What the session does not drive is neither read nor written —
+reads, the control read-back (`ctl_known`, `torque_read`), torque, goals, gain and torque limit — and
+reads 0 in `state`, as a joint the build does not drive always has. A read-only session gets exactly
+a read-only build's refusals: goals, torque on, gain and torque limit are refused without a byte
+sent (counted in `bus.refused`, the `cmd` answered code 1 with a message naming the session), while
+torque off and `reboot` still go out and the `cmd` is still applied — it feeds the watchdog and
+moves `applied`. The `hello` result and `stats` report the session in `bus.present` and
+`bus.writable` (§3.2.1); `bus.driver` stays the build's name (`feetech read-only` for a build that
+can never write), so a tool reads the mode from `writable` without parsing names.
+
+- **A `hello` that changes the session turns torque off first** on every joint the session before
+  it drove, then adopts the new one; the core's torque is then off, as after `"torque":false`, and
+  the next `cmd` re-sends gain and limit to the new session's joints. Otherwise a joint dropped from
+  `present` would keep its torque out of every later write's reach, the watchdog's limp included,
+  and a session that dropped `write` could not command a joint left stiff. If the torque off cannot
+  be queued, the `hello` is answered code 1 and nothing changes. A `hello` that repeats the session —
+  a `robotd` restarting — leaves torque as it is, as every `hello` before 0.22 did, so a standing
+  robot is not dropped by its host's restart (§5).
+- **Before any `hello`, the session is the build's own**: every joint it drives, writable as built —
+  what every firmware before 0.22 drove. A board that restarts under a host that kept the port
+  (§3.3.2: the host sends no new `hello`) is driven as before.
+- **`robotd` sends `"write":true` and no `present`**: it drives the robot, every joint the build has.
+  Its first `hello` after a boot therefore repeats the build's session and touches no torque.
+- **A host that sends neither field is served read-only**, whatever protocol it declares — an old
+  (protocol 5) `robotd` included: it is answered, streamed to and its `cmd`s applied, and every
+  write is refused with that reason; it logs the protocol mismatch from the answer (§3.2.1). The
+  firmware does not branch on the host's `protocol`: one user and one robot, so a version
+  difference is not designed around but named — **firmware 0.22 needs a `robotd` on protocol 6 to
+  walk: update `robotd` (a release carrying protocol 6, [`updater-design.md`](updater-design.md)) before flashing 0.22**. Honouring
+  `protocol` ≤ 5 as writable would have been the smaller surprise for an old `robotd`, but it would
+  make every hello that forgets `write` writable again whenever it also says an old number, which is
+  the guard this exists for; read-only fails safe and says why.
 
 #### 3.1.2 `cmd`
 
@@ -224,6 +263,10 @@ driver adds `bus`, that driver's counters (§6.5): `driver`, `cycles`, `replies`
 all fifteen, `0x7FFF`; the Feetech driver has `COPROC_FEETECH_PRESENT`, which is `0x1000` on the
 one-servo bench). A host that wants a per-joint figure — a temperature mean, a hottest joint —
 counts only these, and a joint that is not present reports 0.0 in `state`, which is not a reading.
+Since firmware 0.22 (protocol 6) `present` is the session's, which a `hello` may have narrowed from
+the build's (§3.1.1), and `bus` adds `writable` (bool): whether the session may write — the hello's
+`write`, and `false` on a read-only build whatever was asked. `robotd` logs a `writable` of `false`
+once, so the refusals that follow have a reason, and keeps nothing else of it.
 A firmware that sends no `present` leaves the host guessing from a reading of exactly 0.0, which
 it keeps as the fallback. Since firmware 0.11 the Feetech
 driver adds its diagnosis of lost answers, whose meaning §6.5 owns: `bad_echo`, `bad_short`,
@@ -306,7 +349,10 @@ changed fails to parse on its own and says which. Protocol 4 (firmware 0.16) add
 request and `bus.present`; a co-processor on 3 answers `stats` with `-32601` and sends no `present`,
 and a host on 3 never sends `stats` and ignores `present`. Protocol 5 (firmware 0.18) added
 `slow.torque_read` (§3.3.1) and the `bus` read-back members above; a co-processor on 4 sends
-neither, which the host reads as unknown, and a host on 4 ignores both.
+neither, which the host reads as unknown, and a host on 4 ignores both. Protocol 6 (firmware 0.22)
+added the session (§3.1.1): `hello`'s `present` and `write`, and `bus.writable`; a co-processor on 5
+ignores both params and drives as built, and a host on 5 sends neither and is served read-only — the
+one skew that costs more than a field, named in §3.1.1 with its install consequence.
 
 #### 3.2.2 error
 
@@ -404,7 +450,7 @@ is 0 µs old when taken, so their ages are the core's time to emission.
 #### 3.3.2 `hello` notification
 
 ```json
-{"method":"hello","params":{"protocol":5}}
+{"method":"hello","params":{"protocol":6}}
 ```
 
 Sent unprompted when the co-processor starts — reset, brown-out, plugged in. It has lost the
@@ -429,8 +475,8 @@ same — it logs — so a firmware may add its own without a host change.
 ### 3.5 A session
 
 ```text
-host → {"id":1,"method":"hello","params":{"protocol":5,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000}}
-mcu  ← {"id":1,"result":{"protocol":5}}
+host → {"id":1,"method":"hello","params":{"protocol":6,"joints":15,"watchdog_hold_ms":100,"watchdog_limp_ms":2000,"write":true}}
+mcu  ← {"id":1,"result":{"protocol":6,"bus":{…,"present":32767,"writable":true}}}
 mcu  ← {"method":"state","params":{"seq":1, …,"imu_ready":false,"watchdog":"ok"}}
 host → {"id":2,"method":"cmd","params":{"kp":120,"torque":null,"pwm":null}}          set_gain
 host → {"id":3,"method":"cmd","params":{"kp":120,"torque":true,"pwm":null}}          set_torque
@@ -700,7 +746,8 @@ The first firmware had to choose in places the list above leaves open. These are
 - **A clamped `cmd` is applied and reported:** a target outside a joint's limits, or a `pwm` above
   885, is clamped, applied, and answered with `-32602`.
 - **A bad `hello` is all or nothing:** it changes no setting, so the watchdog never runs on one
-  duration from the host and one default.
+  duration from the host and one default — and since 0.22 neither the session (§3.1.1): a refused
+  `present` or `write` leaves the session, and torque, as they were.
 - **Unknown members are ignored, and `targets: null` is treated as absent.**
 - **After a servo `reboot`, cached settings are forgotten**, so the next `cmd` writes gain and torque
   again.
@@ -1116,7 +1163,10 @@ scales of 0.92 / 0.82 / 0.79 (0.72 / 0.66 / 0.65) against this one's 0.90 (0.71)
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
 but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, the others reading
-0 — never for a robot.
+0 — never for a robot. Since 0.22 both are the bounds of a session that each `hello` opens
+(§3.1.1): a host narrows the joints and asks to write, so one writable build, flashed once, serves
+each joint's bench step in turn, and the read-only build stays the hard guard for a first contact
+with a new servo.
 
 **Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
 between the board's UART and the bus and whether it echoes; the speed and current units; the

@@ -135,7 +135,10 @@ false on a `cmd` with `torque` null or false, true after `"torque":true` — wit
 the robot is in, so it enables torque without moving a joint. `--move` adds a second witness: it
 aims joint 0 0.05 rad away and expects it to stay put until torque comes back. **On a real robot,
 `--move` moves a joint: put it on a stand.** `--skip-watchdog` skips everything that enables
-torque. It cannot provoke the unprompted `hello`; it notes one if it hears it.
+torque. It cannot provoke the unprompted `hello`; it notes one if it hears it. Its session
+(coproc.md §3.1.1) is read-only unless `--write`: then `"torque":true` must be refused (code 1,
+torque stays false) rather than bring torque back; `--write` checks the writable side, and
+`--present MASK` narrows the joints. CI runs both against the pty (`tools/ci_check_pty.sh`).
 pyserial is optional: termios opens the port, and pyserial is used only for a speed termios lacks.
 
 ## `robotd` against the C++ core, on a development machine
@@ -904,8 +907,8 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
 | switch | default | meaning |
 |---|---|---|
 | `COPROC_BUS_FEETECH` | 0 | 1: the HD-1910 driver on Serial1; 0: fake servos |
-| `COPROC_FEETECH_READ_ONLY` | 1 | reads only — goals, torque on, gain and torque limit are refused and never sent |
-| `COPROC_FEETECH_PRESENT` | `0x7FFF` | a bit per joint (`JOINT_IDS` order) on the bus; `0x0008` is joint 3, ID 23, alone |
+| `COPROC_FEETECH_READ_ONLY` | 1 | reads only — goals, torque on, gain and torque limit are refused and never sent, whatever a `hello` asks |
+| `COPROC_FEETECH_PRESENT` | `0x7FFF` | a bit per joint (`JOINT_IDS` order) on the bus; `0x0008` is joint 3, ID 23, alone. A `hello`'s `present` may narrow it |
 | `COPROC_FEETECH_ECHO` | 0 | 1 when the line hands back what the board sends |
 | `COPROC_FEETECH_DEADLINE_MARGIN_US` | 1000 | added once to a read's deadline (bench experiment, below) |
 | `COPROC_FEETECH_REPLY_SLACK_US` | 100 | per answer, beyond its 21 bytes, in a read's deadline |
@@ -914,7 +917,9 @@ coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-feetech \
 | `COPROC_FEETECH_RX_DMA` | 1 | the board's own receive path, EasyDMA into a ring (0.12, coproc.md §6.5); 0: mbed's serial driver, which loses bytes — for an A/B only, marked `mbedrx` |
 
 hello's `firmware` ends in ` feetech-ro` (read-only) or ` feetech`; `coproc_tool.py stats` prints
-the driver's counters as `bus` (coproc.md §3.2.1). In the IDE, edit the `#define`s at the top of
+the driver's counters as `bus` (coproc.md §3.2.1). Since 0.22 the two switches above are bounds:
+each host's `hello` opens a session within them, read-only unless it asks to write, and `bus.present`
+and `bus.writable` report the session (coproc.md §3.1.1); the tools print it on their first line. In the IDE, edit the `#define`s at the top of
 `coproc.ino`.
 
 **Wiring — check before powering anything.** Serial1 is nRF52840 P1.03 (TX) and P1.10 (RX), the
@@ -1055,16 +1060,21 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
 
    **Setup.** Bench supply at **7.4 V, current limit 1 A**, on the URT-2's `TTL` block. **Horn free,
    nothing attached**, nothing within reach of it. Board USB first, then servo power (step 2).
-   Firmware 0.18 or later — it reads register 40 and the gains back from the servo (coproc.md §6.5),
-   and `step` refuses anything older — built writable for that one joint:
+   **Flash one writable build once**, naming every servo on the bus, and step each joint without
+   re-flashing: firmware 0.22 or later (protocol 6, `step` refuses anything older), where each
+   host's `hello` opens a session (coproc.md §3.1.1). `step` narrows the session to its own joint
+   and asks to write, so the board turns torque off on the rest and no other servo can get torque
+   from the run; every other tool's session is read-only unless it says `--write`.
    ```sh
    P=/dev/ttyACM0
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-rw \
-     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x1000 \
-     --define COPROC_FEETECH_READ_ONLY=0
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x7800 \
+     --define COPROC_FEETECH_READ_ONLY=0                      # servos 11..14; 0x7FFF for all fifteen
    arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-rw
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P   # want `… usbfix feetech`, replies = cycles
    ```
+   **A servo the bench has never touched gets the read-only build first** (steps 3–4):
+   `COPROC_FEETECH_READ_ONLY=1` is the hard guard, which no `hello` can open for writes.
    **Run** (numpy needed; matplotlib optional, for a plot). Keep a hand on the supply's output switch:
    ```sh
    python3 coproc-firmware/tools/coproc_tool.py step --port $P --joint 12 --i-am-at-the-bench \
@@ -1073,9 +1083,10 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    It prints the plan and waits for you to type `torque on`; anything else and nothing that moves
    is sent. Defaults: kp 50, 100, 200 (robotd's XL330 units: P 2, 4, 7 on the servo, D 0), `pwm`
    300 (torque limit 33.9 %), and at each kp the steps +0.05 rad, back, −0.05 rad, back, 1 s each,
-   streaming a `cmd` every 20 ms. In order: it checks the board (protocol ≥ 5, a writable
-   `feetech` bus, the joint present, torque off as the servo reads it, supply 6.0–8.6 V, below
-   60 °C, no `hw` bits); it writes the gain and cap with torque still off and waits until the
+   streaming a `cmd` every 20 ms. In order: it checks the board (protocol ≥ 6, a `feetech` bus
+   whose session is writable and is this joint alone — a read-only build refuses `write` and
+   `step` says so —, torque off as the servo reads it, supply 6.0–8.6 V, below 60 °C, no `hw`
+   bits); it writes the gain and cap with torque still off and waits until the
    servo reads them back (`bus.kp_read`, `kd_read` 0, `limit_read`, `ctl_mismatch` 0); torque on
    holding the pose it is in, and waits until the servo reads torque on (`slow.torque_read`);
    it holds 1 s and aborts if the joint moved more than 0.03 rad; then the steps, re-reading the
