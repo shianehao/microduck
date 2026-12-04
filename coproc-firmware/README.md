@@ -891,7 +891,7 @@ torque limit and P/D/I, reported as `slow.torque_read` and `bus`' `kp_read`, `kd
 `tools/step_analysis.py` its analysis, both tested against a simulated servo
 (`tools/test_step.py`). **One servo has been read on the bench**
 (read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), and **has had
-torque twice**, in step 5's runs on 2026-12-04.
+torque in several runs of step 5**, all on 2026-12-04.
 
 **The build switch.** Off by default. In the sketch, or without editing it:
 
@@ -932,10 +932,11 @@ Each step says what it can move. **Steps 1–4 cannot move anything**: the build
 goals, torque on and gains never leave the board; at most torque *off* is sent. **Steps 1–4 were
 done on 2026-12-02, on ID 12 and at 5 V; what was seen, and where it differs from what the steps
 expected, is in [the bench record](#what-happened-on-the-bench-2026-12-02) below. Step 5 enables
-torque and needs the owner's go-ahead**, given at the bench for that step; it was run twice, on
+torque and needs the owner's go-ahead**, given at the bench for that step; it was run on
 2026-12-04, on a battery instead of the current-limited supply ([what it
 showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [and at P 5 and
-6](#step-5-at-p-5-and-6-2026-12-04-83-v-battery-no-current-limit)).
+6](#step-5-at-p-5-and-6-2026-12-04-83-v-battery-no-current-limit), [and three times at two
+angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1256,7 +1257,70 @@ Per kp at the pooled friction and delay, `s` is 0.91 / 0.89 / **0.80 / 0.82** / 
   of the first run sits above P 5 and 6), so it reads as a difference between the two runs: P 5's
   rise times overlap P 4's. What differs is the start angle (−0.38 against −0.42 rad), a servo
   power cycle and the time; supply (8.3 V both) and temperature (32–34 against 33 °C) read alike.
-  The data cannot say which, if any. Interleaving kp in one sitting, at two start angles, would.
+  The data cannot say which, if any. Interleaving kp in one sitting, at two start angles, would (done the same
+  afternoon, below).
+
+### Step 5 three times in one sitting, two start angles, 2026-12-04, 8.3 V battery, no current limit
+
+**On the 2S Li battery at 8.3 V with no current limit again.** Same servo, board and firmware (0.21),
+run to find the 12 % between the two runs above. Three recordings within 11 minutes (14:52–15:03),
+no servo power cycle between them, the horn turned by hand with torque off (watched with `watch`):
+angle A, angle B, angle A again. Each `step --kp 50 170 100 200 142`, defaults otherwise, 20 steps,
+the owner typing `torque on`. Files in
+[`bench/2026-12-04-step-joint12-angles/`](bench/2026-12-04-step-joint12-angles/).
+
+**A first attempt was thrown away and the whole sequence redone**, at the owner's word: their hand
+touched the servo set-up during its first recording. Its files are not kept. For what it is worth,
+that disturbed recording gave `s` = 0.84 (Feetech) at −0.57 rad, and its second, at −0.21 rad,
+0.92.
+
+**Around the runs.** Before the first attempt, read-only: `ctl_known` 0x1000, `torque_read` 0,
+`ctl_mismatch` 0, `kp_read` 32, `kd_read` 40, `limit_read` 1000, 8.3 V, 29 °C, no `hw` bits, 1990 of
+1990 answered. No run aborted; each ended with torque off read back; no timeouts, `reboots` 0,
+`twim_errors` 0 (`read_max_us` 500 at most); largest current reading 494 mA (unit unverified). The
+owner heard only gear noise. Re-flashed read-only afterwards and the servo power cycled: 32 / 40 /
+1000, torque off, 35 °C, 1006 of 1006.
+
+| | run 1, angle A | run 2, angle B | run 3, angle A | pooled (3) |
+|---|---|---|---|---|
+| start, rad | −0.563 | −0.123 | −0.574 | |
+| temperature in the run, °C | 37 | 38 | 36 | |
+| best: Feetech kp/128, RMSE, mrad | 1.42 | 1.36 | 1.44 | 1.41 |
+| next best, as a multiple | 1.59× | 1.61× | 1.60× | 1.60× |
+| free scale `s`, Feetech | 0.91 | 0.92 | 0.89 | 0.90 |
+| free scale `s`, LuwuDynamics | 0.71 | 0.73 | 0.71 | 0.71 |
+| delay, Feetech / Luwu, ms | 11.2 / 6.6 | 9.7 / 5.2 | 10.5 / 6.4 | 10.6 / 5.9 |
+
+Free scale per kp, at each fit's friction and delay, Feetech / LuwuDynamics:
+
+| kp (P) | run 1 | run 2 | run 3 | pooled (3) | pooled (5) |
+|---|---|---|---|---|---|
+| 50 (2) | 0.93 / 0.75 | 0.96 / 0.77 | 0.92 / 0.74 | 0.94 / 0.75 | 0.93 / 0.75 |
+| 100 (4) | 0.91 / 0.71 | 0.91 / 0.72 | 0.89 / 0.70 | 0.90 / 0.71 | 0.90 / 0.71 |
+| 142 (5) | 0.88 / 0.69 | 0.88 / 0.70 | 0.86 / 0.68 | 0.87 / 0.68 | 0.85 / 0.67 |
+| 170 (6) | 0.88 / 0.69 | 0.88 / 0.69 | 0.87 / 0.68 | 0.88 / 0.68 | 0.86 / 0.68 |
+| 200 (7) | 0.89 / 0.68 | 0.90 / 0.69 | 0.87 / 0.68 | 0.89 / 0.68 | 0.88 / 0.68 |
+
+Steps, over the three: kp 50 moved 0.93–0.94, 2 steps short, rise 0.32–0.40 s, settling 0.43–0.52 s;
+kp 100–200 moved 0.97, 1 step short, rise 0.17–0.22 / 0.16–0.18 / 0.12–0.14 / 0.11–0.13 s at kp 100 /
+142 / 170 / 200; overshoot ≤ 4 %.
+
+- **The 12 % gap did not come back.** All three runs give `s` 0.89–0.92 (0.71–0.73), P 5 and 6
+  among them at 0.86–0.88, where the earlier P 5 / 6 run gave 0.78–0.79.
+- **Neither angle nor time shows.** Angle B sits 0.02 above the mean of the two A runs; run 3 sits
+  0.02 below run 1 at the same angle (and 1–2 °C cooler). The two differences are the same size, so
+  neither is resolved above the repeat-to-repeat spread of about 0.02–0.03. Time was only tested
+  over these 11 minutes, angle over −0.57 to −0.12 rad.
+- **So the earlier 0.79 run (−0.42 rad) is the odd one**, and its cause is still not known. The start
+  angle is unlikely to be it (runs on both sides of −0.42 agree at 0.89–0.92). Something touching or
+  loading the horn is one candidate — the thrown-away disturbed recording also came out low — but
+  nothing recorded shows that it happened.
+- **A shallow slope in P remains** in every run of this sitting: P 2 gives `s` about 0.05 above P 5
+  and 6. The verdict is unchanged: **kp/128, Feetech's parameters** with friction fitted; pooled over
+  all five kept recordings ([`report-pooled5.txt`](bench/2026-12-04-step-joint12-angles/report-pooled5.txt))
+  it fits to 1.48 mrad (next 1.57×), `s` 0.90 (0.71).
+  [`report-pooled3.txt`](bench/2026-12-04-step-joint12-angles/report-pooled3.txt) is this sitting
+  alone; each run's own `report.txt` sits beside its `run.json`.
 
 ### What happened on the bench (2026-12-02)
 
