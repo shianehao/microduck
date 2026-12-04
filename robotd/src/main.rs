@@ -2778,6 +2778,8 @@ struct PendingSwap {
     change: intents::PolicyChange,
     /// The config the change asks for, from the one that is running.
     candidate: params::PolicyParams,
+    /// The slot errors that hold once `candidate` is running; see [`candidate_params`].
+    candidate_errors: SlotErrors,
     cfg: params::ResolvedPolicy,
     /// The network that was driving when the request landed is one this change replaces. The
     /// robot goes home first and the new controller starts fresh there, as every change used to.
@@ -2866,19 +2868,50 @@ fn change_disturbs(
 /// `None` when it cannot be read — a reload of a file that will not parse — which leaves the robot
 /// exactly as it is. It is the caller's file and their mistake to fix, and dropping a working
 /// policy set over a syntax error would be the worse of the two outcomes.
+///
+/// Returns the slot errors that will hold **if the change is applied**, and leaves `current_errors`
+/// alone, so a change that fails to build keeps the verdicts it had. A single-slot change keeps
+/// every other slot's verdict and clears its own. A reload or reset is a fresh start: the verdicts
+/// are those of the same checks startup runs (see [`settle_candidate`]) on the new candidate,
+/// nothing carried over from before.
 fn candidate_params(
     change: &intents::PolicyChange,
     current: &params::PolicyParams,
+    current_errors: &SlotErrors,
     params_path: &std::path::Path,
-    slot_errors: &mut SlotErrors,
-) -> Option<params::PolicyParams> {
+) -> Option<(params::PolicyParams, SlotErrors)> {
+    candidate_params_with(
+        change,
+        current,
+        current_errors,
+        params_path,
+        duck_control::policy::validate,
+    )
+}
+
+/// [`candidate_params`] with the loadability check injected, for tests without ONNX Runtime.
+fn candidate_params_with(
+    change: &intents::PolicyChange,
+    current: &params::PolicyParams,
+    current_errors: &SlotErrors,
+    params_path: &std::path::Path,
+    validate: impl Fn(&std::path::Path) -> Result<(), PolicyError>,
+) -> Option<(params::PolicyParams, SlotErrors)> {
     let mut candidate = current.clone();
+    let mut errors = SlotErrors::default();
     match change {
-        intents::PolicyChange::Slot { slot, path } => candidate.set_slot(*slot, path.clone()),
+        intents::PolicyChange::Slot { slot, path } => {
+            candidate.set_slot(*slot, path.clone());
+            // Whatever this slot could not do before, it is not doing it now: either it loads,
+            // or the load fails and the old verdicts (the caller's) stay.
+            errors = current_errors.clone();
+            errors.clear(*slot);
+        }
         intents::PolicyChange::ResetAll => {
             for slot in Slot::ALL {
                 candidate.set_slot(slot, None);
             }
+            settle_candidate(&mut candidate, &mut errors, validate);
         }
         // Re-read `[policy]` from disk, so a skill added since startup is one this robot has
         // without a restart.
@@ -2895,9 +2928,10 @@ fn candidate_params(
                 candidate = fresh.policy;
                 candidate.mode = mode;
                 candidate.bus_servos = servos;
-                // A file may name a skill this board cannot load; the same check startup runs
-                // drops it and reports degraded rather than failing.
-                drop_unloadable_overrides(&mut candidate, slot_errors);
+                // A file may name a skill this board cannot load or one whose manifest refuses
+                // this robot's servos; the same checks startup runs drop it and report degraded
+                // rather than failing.
+                settle_candidate(&mut candidate, &mut errors, validate);
             }
             Err(e) => {
                 tracing::error!(
@@ -2909,7 +2943,21 @@ fn candidate_params(
             }
         },
     }
-    Some(candidate)
+    Some((candidate, errors))
+}
+
+/// The checks startup runs on a policy config, in startup's order: drop what cannot load, then
+/// hold the rest to the servo family on the bus (`candidate.bus_servos`, the family startup
+/// settled on). A reload or reset runs them on its candidate so the candidate is what startup
+/// would have made of the same file, and `errors` carries the verdicts of that — and only that.
+fn settle_candidate(
+    candidate: &mut params::PolicyParams,
+    errors: &mut SlotErrors,
+    validate: impl Fn(&std::path::Path) -> Result<(), PolicyError>,
+) {
+    drop_unloadable_overrides_with(candidate, errors, validate);
+    let family = candidate.bus_servos;
+    apply_servo_gate(candidate, errors, family);
 }
 
 fn try_controller(
@@ -4163,8 +4211,8 @@ async fn control_loop<T: RobotIo>(
                     change = describe_change(&change),
                     "policy change refused: the robot is shutting down"
                 );
-            } else if let Some(candidate) =
-                candidate_params(&change, &policy_params, &params_path, &mut slot_errors)
+            } else if let Some((candidate, candidate_errors)) =
+                candidate_params(&change, &policy_params, &slot_errors, &params_path)
             {
                 let cfg = candidate.resolved();
                 // Only a network that stepped last tick counts as driving: a robot that is
@@ -4225,6 +4273,7 @@ async fn control_loop<T: RobotIo>(
                         pending_swap = Some(PendingSwap {
                             change,
                             candidate,
+                            candidate_errors,
                             cfg,
                             disturbs,
                             loading: rx,
@@ -4812,6 +4861,7 @@ async fn control_loop<T: RobotIo>(
             let PendingSwap {
                 change,
                 candidate,
+                candidate_errors,
                 cfg,
                 disturbs,
                 built,
@@ -4829,15 +4879,9 @@ async fn control_loop<T: RobotIo>(
                     }
                     controller = built;
                     policy_params = candidate;
-                    // Whatever this slot could not do before, it is not doing it now: either
-                    // it loaded, or it went back to a default that is known to.
-                    match &change {
-                        intents::PolicyChange::Slot { slot, .. } => slot_errors.clear(*slot),
-                        // A reload re-reads every file, so every slot's verdict is fresh again.
-                        intents::PolicyChange::ResetAll | intents::PolicyChange::Reload => {
-                            slot_errors = SlotErrors::default()
-                        }
-                    }
+                    // The verdicts the candidate was built with: a slot that loaded is clear, and
+                    // a reload's or reset's are fresh and complete, including what it dropped.
+                    slot_errors = candidate_errors;
                     state.policy_error.store(None);
                     state.policy_change_error.store(None);
                     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
@@ -12150,6 +12194,129 @@ mod tests {
         assert_eq!(intents.take_skills().skills, 0, "a refusal must not queue");
         assert!(ask("bow").accepted);
         assert!(ask("nod").accepted);
+    }
+
+    /// **A reload's verdicts are fresh and complete.** What the reload itself dropped survives
+    /// into the errors that replace the old ones (startup would report the same file degraded),
+    /// and a slot the file no longer overrides loses the error it had before.
+    #[test]
+    fn a_reload_keeps_what_it_dropped_and_clears_what_it_fixed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("robotd.toml");
+        std::fs::write(&config, "[policy]\nwalk = \"/srv/mine.onnx\"\n").unwrap();
+        let running = params::PolicyParams::default();
+        // Roulade failed before; the file no longer overrides it. Walk is what the reload drops.
+        let mut before = SlotErrors::default();
+        before.set(Slot::Roulade, "old failure".into());
+        let (candidate, errors) = candidate_params_with(
+            &intents::PolicyChange::Reload,
+            &running,
+            &before,
+            &config,
+            |path| Err(shape_error(&path.display().to_string())),
+        )
+        .expect("the file parses");
+        assert_eq!(*candidate.slot(Slot::Walk), None, "the override is dropped");
+        assert!(errors.get(Slot::Walk).is_some(), "and the reload says so");
+        assert!(
+            errors.get(Slot::Roulade).is_none(),
+            "the old verdict is gone"
+        );
+        assert_eq!(
+            before.get(Slot::Roulade),
+            Some("old failure"),
+            "input untouched"
+        );
+    }
+
+    /// **The servo gate runs on reload**, with the family startup settled on: a slot override
+    /// for the other servos falls back, and a skill for them is refused, as at startup.
+    #[test]
+    fn a_reload_applies_the_servo_gate() {
+        use params::ServoFamily::Xl330;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wrong = policy_with_claim(dir.path(), "wrong", Some("hd1910"));
+        let config = dir.path().join("robotd.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[policy]\nwalk = {:?}\n[[policy.skill]]\nname = \"wave\"\npath = {:?}\nduration = 1.0\n",
+                wrong.display().to_string(),
+                wrong.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let mut running = params::PolicyParams {
+            bus_servos: Some(Xl330),
+            ..Default::default()
+        };
+        let (candidate, errors) = candidate_params_with(
+            &intents::PolicyChange::Reload,
+            &running,
+            &SlotErrors::default(),
+            &config,
+            |_| Ok(()),
+        )
+        .expect("the file parses");
+        assert_eq!(candidate.bus_servos, Some(Xl330), "the family is kept");
+        assert_eq!(*candidate.slot(Slot::Walk), None);
+        let why = errors.get(Slot::Walk).expect("the refusal is reported");
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert!(
+            candidate
+                .refused_skills
+                .iter()
+                .any(|(name, _)| name == "wave"),
+            "the skill is not offered"
+        );
+
+        // With no family known, nothing is refused.
+        running.bus_servos = None;
+        let (candidate, errors) = candidate_params_with(
+            &intents::PolicyChange::Reload,
+            &running,
+            &SlotErrors::default(),
+            &config,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(candidate.slot(Slot::Walk).is_some() && errors.0.is_empty());
+    }
+
+    /// A reset and a single-slot change keep their meaning: reset starts clean, a slot change
+    /// keeps every other slot's verdict and clears its own.
+    #[test]
+    fn reset_and_slot_changes_settle_their_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("robotd.toml");
+        let mut before = SlotErrors::default();
+        before.set(Slot::Walk, "walk failed".into());
+        before.set(Slot::Roulade, "roulade failed".into());
+        let running = params::PolicyParams::default();
+
+        let (_, errors) = candidate_params_with(
+            &intents::PolicyChange::ResetAll,
+            &running,
+            &before,
+            &config,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(errors.0.is_empty(), "every slot is the default again");
+
+        let (_, errors) = candidate_params_with(
+            &intents::PolicyChange::Slot {
+                slot: Slot::Walk,
+                path: None,
+            },
+            &running,
+            &before,
+            &config,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(errors.get(Slot::Walk).is_none());
+        assert_eq!(errors.get(Slot::Roulade), Some("roulade failed"));
     }
 
     /// **Only overrides are dropped.** An official path that will not load is a broken release,
