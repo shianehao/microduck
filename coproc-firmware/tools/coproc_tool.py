@@ -933,24 +933,34 @@ def link_stats(h: Host) -> dict | None:
     return result.get("link") if result else None
 
 
-# `bus` members that are maxima, minima or the last value rather than counts (coproc.md §6.5): over
-# a run they are reported as they stand, not as a difference.
-BUS_NOT_COUNTS = {"driver", "stale", "present", "cycle_max_us", "poll_max_us", "late_us_max", "deadline_us",
-                  "first_us_min", "first_us_max", "done_us_min", "done_us_max"}
+# `bus` members that are monotonic counts since boot (coproc.md §3.2.1, §6.5): over a run these, and
+# only these, are reported as a difference. Everything else a `bus` carries is a value and is shown
+# as of the end of the run: the masks (`stale`, `present`, `ctl_known`, `torque_read`, `ctl_mismatch`),
+# the read-back registers (`kp_read`, `kd_read`, `limit_read`), the maxima and minima (`*_max_us`,
+# `*_us_min`, `deadline_us`; none resets per answer, so they are since boot), and `driver`. A member
+# not named here is a value, never a count: a new state-valued member then shows as it stands, and a
+# new counter shows its since-boot total until it is added.
+BUS_COUNTERS = {"cycles", "replies", "timeouts", "bad_checksum", "bad_frames", "echo_seen", "queue_full",
+                "refused", "reboots", "bad_echo", "bad_short", "bad_long", "bad_id", "bad_len", "bad_dup",
+                "junk_bytes", "cut", "late_bytes", "late_packets", "first_us_hist", "rx_bytes",
+                "rx_overflow", "uart_rx_bytes", "uart_overrun", "uart_framing", "uart_break",
+                "ctl_reads", "ctl_replies"}
 
 
 def bus_delta(after: dict, before: dict | None) -> dict:
-    """`after` with every count made the run's (since `before`); maxima and minima as they stand."""
+    """`after` with every count in BUS_COUNTERS made the run's (since `before`); every other member
+    as it stands in `after`. A count missing from `before` (an older firmware) shows its total."""
     if not before:
         return dict(after)
     out = {}
     for k, v in after.items():
         b = before.get(k)
-        if k in BUS_NOT_COUNTS or b is None:
+        if k not in BUS_COUNTERS or b is None:
             out[k] = v
         elif isinstance(v, list) and isinstance(b, list) and len(v) == len(b):
             out[k] = [x - y for x, y in zip(v, b)]
-        elif isinstance(v, (int, float)) and isinstance(b, (int, float)):
+        elif (isinstance(v, (int, float)) and isinstance(b, (int, float))
+              and not isinstance(v, bool) and not isinstance(b, bool)):
             out[k] = v - b
         else:
             out[k] = v
@@ -1187,7 +1197,8 @@ def run_stats(args) -> int:
     # fake's too, `driver` "fake"). Over a run, its counts are the run's.
     if isinstance(result.get("bus"), dict):
         bus = bus_delta(result["bus"], before_bus) if args.seconds > 0 else result["bus"]
-        print(("bus over the run " if args.seconds > 0 else "bus ") + json.dumps(bus))
+        print(("bus over the run (counts as differences; masks, read-backs and maxima as at the end, "
+               "maxima since boot) " if args.seconds > 0 else "bus ") + json.dumps(bus))
         print("bus " + present_line(result["bus"].get("present")))
         for line in bus_diagnosis(bus):
             print("bus " + line)

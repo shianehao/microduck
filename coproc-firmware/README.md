@@ -767,6 +767,8 @@ python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20       
 python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20 --stream   # robotd's cmd traffic
 ```
 
+Over a run the `bus` line shows its counters (`cycles`, `timeouts`, `ctl_reads`, …) as differences and everything else as it stands at the end: masks (`present`, `stale`, `ctl_known`, `torque_read`, `ctl_mismatch`), read-backs (`kp_read`, `kd_read`, `limit_read`) and maxima, which are since boot.
+
 Three `cpu` lines follow the other counters. Against the pty (`coproc_pty`, 5 s, streaming):
 
 ```text
