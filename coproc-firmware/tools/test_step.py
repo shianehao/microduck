@@ -310,7 +310,13 @@ class NeverOn(ct.Fake):
     def torque_mask(self):
         return 0
 
-ct.Fake = {"bench-timing": BenchTiming, "never-on": NeverOn}[sys.argv[1]]
+class NeverWritable(ct.Fake):
+    """A board that accepts `write` and still answers the session read-only."""
+    def bus(self):
+        return dict(super().bus(), writable=False)
+
+ct.Fake = {"bench-timing": BenchTiming, "never-on": NeverOn,
+           "never-writable": NeverWritable}[sys.argv[1]]
 sys.argv = [ct.__file__, "fake", *sys.argv[3:]]
 sys.exit(ct.main())
 '''
@@ -320,11 +326,12 @@ class FakeStep(unittest.TestCase):
     """`coproc_tool.py step` against `coproc_tool.py fake --servo-model feetech`."""
 
     variant = None  # a FAKE_VARIANT name, or the plain fake
+    build = ()  # the fake's build: `--present MASK`, `--read-only`
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="step-test-")
         self.pty = os.path.join(self.dir, "pty")
-        fake = ["fake", "--rate", "100", "--servo-model", "feetech", "--link", self.pty]
+        fake = ["fake", "--rate", "100", "--servo-model", "feetech", "--link", self.pty, *self.build]
         cmd = ([sys.executable, TOOL, *fake] if self.variant is None else
                [sys.executable, "-c", FAKE_VARIANT, self.variant, HERE, *fake[1:]])
         self.fake = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -360,6 +367,9 @@ class StepTool(FakeStep):
                          (12, 12, [7], 339))
         self.assertTrue(meta["torque_off_confirmed"])
         self.assertIsNone(meta["abort"])
+        # The session was joint 12 alone, writable (coproc.md §3.1.1), and the opening said so.
+        self.assertEqual(meta["session"], {"present": 1 << 12, "writable": True})
+        self.assertIn("session: present 0x1000: joints 12 (JOINT_IDS order), writable", p.stderr)
         self.assertEqual(meta["readback"]["200"]["kp_read"], 7)
         targets = [round(s["target"] - meta["start"], 3) for s in rec["segments"]]
         self.assertEqual(targets, [0.05, 0.0, -0.05, 0.0])
@@ -445,6 +455,65 @@ class StepTool(FakeStep):
         p, _ = self.step("--i-am-at-the-bench", "--allow-fake", "--pwm", "600", "--allow-pwm-above-500",
                          confirm="no\n")
         self.assertIn("not confirmed", p.stderr)  # past the argument checks
+
+
+class StepOnOneWritableBuild(FakeStep):
+    """One writable build of four servos, flashed once (README step 5): `step` narrows the session
+    to its own joint, so the other three never get torque."""
+
+    build = ("--present", "0x7800")  # joints 11..14
+
+    def test_narrows_to_its_joint_and_the_others_stay_limp(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake", "--kp", "200", "--hold", "0.3",
+                           "--no-analysis")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("session: present 0x1000: joints 12", p.stderr)
+        with open(os.path.join(out, "run.json")) as f:
+            meta = json.load(f)["meta"]
+        # The fake board's session was joint 12 alone: the other three are outside every write
+        # (FakeSession in test_coproc_tool_session.py checks the fake keeps that).
+        self.assertEqual(meta["session"]["present"], 1 << 12)
+        self.assertTrue(meta["torque_off_confirmed"])
+
+    def test_a_joint_outside_the_build_is_refused(self):
+        out = os.path.join(self.dir, "out")
+        p = subprocess.run([sys.executable, TOOL, "step", "--port", self.pty, "--joint", "3",
+                            "--out", out, "--i-am-at-the-bench", "--allow-fake"],
+                           input="torque on\n", capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("would not open a writable session on joint 3", p.stderr)
+        self.assertIn("names joints this build does not drive", p.stderr)
+        self.assertNotIn("step: torque on at", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(out, "run.json")))
+
+
+class StepOnAReadOnlyBuild(FakeStep):
+    """A build compiled read-only stays read-only: `step` asks to write, is refused, and says why."""
+
+    build = ("--read-only",)
+
+    def test_refused_and_never_torqued(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("would not open a writable session on joint 12", p.stderr)
+        self.assertIn("read-only", p.stderr)
+        self.assertNotIn("step: torque on at", p.stdout)
+        self.assertNotIn("Type 'torque on'", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(out, "run.json")))
+
+
+class StepOnANonWritableSession(FakeStep):
+    """A board whose answer says the session is not writable — whatever the reason — is refused
+    before anything is prompted or sent that moves."""
+
+    variant = "never-writable"
+
+    def test_refused_when_the_answer_says_read_only(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("step: refused: the session is not writable", p.stderr)
+        self.assertNotIn("Type 'torque on'", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(out, "run.json")))
 
 
 class StepTorqueReadAtBenchTiming(FakeStep):

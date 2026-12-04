@@ -31,6 +31,11 @@ is installed and termios cannot set the requested speed.
 `check` enables torque (holding the pose the robot is in) to check the watchdog's latch, which it
 reads from `state`'s `torque`. With `--move` it also moves joint 0 by a few degrees to see torque
 come back: on a real robot, put it on a stand first.
+
+The session (protocol 6, firmware 0.22, coproc.md §3.1.1): every `hello` this tool sends opens one.
+It is read-only unless the subcommand is given `--write` (`check`), and `--present MASK` narrows the
+joints it reads and writes to a subset of the build's. `step` narrows to its own joint and asks to
+write by itself. The first line names the session the board answered with.
 """
 
 from __future__ import annotations
@@ -50,8 +55,10 @@ import time
 import tty
 
 # 2 added `torque` to `state`; 3 added `age_us` (coproc.md §3.3.1, §4); 4 added the `stats` request and
-# `bus.present` (§3.1, §3.2.1); 5 added `slow.torque_read`, torque read back from the servos (0.18).
-PROTOCOL = 5
+# `bus.present` (§3.1, §3.2.1); 5 added `slow.torque_read`, torque read back from the servos (0.18);
+# 6 added the session, hello's `present` and `write` and `bus.writable` (§3.1.1, firmware 0.22).
+PROTOCOL = 6
+ALL_JOINTS = (1 << 15) - 1
 NUM_JOINTS = 15
 JOINT_IDS = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
 GOAL_PWM_MAX = 885
@@ -81,8 +88,15 @@ class Fake:
     step_analysis.py's BAM M6 model, at the P and torque limit the firmware would write — so
     `step` can be dry-run end to end; it still names its driver "fake"."""
 
-    def __init__(self, rate_hz: float, servo_model: str | None = None, servo_scale: float = 1.0):
+    def __init__(self, rate_hz: float, servo_model: str | None = None, servo_scale: float = 1.0,
+                 present: int = ALL_JOINTS, read_only: bool = False):
         self.period = 1.0 / rate_hz
+        # The build's bounds (`fake --present`, `--read-only`), and the session within them: the
+        # build's own until a hello opens one (coproc.md §3.1.1).
+        self.build_present = present
+        self.build_writable = not read_only
+        self.session_present = present
+        self.session_writable = not read_only
         self.hold_ms = DEFAULT_HOLD_MS
         self.limp_ms = DEFAULT_LIMP_MS
         self.start = time.monotonic()
@@ -159,6 +173,31 @@ class Fake:
                 return self.error(rid, -32602, "watchdog durations must be positive integers")
         if limp <= hold:
             return self.error(rid, -32602, "watchdog_limp_ms must exceed watchdog_hold_ms")
+        # The session (protocol 6): `present` only narrows, `write` only on a writable build;
+        # absent `write` is read-only. All or nothing, as the rest of hello.
+        present = p.get("present", self.build_present)
+        if not isinstance(present, int) or isinstance(present, bool) or present < 0:
+            return self.error(rid, -32602, "present must be a bit mask of joints (an integer)")
+        if present & ~self.build_present:
+            return self.error(rid, -32602, f"present {present:#06x} names joints this build does not "
+                                           f"drive ({self.build_present:#06x})")
+        write = p.get("write", False)
+        if write is None:
+            write = False
+        if not isinstance(write, bool):
+            return self.error(rid, -32602, "write must be a bool")
+        if write and not self.build_writable:
+            return self.error(rid, -32602, "write refused: this build is read-only "
+                                           "(COPROC_FEETECH_READ_ONLY=1); flash a writable build")
+        if (present, write) != (self.session_present, self.session_writable):
+            # A changed session turns torque off on the joints of the one before, first.
+            if self.torque is not False:
+                log("fake: torque off (the session changed)")
+            self.torque = False
+            if self.mode == "following":
+                self.mode = "holding"
+            self.session_present, self.session_writable = present, write
+            log(f"fake: session present {present:#06x}, {'writable' if write else 'read-only'}")
         self.hold_ms, self.limp_ms = hold, limp
         # Fake servos and a fake IMU, and it says so as the firmware's fakes do (coproc.md §3.2.1).
         self.send({"id": rid, "result": {"protocol": PROTOCOL, "firmware": "coproc_tool.py fake",
@@ -166,11 +205,11 @@ class Fake:
                                          "imu": {"driver": "fake", "state": "running", "ready": True}}})
 
     def bus(self) -> dict:
-        bus = {"driver": "fake", "present": (1 << NUM_JOINTS) - 1}
+        bus = {"driver": "fake", "present": self.session_present, "writable": self.session_writable}
         if self.joints is not None:
             # The control registers as a 0.18 board reads them back (coproc.md §6.5).
             bus.update({"ctl_reads": self.seq, "ctl_replies": self.seq,
-                        "ctl_known": (1 << NUM_JOINTS) - 1, "torque_read": self.torque_mask(),
+                        "ctl_known": self.session_present, "torque_read": self.torque_mask(),
                         "ctl_mismatch": 0, "kp_read": self.p(), "kd_read": 0,
                         "limit_read": self.limit()})
         return bus
@@ -182,7 +221,7 @@ class Fake:
         return self.sa.torque_limit_from_pwm(self.pwm) if self.pwm is not None else 1000
 
     def torque_mask(self) -> int:
-        return (1 << NUM_JOINTS) - 1 if self.torque else 0
+        return self.session_present if self.torque else 0
 
     def stats(self, rid, p):
         # The same objects as hello's, no identity, and nothing changed (coproc.md §3.2).
@@ -221,6 +260,13 @@ class Fake:
         self.watchdog = "ok"
         self.applied = rid
         self.applied_at = time.monotonic()
+        # A read-only session refuses gain, torque limit and torque on (goals with them, since
+        # torque never comes on): the cmd is still applied, and answered code 1.
+        refused = not self.session_writable and (kp is not None or pwm is not None or torque is True)
+        if not self.session_writable:
+            kp = pwm = None
+            if torque is True:
+                torque = None
         if kp is not None:
             self.kp = kp
         if pwm is not None:
@@ -249,7 +295,10 @@ class Fake:
         if want != self.torque:
             log(f"fake: torque {'on' if want else 'off'}")
         self.torque = want if want is not None else self.torque
-        if clamped is not None:
+        if refused:
+            self.error(rid, 1, "read-only session: goals, torque on, gain and torque limit are "
+                               "refused (hello without \"write\":true, or a read-only build)")
+        elif clamped is not None:
             self.error(rid, -32602, f"targets[{clamped}] outside the joint's limits; clamped")
         elif pwm is not None and pwm > GOAL_PWM_MAX:
             self.error(rid, -32602, "pwm above 885; clamped")
@@ -294,7 +343,9 @@ class Fake:
         cap = self.limit() / 1000.0
         used = 0.0
         for i, j in enumerate(self.joints):
-            used = j.advance(dt, self.targets[i], self.p(), cap, 7.4, on)
+            # A joint outside the session is never written: it never gets torque.
+            used = j.advance(dt, self.targets[i], self.p(), cap, 7.4,
+                             on and bool(self.session_present >> i & 1))
         self.sim_at += used
         self.positions = [j.q for j in self.joints]
 
@@ -302,11 +353,16 @@ class Fake:
         self.seq += 1
         n = self.seq
         self.simulate()
+
+        def session(xs):
+            # A joint outside the session is not read: 0, as the firmware reports it.
+            return [x if self.session_present >> i & 1 else 0.0 for i, x in enumerate(xs)]
+
         params = {
             "seq": n,
-            "positions": self.positions,
-            "velocities": [j.dq for j in self.joints] if self.joints else [0.0] * NUM_JOINTS,
-            "currents_ma": [40.0 if self.torque else 0.0] * NUM_JOINTS,
+            "positions": session(self.positions),
+            "velocities": session([j.dq for j in self.joints] if self.joints else [0.0] * NUM_JOINTS),
+            "currents_ma": session([40.0 if self.torque else 0.0] * NUM_JOINTS),
             # The gyro moves in its last digit: a frozen gyro is how a stopped sampler shows.
             "imu": {"gyro": [0.0, 0.0, (n % 8) * 1e-4], "gravity": [0.0, 0.0, -1.0], "quat": [1.0, 0.0, 0.0, 0.0]},
             "imu_ready": True,
@@ -347,7 +403,8 @@ def run_fake(args, ready=None):
     print(path, flush=True)
     if ready:
         ready(path)
-    fake = Fake(args.rate, getattr(args, "servo_model", None), getattr(args, "servo_scale", 1.0))
+    fake = Fake(args.rate, getattr(args, "servo_model", None), getattr(args, "servo_scale", 1.0),
+                getattr(args, "present", ALL_JOINTS), getattr(args, "read_only", False))
     fake.send({"method": "hello", "params": {"protocol": PROTOCOL}})
     buf = b""
     discarding = False
@@ -461,8 +518,12 @@ class Host:
     """Sends requests, and keeps everything heard with the time it arrived (host receive time, the
     clock the real host measures age by)."""
 
-    def __init__(self, link: Link):
+    def __init__(self, link: Link, present: int | None = None, write: bool = False):
         self.link = link
+        # The session every hello from this host asks for (coproc.md §3.1.1): `present` None is the
+        # build's joints; `write` False is read-only.
+        self.present = present
+        self.write = write
         self.next_id = 0
         self.cv = threading.Condition()
         self.states: list[tuple[float, dict]] = []
@@ -506,6 +567,16 @@ class Host:
     def send_raw(self, data: bytes) -> float:
         self.link.write(data)
         return time.monotonic()
+
+    def hello(self, params: dict | None = None) -> tuple[int, float]:
+        """A hello carrying this host's session, so a later one (a counters read, a duration
+        change) asks for the same session and does not turn torque off by changing it."""
+        p = {"protocol": PROTOCOL, **(params or {})}
+        if self.present is not None:
+            p["present"] = self.present
+        if self.write:
+            p["write"] = True
+        return self.request("hello", p)
 
     def request(self, method: str, params) -> tuple[int, float]:
         self.next_id += 1
@@ -677,18 +748,36 @@ def timed(h: Host, t0: float, step: str, expect_ms: float, period_ms: float, tim
 
 def run_check(args) -> int:
     ok = Report()
-    h = Host(Link(args.port, args.baud))
+    h = Host(Link(args.port, args.baud), args.present, args.write)
     time.sleep(0.1)
 
     # --- hello (§3.1.1, §3.2.1) -----------------------------------------------------------
-    rid, t = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
-                                 "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
+    rid, t = h.hello({"joints": NUM_JOINTS,
+                      "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
     a = h.answer(rid, timeout=1.0)
-    ok(a is not None and isinstance(a.get("result"), dict) and isinstance(a["result"].get("protocol"), int),
+    hello = (a or {}).get("result") if isinstance((a or {}).get("result"), dict) else None
+    print(session_line(hello, h))
+    ok(hello is not None and isinstance(hello.get("protocol"), int),
        "hello is answered with a result carrying protocol", json.dumps(a) if a else "no answer within 1 s")
-    if a and isinstance(a.get("result"), dict) and a["result"].get("protocol") != PROTOCOL:
-        print(f"NOTE the co-processor speaks protocol {a['result'].get('protocol')}, the host {PROTOCOL}: "
+    theirs = hello.get("protocol") if hello else None
+    if hello and theirs != PROTOCOL:
+        print(f"NOTE the co-processor speaks protocol {theirs}, the host {PROTOCOL}: "
               "served, not refused (§3.2.1)")
+    # The session (protocol 6): what was asked is what the board says it opened. A board before 6
+    # ignores both fields, and its session is whatever its build is.
+    session = (hello or {}).get("bus") if isinstance((hello or {}).get("bus"), dict) else {}
+    writable = args.write
+    if isinstance(theirs, int) and theirs >= 6 and "writable" in session:
+        ok(session["writable"] is args.write,
+           "the session is " + ("writable, as hello asked" if args.write else "read-only (no --write)"),
+           f"bus.writable {session['writable']!r}")
+        writable = session["writable"] is True
+        if args.present is not None:
+            ok(session.get("present") == args.present, "the session's present is hello's",
+               present_line(session.get("present")))
+    elif isinstance(theirs, int) and theirs < 6:
+        writable = True  # no session: the build's own, as before 0.22
+        print("NOTE a co-processor before protocol 6 has no session: --present and --write mean nothing to it")
 
     # --- the stream (§3.3.1, §6.2-3) ------------------------------------------------------
     t0 = time.monotonic()
@@ -799,6 +888,17 @@ def run_check(args) -> int:
     rid, t = h.request("cmd", {"kp": "high"})
     ok(code_of(h.answer(rid)) == -32602, "a cmd with a non-integer kp is answered -32602")
 
+    # A hello naming a joint no build drives is refused, and changes nothing (protocol 6).
+    if isinstance(theirs, int) and theirs >= 6:
+        # Sent as they are (not through h.hello, which would put this host's session over them).
+        rid, t = h.request("hello", {"protocol": PROTOCOL, "present": 1 << NUM_JOINTS})
+        a = h.answer(rid)
+        ok(code_of(a) == -32602, "a hello whose present names a joint outside the build is answered -32602",
+           json.dumps(a))
+        rid, t = h.request("hello", {"protocol": PROTOCOL, "write": "yes"})
+        a = h.answer(rid)
+        ok(code_of(a) == -32602, "a hello whose write is not a bool is answered -32602", json.dumps(a))
+
     rid, t = h.request("reboot", {"servo": 99})
     a = h.answer(rid)
     ok(code_of(a) == -32602, "a reboot of an unknown servo is answered -32602", json.dumps(a))
@@ -850,12 +950,11 @@ def run_check(args) -> int:
     time_steps(DEFAULT_HOLD_MS, DEFAULT_LIMP_MS, "at the default 100 ms / 2 s")
 
     # The durations hello gives are the ones used (§3.1.1): not the firmware's own.
-    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
-                                 "watchdog_hold_ms": 150, "watchdog_limp_ms": 800})
+    rid, _ = h.hello({"joints": NUM_JOINTS, "watchdog_hold_ms": 150, "watchdog_limp_ms": 800})
     ok(h.answer(rid) is not None and "result" in h.answer(rid), "a hello with other durations is accepted")
     time_steps(150, 800, "at hello's 150 ms / 800 ms")
-    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
-                                 "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
+    rid, _ = h.hello({"joints": NUM_JOINTS,
+                      "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
     h.answer(rid)
 
     # The latch (§5): after limp, torque stays off until a cmd says true. Read from `torque`, with
@@ -888,11 +987,25 @@ def run_check(args) -> int:
     ok(s.get("torque") is False, "torque false keeps it off", f"torque {s.get('torque')!r}")
     if args.move:
         ok(moved < args.nudge / 2, "--move: and joint 0 stays put", f"joint 0 moved {moved:.3f} rad")
+    with h.cv:
+        heard = len(h.answers)
     s, moved = step(0.6, True)
-    ok(s.get("torque") is True, "torque true brings it back", f"torque {s.get('torque')!r}")
-    if args.move:
-        ok(moved >= args.nudge / 2, "--move: and joint 0 follows its target",
-           f"joint 0 moved {moved:.3f} rad of {args.nudge}")
+    if writable:
+        ok(s.get("torque") is True, "torque true brings it back", f"torque {s.get('torque')!r}")
+        if args.move:
+            ok(moved >= args.nudge / 2, "--move: and joint 0 follows its target",
+               f"joint 0 moved {moved:.3f} rad of {args.nudge}")
+    else:
+        # A read-only session (§3.1.1): torque on is refused — the cmd applied, answered code 1 —
+        # and nothing moves. `--write` checks the other side.
+        with h.cv:
+            refusals = [x for _, x in h.answers[heard:] if code_of(x) == 1]
+        ok(s.get("torque") is False, "read-only session: torque true is refused, torque stays off",
+           f"torque {s.get('torque')!r}")
+        ok(bool(refusals), "read-only session: and the cmd is answered code 1, saying why",
+           json.dumps(refusals[0]) if refusals else "no code 1 answer")
+        if args.move:
+            ok(moved < args.nudge / 2, "--move: and joint 0 stays put", f"joint 0 moved {moved:.3f} rad")
     # Leave it limp, which is where the watchdog would leave it anyway.
     h.cmd(targets=pose, torque=False)
     return finish(ok, h)
@@ -900,8 +1013,8 @@ def run_check(args) -> int:
 
 def hello_result(h: Host) -> dict | None:
     """The hello answer's result (§3.2.1: members beyond `protocol` are allowed). A hello without
-    durations changes no setting."""
-    rid, _ = h.request("hello", {"protocol": PROTOCOL})
+    durations changes no setting, and it asks for this host's session again, so not that either."""
+    rid, _ = h.hello()
     a = h.answer(rid, timeout=1.0)
     result = (a or {}).get("result")
     return result if isinstance(result, dict) else None
@@ -931,6 +1044,23 @@ def present_line(mask) -> str:
         return "present: not reported (a firmware before 0.16)"
     joints = [str(i) for i in range(NUM_JOINTS) if mask >> i & 1]
     return f"present {mask:#06x}: joints {', '.join(joints) if joints else 'none'} (JOINT_IDS order)"
+
+
+def session_line(result: dict | None, h: Host | None = None) -> str:
+    """The session the board says this host has (protocol 6, coproc.md §3.1.1): its joints and
+    whether it writes, from a hello or `stats` answer's `bus`; and what was asked, when it differs."""
+    bus = (result or {}).get("bus")
+    if not isinstance(bus, dict):
+        line = "session: not reported (no `bus` in the answer)"
+    else:
+        w = bus.get("writable")
+        mode = ("writable" if w is True else "read-only" if w is False else
+                "mode not reported (a firmware before 0.22)")
+        line = f"session: {present_line(bus.get('present'))}, {mode}"
+    if h is not None:
+        asked = (f"present {h.present:#06x}" if h.present is not None else "the build's joints")
+        line += f" (asked: {asked}, {'write' if h.write else 'read-only'})"
+    return line
 
 
 def link_stats(h: Host) -> dict | None:
@@ -1163,6 +1293,8 @@ def run_stats(args) -> int:
     if stats is None:
         print("no `link` in the answer: a co-processor without the counters, or no answer")
         return 1
+    # `stats` changes nothing, so this is the session whoever said hello last opened.
+    print(session_line(result))
     before_bus = result.get("bus") if isinstance(result.get("bus"), dict) else None
     before_imu = result.get("imu") if isinstance(result.get("imu"), dict) else None
     before_link = stats
@@ -1313,9 +1445,10 @@ def run_ages(args) -> int:
     `cmd` (torque null, no targets: nothing moves, and a read-only build sends nothing to the
     servos), which keeps the watchdog `ok` and adds the link's round trip: a cmd's send to the first
     frame that reports it applied, less the frame's `age_us.cmd` (the board's time in between)."""
-    h = Host(Link(args.port, args.baud))
+    h = Host(Link(args.port, args.baud), args.present)
     time.sleep(0.2)
     before = hello_result(h) or {}
+    print(session_line(before, h))
     with h.cv:
         start = len(h.states)
     sent: dict[int, float] = {}
@@ -1402,13 +1535,15 @@ def stress_traffic(args) -> dict | None:
 
     Returns what `stress` and `bench` print from, or None when hello went unanswered."""
     import random
-    h = Host(Link(args.port, args.baud))
+    h = Host(Link(args.port, args.baud), args.present)
     time.sleep(0.1)
-    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
-                                 "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
+    rid, _ = h.hello({"joints": NUM_JOINTS,
+                      "watchdog_hold_ms": DEFAULT_HOLD_MS, "watchdog_limp_ms": DEFAULT_LIMP_MS})
     first = h.answer(rid, timeout=1.0)
     if first is None:
         return None
+    # On stderr: `bench --json` keeps stdout for its one row.
+    log(session_line(first.get("result") if isinstance(first.get("result"), dict) else None, h))
     firmware = str((first.get("result") or {}).get("firmware", "?"))
     before = link_stats(h) or {}
     with h.cv:
@@ -1595,13 +1730,19 @@ def run_step(args) -> int:
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, term)
 
-    h = Host(Link(args.port, args.baud))
+    # The session is this joint alone, writable (coproc.md §3.1.1): the board turns torque off on
+    # whatever the last session drove, and no other servo on the bus can get torque from this run.
+    h = Host(Link(args.port, args.baud), present=1 << j, write=True)
     time.sleep(0.2)
-    rid, _ = h.request("hello", {"protocol": PROTOCOL, "joints": NUM_JOINTS,
-                                 "watchdog_hold_ms": DEFAULT_HOLD_MS,
-                                 "watchdog_limp_ms": STEP_LIMP_MS})
+    rid, _ = h.hello({"joints": NUM_JOINTS, "watchdog_hold_ms": DEFAULT_HOLD_MS,
+                      "watchdog_limp_ms": STEP_LIMP_MS})
     a = h.answer(rid, timeout=1.5)
     hello = (a or {}).get("result")
+    if isinstance((a or {}).get("error"), dict):
+        # A read-only build refuses `write`; a build without this joint refuses `present`.
+        log(f"step: refused: the board would not open a writable session on joint {j}: "
+            f"{a['error'].get('message')} (README step 5)")
+        return 1
     if not isinstance(hello, dict):
         log(f"step: refused: no hello answer ({json.dumps(a) if a else 'none within 1.5 s'})")
         return 1
@@ -1611,13 +1752,16 @@ def run_step(args) -> int:
     bus = stats.get("bus") or hello.get("bus") or {}
     driver = bus.get("driver")
     log(f"step: firmware {firmware!r}, protocol {protocol}, bus driver {driver!r}")
-    if not isinstance(protocol, int) or protocol < 5:
-        log("step: refused: this needs protocol 5 (firmware 0.18), which reads torque back from "
-            "the servo — flash 0.18 first")
+    log("step: " + session_line({"bus": bus}, h))
+    if not isinstance(protocol, int) or protocol < 6:
+        log("step: refused: this needs protocol 6 (firmware 0.22), whose hello narrows the session "
+            "to the one joint stepped — on an older board every servo of a writable build could "
+            "get torque. Flash 0.22 first")
         return 1
-    if "feetech-ro" in firmware.split() or driver == "feetech read-only":
-        log("step: refused: a read-only build. Rebuild with --define COPROC_FEETECH_READ_ONLY=0 "
-            "(README step 5)")
+    if bus.get("writable") is not True:
+        log(f"step: refused: the session is not writable (bus.writable {bus.get('writable')!r}, "
+            f"driver {driver!r}): a read-only build? Flash one with --define "
+            "COPROC_FEETECH_READ_ONLY=0 (README step 5)")
         return 1
     if driver == "fake":
         if not args.allow_fake:
@@ -1628,8 +1772,8 @@ def run_step(args) -> int:
         log(f"step: refused: bus driver {driver!r} is not the writable Feetech driver")
         return 1
     present = bus.get("present")
-    if not isinstance(present, int) or not present >> j & 1:
-        log(f"step: refused: joint {j} is not on the bus ({present_line(present)})")
+    if present != 1 << j:
+        log(f"step: refused: the session is not joint {j} alone ({present_line(present)})")
         return 1
 
     # A state with `slow` (volts, temperatures, torque read back): up to 2.5 s.
@@ -1871,7 +2015,8 @@ def run_step(args) -> int:
         })
     rec = {"format": "microduck-step/1",
            "meta": {"joint": j, "servo_id": JOINT_IDS[j], "firmware": firmware, "protocol": protocol,
-                    "bus_driver": driver, "start": start, "volts": volts, "volts_last": last_volts,
+                    "bus_driver": driver, "session": {"present": present, "writable": True},
+                    "start": start, "volts": volts, "volts_last": last_volts,
                     "temp_c": temp, "kp": args.kp, "p": [sa.kp_from_xl330(k) for k in args.kp],
                     "pwm": args.pwm, "torque_limit": limit, "readback": meta_readback,
                     "hold": args.hold, "window": args.window, "watchdog_limp_ms": STEP_LIMP_MS,
@@ -1910,6 +2055,28 @@ def finish(ok: Report, h: Host) -> int:
     return 1 if ok.failed else 0
 
 
+def joint_mask(text: str) -> int:
+    """A `--present` mask: a bit per joint in JOINT_IDS order, decimal or 0x…."""
+    try:
+        mask = int(text, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer (e.g. 0x1000)")
+    if not 0 <= mask <= ALL_JOINTS:
+        raise argparse.ArgumentTypeError(f"{text} is not a mask of the {NUM_JOINTS} joints (0..0x7fff)")
+    return mask
+
+
+def add_session_args(p, write: bool = False):
+    """The session a subcommand's hello asks for (protocol 6, coproc.md §3.1.1)."""
+    p.add_argument("--present", type=joint_mask,
+                   help="narrow the session to these joints, a bit per joint in JOINT_IDS order "
+                        "(e.g. 0x1000 for joint 12); a subset of the build's. Default: the build's")
+    if write:
+        p.add_argument("--write", action="store_true",
+                       help="ask for a writable session (torque, goals, gain); without it the "
+                            "session is read-only and the checks expect the refusals")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -1921,6 +2088,10 @@ def main() -> int:
                         "with that parameter set), for dry-running `step`")
     f.add_argument("--servo-scale", type=float, default=1.0,
                    help="with --servo-model: the servo's gain relative to the set's (0.5: as kp/256)")
+    f.add_argument("--present", type=joint_mask, default=ALL_JOINTS,
+                   help="the build's joints, a bit per joint (as COPROC_FEETECH_PRESENT; default 0x7FFF)")
+    f.add_argument("--read-only", action="store_true",
+                   help="a build compiled read-only (as COPROC_FEETECH_READ_ONLY=1): no session writes")
     c = sub.add_parser("check", help="check a co-processor against the protocol")
     c.add_argument("--port", help="the co-processor's serial port; omitted, a fake is started and checked")
     c.add_argument("--baud", type=int, default=1_000_000, help="serial speed (USB CDC ignores it)")
@@ -1932,6 +2103,7 @@ def main() -> int:
                    help="also check the latch by moving joint 0 (put a real robot on a stand)")
     c.add_argument("--nudge", type=float, default=0.05, help="rad joint 0 is moved by --move")
     c.add_argument("--skip-watchdog", action="store_true", help="skip the checks that enable torque")
+    add_session_args(c, write=True)
     c.add_argument("--skip-overlong", action="store_true",
                    help="skip the over-long line (4 KB in one write): on the board its USB receive "
                         "interrupts hold the loop for milliseconds, which the IMU's since-boot "
@@ -1960,12 +2132,14 @@ def main() -> int:
     ag.add_argument("--seconds", type=float, default=30.0)
     ag.add_argument("--stream", action="store_true",
                     help="send robotd's cmd every 20 ms (torque null, no targets) and measure the round trip")
+    add_session_args(ag)
     sr = sub.add_parser("stress", help="robotd's cmd traffic, with bursts; every refusal is a damaged line")
     sr.add_argument("--port", required=True)
     sr.add_argument("--baud", type=int, default=1_000_000)
     sr.add_argument("--seconds", type=float, default=30.0)
     sr.add_argument("--burst", type=int, default=5,
                     help="cmds sent back to back once a second (0: none)")
+    add_session_args(sr)
     b = sub.add_parser("bench", help="stats, stress, stats on one port, summarised on one line "
                                      "(firmware, refused, rx_size_fixed, peaks)")
     b.add_argument("--port", required=True)
@@ -1973,6 +2147,7 @@ def main() -> int:
     b.add_argument("--seconds", type=float, default=30.0)
     b.add_argument("--burst", type=int, default=5, help="as for stress")
     b.add_argument("--json", action="store_true", help="the row as one JSON object")
+    add_session_args(b)
     sp = sub.add_parser("step", help="TORQUE ON: one joint's step response at a few kp, recorded "
                                      "and analysed (README step 5; needs --i-am-at-the-bench)")
     sp.add_argument("--port", required=True)
