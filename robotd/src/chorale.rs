@@ -878,8 +878,7 @@ impl Chorale {
             timed: counter.is_some(),
             roster: relayed,
         };
-        let singing =
-            position.and_then(|at| self.part(&roster, provisional).map(|part| (part, at)));
+        let singing = self.part(&roster, provisional).zip(position);
         Tick {
             advertise: self.publish(Some(beacon), true),
             joining: singing.is_none(),
