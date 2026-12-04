@@ -274,15 +274,60 @@ class Pooling(unittest.TestCase):
                 self.assertEqual(len(json.load(f)["recordings"]), 2)
 
 
-class StepTool(unittest.TestCase):
+# `coproc_tool.py fake` with its Fake replaced by a subclass of it (argv[1]: which one), for the
+# timings the plain fake does not produce.
+FAKE_VARIANT = r'''
+import json, sys, time
+sys.path.insert(0, sys.argv[2])
+import coproc_tool as ct
+
+class BenchTiming(ct.Fake):
+    """The bench's `slow` timing, made certain: once cmds flow, `slow` rides only on frames that
+    follow a cmd, so a host that stops sending to wait for one never sees it. And the servo reads
+    back late: each `slow` says what the previous one would have, so the first after torque on
+    still says off."""
+    cmds_seen = 0
+    reported = 0
+
+    def state(self):
+        fresh = self.cmds != self.cmds_seen
+        self.cmds_seen = self.cmds
+        due = self.next_slow
+        if self.cmds and not fresh:
+            self.next_slow = float("inf")
+        n = len(self.out)
+        super().state()
+        if self.next_slow == float("inf"):
+            self.next_slow = due
+        msg = json.loads(self.out[n])
+        slow = msg["params"].get("slow")
+        if slow is not None and "torque_read" in slow:
+            slow["torque_read"], self.reported = self.reported, slow["torque_read"]
+            self.out[n] = ct.dumps(msg)
+
+class NeverOn(ct.Fake):
+    """A servo that never reads torque on, whatever the board writes."""
+    def torque_mask(self):
+        return 0
+
+ct.Fake = {"bench-timing": BenchTiming, "never-on": NeverOn}[sys.argv[1]]
+sys.argv = [ct.__file__, "fake", *sys.argv[3:]]
+sys.exit(ct.main())
+'''
+
+
+class FakeStep(unittest.TestCase):
     """`coproc_tool.py step` against `coproc_tool.py fake --servo-model feetech`."""
+
+    variant = None  # a FAKE_VARIANT name, or the plain fake
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="step-test-")
         self.pty = os.path.join(self.dir, "pty")
-        self.fake = subprocess.Popen([sys.executable, TOOL, "fake", "--rate", "100", "--servo-model",
-                                      "feetech", "--link", self.pty],
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        fake = ["fake", "--rate", "100", "--servo-model", "feetech", "--link", self.pty]
+        cmd = ([sys.executable, TOOL, *fake] if self.variant is None else
+               [sys.executable, "-c", FAKE_VARIANT, self.variant, HERE, *fake[1:]])
+        self.fake = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.fake.stdout.readline()  # the pty's path: the fake is up
         deadline = time.monotonic() + 5
         while not os.path.exists(self.pty) and time.monotonic() < deadline:
@@ -301,6 +346,8 @@ class StepTool(unittest.TestCase):
                            timeout=timeout)
         return p, out
 
+
+class StepTool(FakeStep):
     def test_dry_run_records_and_ends_with_torque_off(self):
         p, out = self.step("--i-am-at-the-bench", "--allow-fake", "--kp", "200", "--hold", "0.5")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -357,6 +404,46 @@ class StepTool(unittest.TestCase):
         p, _ = self.step("--i-am-at-the-bench", "--allow-fake", "--pwm", "600", "--allow-pwm-above-500",
                          confirm="no\n")
         self.assertIn("not confirmed", p.stderr)  # past the argument checks
+
+
+class StepTorqueReadAtBenchTiming(FakeStep):
+    """The bench run of 2026-12-04: torque_read 1 came in `slow`s that fell while cmds were being
+    sent, and the first `slow` after torque on still said 0."""
+
+    variant = "bench-timing"
+
+    def test_a_late_torque_read_sent_while_streaming_counts(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake", "--kp", "200", "--hold", "0.3",
+                           "--no-analysis")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("torque off, read back from the servo", p.stdout)
+        with open(os.path.join(out, "run.json")) as f:
+            rec = json.load(f)
+        self.assertIsNone(rec["meta"]["abort"])
+        self.assertEqual(len(rec["segments"]), 4)
+        frames = rec["frames"]
+        on = next(i for i, f in enumerate(frames) if f["torque"])
+        reads = [f["torque_read"] for f in frames[on:] if f["torque_read"] is not None]
+        self.assertEqual(reads[:2], [0, 1])  # a stale 0 came first, and did not abort
+        # cmds kept flowing while it waited: the board never held with torque on.
+        first_step = rec["segments"][0]["sent_at"]
+        self.assertEqual([f["watchdog"] for f in frames
+                          if f["t"] < first_step and f["torque"] and f["watchdog"] != "ok"], [])
+
+
+class StepServoNeverReadsTorqueOn(FakeStep):
+    variant = "never-on"
+
+    def test_aborts_and_ends_with_torque_off(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake", "--kp", "200", "--hold", "0.3",
+                           "--no-analysis")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("step: ABORT: the servo does not read torque on", p.stderr)
+        self.assertIn("torque off, read back from the servo", p.stdout)
+        with open(os.path.join(out, "run.json")) as f:
+            meta = json.load(f)["meta"]
+        self.assertEqual(meta["abort"], "the servo does not read torque on")
+        self.assertTrue(meta["torque_off_confirmed"])
 
 
 if __name__ == "__main__":
