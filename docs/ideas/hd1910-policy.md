@@ -134,7 +134,8 @@ constant about 1.5 × the trained one. So the data **proposes 200**, with the co
 
 - that P 5 is softer than the training model by about 0.7: **good** on this servo — the linear
   part of the response is measured well (both parameter sets imply the same g/kt, within 4 %) and
-  repeated across four of five recordings, start angles and an afternoon — but still one servo,
+  repeated across four of five recordings, start angles and an afternoon, and within 10 % on three
+  more servos (below) — but
   one supply, a free horn;
 - that matching the model's linear stiffness is the right target: **low**. The model is 30–60 ×
   stickier at small loads than the servo, so a policy trained against it may already push harder
@@ -155,8 +156,12 @@ the policy saw); if the gain goes up, do not raise the action scale with it.
 if the gain follows the supply as BAM assumes, rise times stretch by 8.3/7.4 and the fitted scale
 stays 0.71, and voltage adapt's nominal/measured rule (§5) gets its first evidence;
 `--large-steps` and a known mass on an arm (BAM's pendulum), for friction under load and to
-separate the motor constant from the gain; `--kp 142 170` for P 5 and 6 themselves; a second servo
-for the spread.
+separate the motor constant from the gain.
+
+**Between servos** (run since, same battery): IDs 11, 13 and 14 give 0.72 / 0.66 / 0.65 of
+LuwuDynamics' duty per P against ID 12's 0.71, so gain 200 (P 7) gives 0.90–0.95 of the trained
+linear stiffness across the four (13 and 14 sit nearer P 8 on their all-P scale), and ID 13 shows
+4–8 times the others' friction (`coproc-firmware/README.md` "Step 5 on servos 11, 13 and 14").
 
 ## 5. Open
 

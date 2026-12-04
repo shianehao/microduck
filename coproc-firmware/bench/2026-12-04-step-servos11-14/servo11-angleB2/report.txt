@@ -1,0 +1,50 @@
+step response: joint 11 (servo 11), firmware microduck-coproc/0.21 usbfix feetech, supply 8.20 V (slow.volts), 2026-12-04 16:30:21
+
+  kp   P   amp     moved  ss_err  steps   dead   rise   settle  overshoot  peak_v
+   50   2 +0.050   0.94  0.0031   2.0  0.021s  0.325s  0.459s   0.03    0.21
+   50   2 -0.050   0.90 -0.0046  -3.0  0.027s  0.396s  0.453s   0.04   -0.15
+   50   2 -0.050   0.94 -0.0031  -2.0  0.022s  0.386s  0.489s   0.00   -0.21
+   50   2 +0.050   0.94  0.0031   2.0  0.027s  0.386s  0.494s   0.00    0.21
+  170   6 +0.050   0.97  0.0015   1.0  0.020s  0.122s  0.203s   0.00    0.49
+  170   6 -0.050   0.97 -0.0015  -1.0  0.015s  0.142s  0.199s   0.00   -0.39
+  170   6 -0.050   0.97 -0.0015  -1.0  0.021s  0.122s  0.213s   0.00   -0.49
+  170   6 +0.050   0.97  0.0015   1.0  0.016s  0.133s  0.188s   0.03    0.39
+  100   4 +0.050   0.97  0.0015   1.0  0.021s  0.193s  0.284s   0.00    0.34
+  100   4 -0.050   0.97 -0.0015  -1.0  0.015s  0.214s  0.310s   0.00   -0.30
+  100   4 -0.050   0.97 -0.0015  -1.0  0.031s  0.203s  0.305s   0.00   -0.35
+  100   4 +0.050   0.97  0.0015   1.0  0.016s  0.193s  0.290s   0.00    0.27
+  200   7 +0.050   0.97  0.0015   1.0  0.021s  0.111s  0.152s   0.00    0.53
+  200   7 -0.050   0.97 -0.0015  -1.0  0.015s  0.122s  0.188s   0.00   -0.42
+  200   7 -0.050   0.97 -0.0015  -1.0  0.021s  0.101s  0.163s   0.00   -0.54
+  200   7 +0.050   0.97  0.0015   1.0  0.016s  0.122s  0.179s   0.00    0.44
+  142   5 +0.050   0.97  0.0015   1.0  0.019s  0.172s  0.253s   0.00    0.39
+  142   5 -0.050   0.97 -0.0015  -1.0  0.015s  0.174s  0.228s   0.00   -0.30
+  142   5 -0.050   0.97 -0.0015  -1.0  0.021s  0.162s  0.244s   0.00   -0.40
+  142   5 +0.050   0.97  0.0015   1.0  0.026s  0.173s  0.249s   0.00    0.39
+  moved and steady error against the goal as sent (whole steps, 1.534 mrad); dead time to 2 steps from the start; peak speed a 45 ms least-squares slope, rad/s
+
+simple model (q'' = k1·P·e − b·q' − f·sign q' with stiction, b = kt²/(R·J) from a set; k1, f, delay fitted over the steps below the cap). g = k1·kt/(b·Vin):
+  luwu     k1   92.4/P  b  44.5  f   0.34  delay  2.3 ms  RMSE  1.30 mrad  →  g 0.1581 duty/(P·rad), s = 0.72; kp → P 0.0364 (XL330 kp/128) or 0.0182 (kp/256)
+  feetech  k1  127.4/P  b  59.1  f   0.47  delay  7.6 ms  RMSE  1.28 mrad  →  g 0.1489 duty/(P·rad), s = 0.91; kp → P 0.0386 (XL330 kp/128) or 0.0193 (kp/256)
+  the firmware writes P = kp · 0.0353
+
+BAM M6 as published, four combinations (delay on a 2.5 ms grid, 0–60 ms), RMSE over every step:
+  feetech kp/128     21.97 mrad   delay  0.0 ms  (at the search bound)
+  luwu kp/128        26.67 mrad   delay  0.0 ms  (at the search bound)
+  feetech kp/256     35.27 mrad   delay  0.0 ms  (at the search bound)
+  luwu kp/256        41.86 mrad   delay  0.0 ms  (at the search bound)
+  luwu: best continuous scale s = 2.93, RMSE 9.82 mrad
+  feetech: best continuous scale s = 2.80, RMSE 7.46 mrad (assumed, not Feetech's: friction_base, friction_viscous, load_friction_external_stribeck, load_friction_motor_quad, dtheta_stribeck, alpha)
+
+BAM M6 with the friction fitted (every friction term × phi) and the delay (0–60 ms):
+  feetech kp/128      1.36 mrad   phi 0.080   delay 11.4 ms  <- best
+  luwu kp/128         2.19 mrad   phi 0.081   delay 17.6 ms
+  luwu kp/256         3.40 mrad   phi 0.001   delay  0.1 ms  (at the bound: phi, delay)
+  feetech kp/256      5.40 mrad   phi 0.001   delay  0.1 ms  (at the bound: phi, delay)
+  luwu: free scale s = 0.72, phi 0.024, delay 2.4 ms, RMSE 1.30 mrad; per kp 50: 0.76, 100: 0.72, 142: 0.69, 170: 0.70, 200: 0.67
+        static friction 0.61 mN·m fitted against the set's 25.4 mN·m
+  feetech: free scale s = 0.91, phi 0.053, delay 6.8 ms, RMSE 1.27 mrad; per kp 50: 0.94, 100: 0.91, 142: 0.88, 170: 0.89, 200: 0.87
+           static friction 0.83 mN·m fitted against the set's 15.8 mN·m
+
+verdict: feetech parameters, gain mapping kp/128 (friction fitted; next best 1.61× its RMSE). As published the best is feetech kp/128 at 22.0 mrad; the sets' own friction dominates these steps.
+s ≈ 1: the written P gives the duty the kp/128 derivation intends; s ≈ 0.5: half of it, as kp/256 would. kt and g are not separable on a free horn, nor J (taken from the sets, which agree: 0.0018 kg·m²); currents are not used (unit unverified).

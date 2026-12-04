@@ -1,0 +1,31 @@
+Read-only readings around the runs, 2026-12-04, firmware microduck-coproc/0.21 usbfix feetech-ro
+(copied from the terminal; positions in rad, temperatures in C)
+
+Before the runs, present 0x7800: 7960 replies / 1990 cycles, timeouts 0, no bad frames,
+ctl_known 0x7800, torque_read 0, ctl_mismatch 0, about 8.2-8.3 V, no hw bits.
+  joint 11 -2.800 (34)   joint 12 0.934 (33-34)   joint 13 1.253 (33)   joint 14 2.030 (33)
+  Servos 11 (first present in 0x7800), 12, 13, 14 (single-present builds): kp 32, kd 40, limit 1000.
+
+After the runs, re-flashed with present 0x7800, before the servo power cycle:
+  cycles   815  replies  2874  timeouts  386
+  cycles  2093  replies  7445  timeouts  927
+  cycles  2557  replies  9304  timeouts  927
+  cycles  8358  replies 32505  timeouts  927 (and unchanged at 14737)
+  ctl_known 0x7800, torque_read 0, ctl_mismatch 0, reboots 0, no hw bits, 8.22 V
+  kp_read 5, kd_read 0, limit_read 339 (the writable run's settings, still in the servo's RAM)
+  joint 11 -2.2626 (34)  joint 12 0.9311 (34)  joint 13 1.2303 (33)  joint 14 1.6797 (34)
+
+While the owner cycled the servo power:
+  cycles 14737  replies 58021  timeouts  927  kp_read  5
+  cycles 16189  replies 61767  timeouts 2989  kp_read 32, kd_read 40, limit_read 1000
+  (one reading in between: 165 state frames in 4 s instead of 424, joint 11 current 13221 mA and
+  joint 12 884 mA, taken while the power was going off or coming back)
+  cycles 17396  replies 66595  timeouts 2989
+  cycles 18849  replies 72407  timeouts 2989
+
+After the power cycle, one single-present read-only build per servo, then 0x7800 again:
+  present 0x1000 (servo 12)  cycles 2069  replies 2069  timeouts 0  32 / 40 / 1000  33 C
+  present 0x2000 (servo 13)  cycles 2051  replies 2051  timeouts 0  32 / 40 / 1000  34 C
+  present 0x4000 (servo 14)  cycles 2048  replies 2048  timeouts 0  32 / 40 / 1000  34 C
+  present 0x7800 (11 first)  cycles 2069  replies 8276  timeouts 0  32 / 40 / 1000  34 C (servo 11)
+  torque_read 0, ctl_mismatch 0, reboots 0, twim_errors 0, no hw bits, 8.2-8.3 V

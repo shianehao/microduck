@@ -9,8 +9,9 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 
 **Status: step 1, and both drivers written.** The protocol core is complete and tested on the
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
-host-tested on simulated servos, has **read one servo** (2026-12-02, read-only) and **driven it
-through the step run of step 5** (2026-12-04, [what it showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)); the BMI270 driver and fusion
+host-tested on simulated servos, has **read one servo** (2026-12-02, read-only) and **driven
+four, one at a time, through the step run of step 5** (2026-12-04, [what it showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)
+and [between servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit)); the BMI270 driver and fusion
 (0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
 agrees with the accelerometer on every axis. Since 0.8 the default build runs **fake servos and
 the board's own BMI270**; `--define COPROC_IMU_BMI270=0` puts the fake IMU back. See [The Feetech
@@ -889,9 +890,9 @@ reads registers 40..52 back from one servo every 100 ms, between feedback reads:
 torque limit and P/D/I, reported as `slow.torque_read` and `bus`' `kp_read`, `kd_read`,
 `limit_read`, `ctl_mismatch` (coproc.md §6.5); `coproc_tool.py step` is step 5's tool and
 `tools/step_analysis.py` its analysis, both tested against a simulated servo
-(`tools/test_step.py`). **One servo has been read on the bench**
-(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), and **has had
-torque in several runs of step 5**, all on 2026-12-04.
+(`tools/test_step.py`). **One servo was first read on the bench**
+(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), and **four have
+had torque, one at a time, in runs of step 5**, all on 2026-12-04.
 
 **The build switch.** Off by default. In the sketch, or without editing it:
 
@@ -936,7 +937,8 @@ torque and needs the owner's go-ahead**, given at the bench for that step; it wa
 2026-12-04, on a battery instead of the current-limited supply ([what it
 showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [and at P 5 and
 6](#step-5-at-p-5-and-6-2026-12-04-83-v-battery-no-current-limit), [and three times at two
-angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit)).
+angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit),
+[and on three more servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1321,6 +1323,107 @@ kp 100–200 moved 0.97, 1 step short, rise 0.17–0.22 / 0.16–0.18 / 0.12–0
   it fits to 1.48 mrad (next 1.57×), `s` 0.90 (0.71).
   [`report-pooled3.txt`](bench/2026-12-04-step-joint12-angles/report-pooled3.txt) is this sitting
   alone; each run's own `report.txt` sits beside its `run.json`.
+
+### Step 5 on servos 11, 13 and 14: the spread between servos, 2026-12-04, 8.3 V battery, no current limit
+
+**On the 2S Li battery with no current limit again** (8.2–8.3 V). Same board and firmware (0.21), to
+see how far HD-1910s differ and whether the gain proposed from servo 12 alone holds. IDs 11, 13 and
+14, every horn free, each `step --kp 50 170 100 200 142` with defaults otherwise, at two start
+angles per servo, the owner typing `torque on` for every recording; one writable build per servo
+(one present bit), 16:25–16:49. **Servo 11 was ID 15 until 2026-12-04**: 15 is not a joint in
+`JOINT_IDS`, so the owner re-numbered it with FD before the runs. Files in
+[`bench/2026-12-04-step-servos11-14/`](bench/2026-12-04-step-servos11-14/), a folder per recording.
+
+**Around the runs.** Before, read-only: all four answered (7960 replies in 1990 cycles, no timeouts
+or bad frames), torque off, `ctl_mismatch` 0, no `hw` bits, 33–34 °C, and each servo read `kp_read`
+32, `kd_read` 40, `limit_read` 1000 (`kp_read` is the first present joint's, so 12, 13 and 14 were
+read with single-present builds). During the writable runs every read was answered, no timeouts,
+`reboots` 0. 33–35 °C, largest current reading 520 mA (unit unverified). The owner reported only
+gear noise. Every recording ended with torque off read back.
+
+| servo | recording | start, rad | in the pool | `s` Feetech / Luwu | static friction, mN·m (F / L) |
+|---|---|---|---|---|---|
+| 11 | `servo11-angleA` | −2.800 | yes | 0.92 / 0.73 | 0.78 / 0.57 |
+| 11 | `servo11-angleB` | −2.410 | **no** (below) | 0.91 / 0.72 | 1.65 / 1.21 |
+| 11 | `servo11-angleB2` | −2.413 | yes | 0.91 / 0.72 | 0.83 / 0.61 |
+| 13 | `servo13-angleA` | 1.253 | yes | 0.79 / 0.65 | 4.81 / 3.91 |
+| 13 | first at angle B (report only) | 0.865 | no, raw data lost | 0.81 / 0.66 | 4.84 / 3.88 |
+| 13 | `servo13-angleB-aborted` | 0.862 | no, no steps | — | — |
+| 13 | `servo13-angleB` | 0.862 | yes | 0.85 / 0.68 | 5.51 / 4.33 |
+| 14 | `servo14-angleA` | 2.028 | yes | 0.76 / 0.63 | 1.57 / 1.26 |
+| 14 | `servo14-angleB` | 1.582 | yes | 0.79 / 0.65 | 1.03 / 0.87 |
+| 14 | `servo14-angleB2` | 1.678 | yes | 0.79 / 0.65 | 1.56 / 1.27 |
+| 14 | `servo14-angleB3` | 1.677 | yes | 0.82 / 0.67 | 0.97 / 0.79 |
+
+**What did not go to plan.**
+
+- **Servo 11, first recording at angle B**: its first +0.05 rad step at kp 50 fell far short (moved
+  0.73, 9 steps), the next at kp 170 less so (0.91), and the recording's fitted friction is twice
+  that of the other two. A repeat (`angleB2`) did not do it. Contact with the horn is a guess;
+  nothing recorded shows it. `s` is the same either way.
+- **Servo 13, angle B**: the same command was run again into the same `--out` and **aborted** with
+  `the servo does not read torque on`, before any step, overwriting the first recording's data (its
+  report survived, as `servo13-angleB-aborted/first-recording-report.txt`). **The abort is the
+  tool's, not the servo's**: the frames show `torque_read` 1 at 1.73 and 2.73 s. `step` waits for a
+  `slow` only during a 0.3 s window of each 0.5 s round, sends nothing meanwhile (hence the
+  `watchdog hold`s in the frames), and `slow` comes about once a second, so it can land outside the
+  window every time. Not fixed here. A third run, started before this was understood (a retry after
+  an abort, against the plan), completed and is the one pooled.
+- **Servo 14, angle B**: the command was run twice more into the same folder; both completed.
+  All three were saved and are in `angleB`, `angleB2`, `angleB3` (`angleB2` has no `after.txt`).
+- **Timeouts after re-flashing read-only**: 927 in the first 2100 or so cycles (four servos
+  present), then none for over 12000; the owner had been handling the wiring. The servo power cycle
+  that followed added 2062 more while the power was off. After it, 0.
+
+**After**, readings in [`read-only-around.txt`](bench/2026-12-04-step-servos11-14/read-only-around.txt):
+before the power cycle the first present servo's RAM held `kp_read` 5, `kd_read` 0, `limit_read` 339;
+after it all four read 32 / 40 / 1000, torque off.
+
+**Per servo**, each fitted alone over its pooled recordings (never across servos):
+[11](bench/2026-12-04-step-servos11-14/report-pooled-servo11.txt) A + B2,
+[13](bench/2026-12-04-step-servos11-14/report-pooled-servo13.txt) A + B,
+[14](bench/2026-12-04-step-servos11-14/report-pooled-servo14.txt) all four; servo 12's column is its
+five earlier recordings ([above](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit)).
+
+| | 11 | 12 | 13 | 14 |
+|---|---|---|---|---|
+| steps fitted | 40 | 80 | 40 | 80 |
+| best: Feetech kp/128, RMSE, mrad | 1.36 | 1.48 | 2.15 | 1.83 |
+| next best, as a multiple | 1.61× | 1.57× | 1.23× | 1.35× |
+| free scale `s`, Feetech | 0.92 | 0.90 | 0.82 | 0.79 |
+| free scale `s`, LuwuDynamics | 0.72 | 0.71 | 0.66 | 0.65 |
+| `s` Feetech at P 2 / 4 / 5 / 6 / 7 | .95 .92 .89 .90 .89 | .93 .90 .85 .86 .88 | .78 .87 .81 .85 .84 | .80 .80 .78 .77 .77 |
+| `s` Luwu at P 2 / 4 / 5 / 6 / 7 | .76 .72 .69 .70 .68 | .75 .71 .67 .68 .68 | .63 .70 .65 .67 .67 | .66 .65 .64 .64 .64 |
+| friction φ, Feetech / Luwu | .052 / .023 | .043 / .020 | .326 / .161 | .081 / .040 |
+| static friction, mN·m, F / L | 0.82 / 0.58 | 0.68 / 0.50 | 5.15 / 4.09 | 1.28 / 1.02 |
+| delay, Feetech / Luwu fit, ms | 7.5 / 2.6 | 10.9 / 6.2 | 2.3 / 0.9 | 0.8 / 0.0 (bound) |
+| dead time, median (range), ms | 21 (15–32) | 21 (15–62) | 23 (15–149) | 21 (15–38) |
+| kp 50: moved; steady error, steps | .90–.94; 2–3 | .93–.94; 2 | .53–.75; 8–14 | .77–.94; 2–7 |
+| kp 100–200: moved; steady error, steps | .97; 1 | .97–1.03; 1 | .83–.97; 1–6 | .94–.97; 1–2 |
+| rise at kp 200, s | .10–.12 | .11–.13 | .10–.16 | .12–.16 |
+
+- **Every servo gives the same verdict: kp/128, Feetech's parameters**, friction fitted (as
+  published, 14–22 mrad). Servo 13's margin is the smallest, and `angleA` of servo 14 alone was
+  1.14× (the tool's "too close to call").
+- **The spread in `s` is about 10 % on LuwuDynamics' set (0.65–0.72) and 15 % on Feetech's
+  (0.79–0.92)**, in two pairs: 11 and 12 above, 13 and 14 below. Repeats of one servo mostly agree
+  within 0.02–0.04, so the gap is likely the servos'; servo 12's one low run (0.62 Luwu) shows that
+  a single sitting can be off by more. 11, 13 and 14 had one sitting each.
+- **Servo 13 is the outlier, in friction**: 4–8× the others' static friction at both angles, with
+  the short moves and standing error that go with it, though still a third of what the published
+  Feetech set carries. None stands out in `s` or dead time.
+- **Gain 200 (P 7) against the trained stiffness** (the policy's `kp_fw` 5 on LuwuDynamics' model):
+
+| servo | `s` Luwu at P 7 | P wanted, 5 / `s` | nearest P | at gain 200, of trained |
+|---|---|---|---|---|
+| 11 | 0.68 | 7.35 | 7 | 0.95 |
+| 12 | 0.68 | 7.35 | 7 | 0.95 |
+| 13 | 0.67 | 7.46 | 7, barely | 0.94 |
+| 14 | 0.64 | 7.81 | 8 | 0.90 |
+
+  So P 7 is within 10 % on all four. With each servo's all-P `s` instead, 11 and 12 want P 7
+  (6.9, 7.0) and 13 and 14 want P 8 (7.6, 7.7; gain 213–240). This is the linear gain only: it says
+  nothing about friction under load, where servo 13 differs most.
 
 ### What happened on the bench (2026-12-02)
 
