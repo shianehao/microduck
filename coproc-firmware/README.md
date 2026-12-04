@@ -1547,8 +1547,8 @@ torque:
 change and the counts. In short: a `state` frame is no longer an ArduinoJson document built and
 serialized before `age_us` is stamped; it is written into the line as it goes, with the same bytes
 on the wire, ~5 k instructions for a bare board's frame where 0.19 took ~45 k (~1.4 ms on the
-board). Host-tested (`test/test_state_text.cpp`), cross-compiled, run against `coproc_pty`; not yet
-on the board. Nothing here enables torque: the bare board has the fake servos, and the Feetech
+board). Host-tested (`test/test_state_text.cpp`), cross-compiled, run against `coproc_pty`, and
+**checked on the board on 2026-12-04** ([what it showed](#seen-on-the-board-020-2026-12-04)). Nothing here enables torque: the bare board has the fake servos, and the Feetech
 build is read-only.
 
 1. **Bare board at 5 V over USB**, nothing wired (as the 0.19 recipe above):
@@ -1560,11 +1560,12 @@ build is read-only.
    python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
    ```
-   Want `microduck-coproc/0.20 usbfix`, `check` passing, and from `ages`: ~2950 frames, no `seq`
-   gaps, `imu age at emission` p50 **~1.0 ms** (0.19: 2.21 ms; the ~1.25 ms saved is the
-   formatting), `|servo - imu|` p50 still ~0.8 ms (the fake servos: edge to release, unchanged).
-   From `stats`: `out_overflow` 0, `imu.missed` 0, the drdy report `paced`; the `cpu` busy figure
-   should drop from 0.19's 29.9 % to about 18 % (~1.25 ms of every 10 ms, in the `tick` stage).
+   `microduck-coproc/0.20 usbfix`, `check` passing, and from `ages`: ~2950 frames, no `seq`
+   gaps, `imu age at emission` p50 **0.97 ms** (0.19: 2.21 ms; the ~1.25 ms saved is the
+   formatting), `|servo - imu|` p50 still 0.8 ms (the fake servos: edge to release, unchanged).
+   From `stats`: `out_overflow` 0, `imu.missed` 0 over the run, the drdy report `paced`; the `cpu`
+   busy figure is 18.2 % against 0.19's 29.9 % (the `tick` stage's work 3.8 % against 16.4 %).
+   Read `imu`'s since-boot maxima after a fresh boot: `check`'s own traffic raises them (below).
 2. **The diagnostic build**, the same board:
    ```sh
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-diag --define COPROC_DIAG_FRAME_STAGES=1
@@ -1572,10 +1573,10 @@ build is read-only.
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
    python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
    ```
-   `… 0.20 usbfix diag`. Want `taken` → `built` ~0.15 ms (the frame's members written), `built` →
-   `stamped` a few µs, so `stamped` p50 ≈ `release` p50 + ~0.15 ms ≈ ~1.0 ms, and `ages`' `imu age
-   at emission` p50 the same within a bucket. A `taken` → `stamped` still near 1.4 ms would say the
-   board does not run what qemu counted: report it with both outputs.
+   `… 0.20 usbfix diag`. `taken` → `built` 120 µs (the frame's members written), `built` →
+   `stamped` 20 µs (one bucket), so `stamped` p50 990 µs ≈ `release` p50 810 + 180, and `ages`' `imu
+   age at emission` p50 0.99 ms, the same. (A `taken` → `stamped` near 1.4 ms would say the board
+   does not run what qemu counted.)
 3. **The read-only Feetech build**, if the HD-1910 (ID 12, joint mask 0x1000) is on the bus as on
    the one-servo bench:
    ```sh
@@ -1584,10 +1585,48 @@ build is read-only.
    python3 coproc-firmware/tools/coproc_tool.py ages --port $P --seconds 30
    python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 30
    ```
-   `… 0.20 usbfix feetech-ro`: no `seq` gaps, `imu age at emission` p50 ~1.1 ms (0.19: 2.34 ms),
-   `|servo - imu|` p50 ~0.18 ms as before, every servo read answered (`bus.timeouts` not rising).
+   `… 0.20 usbfix feetech-ro`: no `seq` gaps, `imu age at emission` p50 1.10 ms (0.19: 2.34 ms),
+   `|servo - imu|` p50 0.17 ms as before, every servo read answered (2974 of 2974).
 4. **Record** the three runs with the date and firmware strings in coproc.md §6.6, beside 0.19's
-   table above, and upload the plain build last.
+   table above, and upload the plain build last (on the 2026-12-04 run the read-only Feetech build
+   was left on the one-servo bench instead).
+
+#### Seen on the board, 0.20 (2026-12-04)
+
+Nano 33 BLE Sense Rev2 over USB, lying still on an edge, built from `3e95e80`; the one-servo bench's
+HD-1910 stayed wired (the plain and diagnostic builds use the fake servos). Nothing enabled torque
+on a servo (`check`'s watchdog steps ran on the plain build's fakes only). `ages --seconds 30`,
+`stats --seconds 30`:
+
+| | `0.20 usbfix` | `0.20 usbfix diag` | `0.20 usbfix feetech-ro` |
+|---|---|---|---|
+| frames, `seq` gaps | 2954, 0 | 2957, 0 | 2954, 0 |
+| `age_us.imu` p50 / p95 / p99 / max, ms | 0.97 / 1.09 / 1.12 / 1.19 | 0.99 / 1.04 / 1.05 / 1.17 | 1.10 / 1.20 / 1.25 / 1.34 |
+| the same on 0.19 | 2.21 / 2.33 / 2.79 / 2.96 | — | 2.34 / 2.46 / 2.90 / 3.12 |
+| `age_us.servo` p50 / max, ms | 0.15 / 0.27 (fake) | 0.15 / 0.28 (fake) | 0.92 / 1.10 (0.19: 2.16 / 2.91) |
+| \|servo − imu\| p50 / p99 / max, ms | 0.81 / 0.95 / 0.96 (fake) | 0.83 / 0.88 / 1.01 (fake) | 0.17 / 0.24 / 0.69 |
+| CPU busy (0.19) | 18.2 % (29.9 %) | 19.0 % | 21.2 % (32.6 %) |
+| `imu.missed` over the run, drdy | 0, paced, no mismatch | 0, paced, no mismatch | 0, paced, no mismatch |
+
+`check` on the plain build: `PASSED: 0 check(s) failed` (36 PASS).
+
+The diagnostic build's stages over 2974 paced frames, µs after the edge (p50 / p95 / max):
+`notice` 50 / 90 / 128, `imu_bus` 710 / 770 / 799, `imu_in` 790 / 850 / 1017, `servo_in` 90 / 150 /
+181, `release` 810 / 850 / 1033, `taken` 850 / 890 / 1066, `built` 970 / 1030 / 1226, `stamped`
+990 / 1030 / 1235, `queued` 1030 / 1090 / 1280, `usb_wait` (not after the edge) 1270 / 1390 / 2901.
+
+The read-only Feetech build's read-back of the HD-1910 (ID 12), absolute counts: `ctl_reads` =
+`ctl_replies`, `ctl_known` 0x1000, `torque_read` 0, `ctl_mismatch` 0, `kp_read` 32, `kd_read` 40,
+`limit_read` 1000, and `slow.torque_read` 0 — registers 50, 51 and 48 as FD showed them.
+
+Noted, not fixed:
+- `stats --seconds` prints the `bus` read-back members as differences over the run, so `ctl_known`,
+  `kp_read`, `kd_read` and `limit_read` read 0 there: `coproc_tool.py`'s `BUS_NOT_COUNTS` does not
+  list them. A plain `stats` shows the real values.
+- On the plain build, after `check`, `imu`'s since-boot figures were `read_max_us` 1691,
+  `xfer_max_us` 1342, `missed` 1, `drdy_mismatch` 2 (`loop_max_us` 8071); after a fresh boot with no
+  `check`, 30 s of `stats` read 52, 696, 0, 0 (2121), busy 17.8 %. `check`'s traffic costs the IMU a
+  sample or two; which of its steps was not looked into.
 
 ### Trying it on a bare board (a plan for the bench)
 
@@ -1687,8 +1726,8 @@ the signs of step 5, and the time of step 6.
 - **The BMI270 off the loop** (0.19): checked on the board on 2026-12-03
   ([what it showed](#seen-on-the-board-2026-12-03)). Not yet seen: a robot's load. Why
   `age_us.imu` did not fall as expected is the frame's formatting (coproc.md §6.6).
-- **The frame written directly** (0.20): host-tested, cross-compiled, run against `coproc_pty`;
-  not yet on the board. The bench check is [above](#the-frame-written-directly-020).
+- **The frame written directly** (0.20): checked on the board on 2026-12-04
+  ([what it showed](#seen-on-the-board-020-2026-12-04)). Not yet: under a robot's load.
 - **The board's place in the trunk**: `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) is identity until
   it is mounted; stand the robot upright and set it so gravity reads `[0,0,-1]`.
 - **Time outside the drain.** 0.5 is benched: the 8 KB ring peaks at one burst (~1900 bytes),
