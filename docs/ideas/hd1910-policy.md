@@ -162,6 +162,8 @@ separate the motor constant from the gain.
 LuwuDynamics' duty per P against ID 12's 0.71, so gain 200 (P 7) gives 0.90–0.95 of the trained
 linear stiffness across the four (13 and 14 sit nearer P 8 on their all-P scale), and ID 13 shows
 4–8 times the others' friction (`coproc-firmware/README.md` "Step 5 on servos 11, 13 and 14").
+Re-tested later that day, ID 13's friction had eased to 2.4–4.4 times the others' and its all-P
+scale read 0.68, which is P 7 again (README "Step 5 on servo 13 again").
 
 ## 5. Open
 

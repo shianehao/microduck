@@ -1,0 +1,6 @@
+The angle A line run a second time on purpose, after angle A had finished (#43). The terminal:
+
+$ python3 coproc-firmware/tools/coproc_tool.py step --port /dev/serial/by-id/usb-Arduino_Nano_33_BLE_BAD0E527EE82ED4C-if00 --joint 13 --i-am-at-the-bench --kp 50 170 100 200 142 --out coproc-firmware/bench/2026-12-04-step-servo13-retest/angleA
+step: refused: coproc-firmware/bench/2026-12-04-step-servo13-retest/angleA already holds a recording (run.json, frames.csv, report.txt); give a new --out
+
+md5sum of angleA's frames.csv, report.txt and run.json, taken before: unchanged after.

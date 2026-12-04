@@ -11,7 +11,8 @@ First target: Arduino Nano 33 BLE Sense Rev2 → URT-2 → Feetech HD-1910, with
 host, and runs against the real `robotd`. The Feetech HD-1910 driver (0.6) is written and
 host-tested on simulated servos, has **read one servo** (2026-12-02, read-only) and **driven
 four, one at a time, through the step run of step 5** (2026-12-04, [what it showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit)
-and [between servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit)); the BMI270 driver and fusion
+and [between servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit),
+and [one of them again on 0.22](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit)); the BMI270 driver and fusion
 (0.7) have **run on a bare board** (2026-12-01): it starts, its axes are as below, and the gyro
 agrees with the accelerometer on every axis. Since 0.8 the default build runs **fake servos and
 the board's own BMI270**; `--define COPROC_IMU_BMI270=0` puts the fake IMU back. See [The Feetech
@@ -943,7 +944,8 @@ torque and needs the owner's go-ahead**, given at the bench for that step; it wa
 showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [and at P 5 and
 6](#step-5-at-p-5-and-6-2026-12-04-83-v-battery-no-current-limit), [and three times at two
 angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit),
-[and on three more servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit)).
+[and on three more servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit),
+[and on servo 13 again](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1425,7 +1427,8 @@ five earlier recordings ([above](#step-5-three-times-in-one-sitting-two-start-an
   a single sitting can be off by more. 11, 13 and 14 had one sitting each.
 - **Servo 13 is the outlier, in friction**: 4–8× the others' static friction at both angles, with
   the short moves and standing error that go with it, though still a third of what the published
-  Feetech set carries. None stands out in `s` or dead time.
+  Feetech set carries. None stands out in `s` or dead time. (Less so when
+  [re-tested](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit).)
 - **Gain 200 (P 7) against the trained stiffness** (the policy's `kp_fw` 5 on LuwuDynamics' model):
 
 | servo | `s` Luwu at P 7 | P wanted, 5 / `s` | nearest P | at gain 200, of trained |
@@ -1438,6 +1441,74 @@ five earlier recordings ([above](#step-5-three-times-in-one-sitting-two-start-an
   So P 7 is within 10 % on all four. With each servo's all-P `s` instead, 11 and 12 want P 7
   (6.9, 7.0) and 13 and 14 want P 8 (7.6, 7.7; gain 213–240). This is the linear gain only: it says
   nothing about friction under load, where servo 13 differs most.
+
+### Step 5 on servo 13 again, on firmware 0.22, 2026-12-04, 8.3 V battery, no current limit
+
+**On the 2S Li battery with no current limit again** (8.2–8.3 V). Two questions: whether ID 13's
+high friction repeats, about two and a half hours after the runs above, and the first hardware run
+of `step`'s torque-on wait (#42), its refusal to overwrite a recording (#43) and the `hello` session
+(firmware 0.22, protocol 6, #44). One writable build, `COPROC_FEETECH_PRESENT=0x7800`
+`COPROC_FEETECH_READ_ONLY=0` (139520 bytes of flash, 14 %; 74512 of RAM, 28 %), flashed once for
+the whole sitting. `step --joint 13 --kp 50 170 100 200 142`, defaults otherwise, twice, the owner
+typing `torque on` each time; the owner turned the horn by hand between the two. The owner reported
+only gear noise. Files in
+[`bench/2026-12-04-step-servo13-retest/`](bench/2026-12-04-step-servo13-retest/).
+
+**The 0.22 checks.**
+
+| what | result |
+|---|---|
+| `check` without `--write` ([`check-ro.txt`](bench/2026-12-04-step-servo13-retest/check-ro.txt)) | passed, 39 checks, none failed: `bus.present` 0x7800, `writable` false, torque on refused with code 1 and the reason |
+| a read-only `hello` with `present` 0x2000 | answered 0x2000; 11, 12 and 14 read 0 in `state` |
+| `step`'s opening line (#44) | `present 0x2000`, `writable`, both recordings |
+| torque on (#42) | passed both times; `slow` read torque on 28 and 78 frames after the first `torque` frame; no `watchdog` `hold` in either `frames.csv` (`ok` throughout, but for B's first frame, `limp` before any `cmd`) |
+| the angle A line run again, on purpose (#43) | refused before connecting, no prompt, the three files unchanged ([the terminal](bench/2026-12-04-step-servo13-retest/overwrite-refused.txt)) |
+| the other three servos' torque | `torque_read` 0 on all four before and after. During a run they are outside the session and not read, so their 0 then says nothing |
+
+Not exercised: a session change while torque is on, a protocol 5 host, a read-only build asked to
+write. Two things to know with a writable build left on the board: until some `hello` arrives after
+a boot the session is the build's own, writable (`stats` sends none and showed that right after
+flashing), and a `step`'s writable one-joint session stays until the next `hello` (coproc.md
+§3.1.1). Every tool's own `hello` is read-only unless asked.
+
+**Readings** ([`read-only-around.txt`](bench/2026-12-04-step-servo13-retest/read-only-around.txt)).
+No timeouts or bad frames before or through the runs; `ctl_mismatch` 0, no `hw` bits; 30–34 °C.
+After the runs the owner cycled the servo power (4426 timeouts counted over the cycle, the count not
+growing afterwards) and 11–14, read one per session, each held `kp_read` 32, `kd_read` 40, `limit_read` 1000,
+torque off.
+
+**Servo 13, before and now.** "Before" is [A + B above](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit)
+(0.21, 16:33–16:37); "now" is [A + B](bench/2026-12-04-step-servo13-retest/report-pooled-retest.txt)
+(0.22, 19:18–19:23); the last column [pools all four](bench/2026-12-04-step-servo13-retest/report-pooled-all4.txt).
+
+| | before | now | all four |
+|---|---|---|---|
+| start angles, rad | 1.253, 0.862 | 1.230, 0.893 | |
+| temperature at the start, °C | 34, 35 | 32, 33 | |
+| steps fitted | 40 | 40 | 80 |
+| best: Feetech kp/128, RMSE, mrad | 2.15 | 2.10 | 2.67 |
+| next best, as a multiple | 1.23× | 1.32× | 1.17× |
+| free scale `s`, Feetech / Luwu | 0.82 / 0.66 | 0.86 / 0.68 | 0.86 / 0.67 |
+| `s` Feetech at P 2 / 4 / 5 / 6 / 7 | .78 .87 .81 .85 .84 | .88 .87 .84 .85 .85 | .85 .88 .84 .86 .86 |
+| `s` Luwu at P 2 / 4 / 5 / 6 / 7 | .63 .70 .65 .67 .67 | .70 .69 .66 .66 .66 | .67 .70 .66 .67 .66 |
+| static friction, mN·m, F / L | 5.15 / 4.09 | **3.01 / 2.24** | 4.25 / 3.23 |
+| friction φ, Feetech / Luwu | .326 / .161 | .191 / .088 | .269 / .127 |
+| delay, Feetech / Luwu fit, ms | 2.3 / 0.9 | 8.5 / 4.4 | 6.6 / 2.6 |
+| dead time, median (range), ms | 23 (15–149) | 27 (16–89) | |
+| kp 50: moved; steady error, steps | .53–.75; 8–14 | .76–.93; 2.3–8 | |
+| kp 100–200: moved; steady error, steps | .83–.97; 1–6 | .84–.97; 1–5 | |
+
+- **The friction eased and did not go.** Static friction is down 36–45 % at the two angles
+  (A 3.06 / 2.28, B 3.02 / 2.21, against 4.81 / 3.91 and 5.51 / 4.33), and the kp 50 shortfall with
+  it. The start angles are within 0.03 rad of the earlier ones, so position does not explain it.
+  It is still 2.4–4.4× the other three servos' (Feetech's set: 0.68–1.28 mN·m, from their earlier
+  sittings). Wear-in from being exercised would fit; one re-test cannot tell it from anything else
+  that changed in between (a power cycle, handling, temperature, the firmware).
+- **`s` moved within the spread of repeats**, and the verdict is the same. The pool of all four fits
+  worse (2.67 mrad), as two levels of friction in one fit would.
+- **By hand** the owner found 13 the same as 11 with torque off. Both encoders read the same before
+  and after the question, so whether the horns were turned for it is not recorded. The numbers still
+  put 13 at 3.7× servo 11; that a hand cannot tell a few mN·m through the gear train is a guess.
 
 ### What happened on the bench (2026-12-02)
 
