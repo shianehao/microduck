@@ -870,7 +870,7 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
 `feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
 per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
-core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, and driven once** (step 5,
+core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, and driven twice** (step 5,
 2026-12-04, on a 2S battery at 8.3 V with no current limit). The sketch selects it with
 `COPROC_BUS_FEETECH=1`, off by default.
 
@@ -1102,6 +1102,9 @@ this horn is the **friction**: the servo shows 2–7 % of it, and with all of it
 (25.4 mrad, scale pushed to its bound) measured the friction rather than the gain. Delay from the
 board applying a `cmd` to the servo moving: 6–11 ms. Not settled by it: whether the gain follows the
 supply, friction under load, and the spread between servos.
+A second run the same day at kp 142 / 170 (P 5 / 6, the README's step 5) kept the kp/128 verdict
+but gave a free scale of 0.79 (0.62), about 12 % under the first and not a trend in P: between
+two runs on one servo, the scale is not yet pinned closer than that.
 
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing

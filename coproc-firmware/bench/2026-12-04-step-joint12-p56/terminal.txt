@@ -1,0 +1,18 @@
+$ python3 coproc-firmware/tools/coproc_tool.py step --port /dev/ttyACM1 --joint 12 --i-am-at-the-bench --kp 142 170 --out coproc-firmware/bench/2026-12-04-step-joint12-p56
+step: firmware 'microduck-coproc/0.21 usbfix feetech', protocol 5, bus driver 'feetech'
+step plan, joint 12 (servo 12), start -0.4295 rad, supply 8.3 V, 32 °C:
+  kp 142, 170 → P 5, 6; pwm 300 → torque limit 33.9 %; D 0
+  8 steps of 1 s: offsets [-0.05, 0.0, 0.05] rad; abort beyond ±0.35 rad of the start, on a hold that moves more than 0.03 rad, on hw bits, 60 °C, a watchdog step, or 0.25 s without a frame
+  torque off at the end, on any error and on Ctrl-C; if this process dies, the board goes limp 500 ms after the last cmd
+Horn free, nothing attached, supply current-limited? Type 'torque on' to start: torque on
+step: torque on at -0.4249 rad
+step: kp 142 (P 5) → -0.3749 rad
+step: kp 142 (P 5) → -0.4249 rad
+step: kp 142 (P 5) → -0.4749 rad
+step: kp 142 (P 5) → -0.4249 rad
+step: kp 170 (P 6) → -0.3749 rad
+step: kp 170 (P 6) → -0.4249 rad
+step: kp 170 (P 6) → -0.4749 rad
+step: kp 170 (P 6) → -0.4249 rad
+step: torque off, read back from the servo
+step: 1187 frames, 8 steps → coproc-firmware/bench/2026-12-04-step-joint12-p56/run.json, frames.csv
