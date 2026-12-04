@@ -945,7 +945,8 @@ showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [an
 6](#step-5-at-p-5-and-6-2026-12-04-83-v-battery-no-current-limit), [and three times at two
 angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit),
 [and on three more servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit),
-[and on servo 13 again](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit)).
+[and on servo 13 again](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit),
+[and once more after rewiring](#step-5-on-servo-13-after-rewiring-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1509,6 +1510,46 @@ torque off.
 - **By hand** the owner found 13 the same as 11 with torque off. Both encoders read the same before
   and after the question, so whether the horns were turned for it is not recorded. The numbers still
   put 13 at 3.7× servo 11; that a hand cannot tell a few mN·m through the gear train is a guess.
+
+### Step 5 on servo 13 after rewiring, 2026-12-04, 8.3 V battery, no current limit
+
+**On the 2S Li battery with no current limit again** (8.1–8.2 V). The owner rewired ID 13 and asked
+for the [re-test above](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit)
+again. Same board and 0.22 writable build, not re-flashed; `step --joint 13 --kp 50 170 100 200 142`
+twice (20:19 and 20:24), the owner typing `torque on` each time at the prompt that asks for a free
+horn (the owner's brief: the arm unloaded), and turning it 0.24 rad by hand between the two. Only
+gear noise. Files in [`bench/2026-12-04-step-servo13-rewired/`](bench/2026-12-04-step-servo13-rewired/).
+
+**Around the runs** ([`read-only-around.txt`](bench/2026-12-04-step-servo13-rewired/read-only-around.txt)). Before: `check` without
+`--write` passed, 39 checks ([`check-ro.txt`](bench/2026-12-04-step-servo13-rewired/check-ro.txt)); over 20 s every read answered, and
+each of 11–14, read one per session, held 32 / 40 / 1000, torque off. The board's counters since
+boot had gained some 440 000 timeouts since the sitting above, none of them during `check` or
+after, presumably from the rewiring; 11, 12 and 14 also sat at other angles. No timeouts or bad
+frames through the runs, no `hw` bits, 31–34 °C, no `watchdog` `hold` in either `frames.csv`. After
+the runs ID 13's RAM still held the run's `kp_read` 5, `kd_read` 0, `limit_read` 339; after the
+owner cycled the servo power (3856 more timeouts over the cycle, none growing afterwards) all four
+read 32 / 40 / 1000, torque off.
+
+**Before and after.** Servo 13 [before](bench/2026-12-04-step-servo13-retest/report-pooled-retest.txt)
+is the two recordings above; [after](bench/2026-12-04-step-servo13-rewired/report-pooled-rewired.txt) the two new ones;
+[both](bench/2026-12-04-step-servo13-rewired/report-pooled-retest-and-rewired.txt) all four. `step_analysis.py` refuses to pool
+different servos, so 11, 12 and 14 are [each fitted alone and set
+beside](bench/2026-12-04-step-servo13-rewired/report-comparison-11-12-14.txt) (12 from its five earlier recordings).
+
+| | 13 before | 13 after | 13 both | 11 | 12 | 14 |
+|---|---|---|---|---|---|---|
+| steps fitted | 40 | 40 | 80 | 40 | 80 | 80 |
+| free scale `s`, Feetech / Luwu | 0.86 / 0.68 | 0.84 / 0.66 | 0.85 / 0.67 | 0.92 / 0.72 | 0.90 / 0.71 | 0.79 / 0.65 |
+| static friction, mN·m, F / L | 3.01 / 2.24 | 2.61 / 1.94 | 2.81 / 2.09 | 0.82 / 0.58 | 0.68 / 0.50 | 1.28 / 1.02 |
+| P 2: moved (median) | .76–.93 (.875) | .77–.94 (.87) | | .90–.94 (.94) | .93–.94 (.94) | .77–.94 (.925) |
+| P 2: settle, s (median) | .39–.80 (.70) | .41–.82 (.69) | | .45–.56 (.48) | .43–.52 (.48) | .47–.74 (.60) |
+| P 2: steady error, steps | 2.3–8 | 2–7 | | 2–3 | 2 | 2–7 |
+
+- **Rewiring changed nothing the step shows.** `s`, the P 2 moves and settle times and the verdict
+  (Feetech kp/128, next best 1.34×) are as before. Friction reads some 13 % lower (A 2.69 / 2.07,
+  B 2.51 / 1.83), but repeats of one servo have differed by more than that (ID 14: 0.97–1.57), so
+  it is not put down to the wiring.
+- **ID 13 is still the outlier in friction**, 2–3.8× the other three (Feetech's set).
 
 ### What happened on the bench (2026-12-02)
 
