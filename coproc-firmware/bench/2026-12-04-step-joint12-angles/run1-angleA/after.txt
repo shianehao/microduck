@@ -1,0 +1,2 @@
+microduck-coproc/0.21 usbfix feetech {'cycles': 57352, 'replies': 57352, 'timeouts': 0, 'reboots': 0, 'ctl_known': 4096, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 5, 'kd_read': 0, 'limit_read': 339} {'read_max_us': 500, 'twim_errors': 0, 'twim_timeouts': 0, 'restarts': 0}
+state: joint12 -0.5645 rad 19.5 mA torque False watchdog limp | volts 8.3 temp 37 hw 0 slow.torque_read 0

@@ -1,0 +1,8 @@
+The three recordings, each: `coproc_tool.py step --port /dev/ttyACM1 --joint 12 --i-am-at-the-bench
+--kp 50 170 100 200 142 --out coproc-firmware/bench/2026-12-04-step-joint12-angles/<run>`, the owner
+typing `torque on` each time. The tool's lines, per run (transcribed from the terminal; the analysis
+it printed after them is each run's report.txt):
+
+run1-angleA: start -0.5630 rad, supply 8.3 V, 36 °C; torque on at -0.5630 rad; kp 50, 170, 100, 200, 142; torque off, read back from the servo; 2579 frames, 20 steps
+run2-angleB: start -0.1227 rad, supply 8.3 V, 38 °C; kp 50, 170, 100, 200, 142; torque off, read back from the servo (2529 frames in run.json)
+run3-angleA: start -0.5737 rad, supply 8.3 V, 36 °C; kp 50, 170, 100, 200, 142; torque off, read back from the servo (2535 frames in run.json)
