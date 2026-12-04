@@ -106,13 +106,17 @@ LuwuDynamics' model — the one the replica trained on — assumes.
 
 ### 4.1 What step 5 says about the presets
 
-One servo (ID 12), one run, a free horn, ±0.05 rad, kp 50 / 100 / 200 (P 2 / 4 / 7), on a 2S
-battery at **8.3 V with no current limit** — `coproc-firmware/README.md` "Step 5 seen on the bench"
-has the data and the reasoning, coproc.md §6.5 the summary. What it measured, as far as the
-policy is concerned:
+One servo (ID 12), a free horn, ±0.05 rad, on a 2S battery at **8.3 V with no current limit**:
+first kp 50 / 100 / 200 (P 2 / 4 / 7), then five recordings in all on 2026-12-04 covering P 2, 4,
+5, 6 and 7, three of them interleaved in one sitting at two start angles —
+`coproc-firmware/README.md` "Step 5 seen on the bench" and the sections after it have the data and
+the reasoning, coproc.md §6.5 the summary. Four of the five give the same scale within about 0.03
+(LuwuDynamics' 0.71–0.73); the P 5 / 6 run alone read 0.62 and did not repeat, and neither start
+angle nor time moved the scale. What it measured, as far as the policy is concerned:
 
 - **The servo's gain against the training model.** At a given P the HD-1910 gives **0.71** of the
-  duty per radian LuwuDynamics' BAM M6 assumes (0.73 / 0.71 / 0.67 at P 2 / 4 / 7), with the
+  duty per radian LuwuDynamics' BAM M6 assumes (pooled over the five recordings: 0.75 / 0.71 /
+  0.67 / 0.68 / 0.68 at P 2 / 4 / 5 / 6 / 7, falling slightly with P), with the
   supply's 8.3 V taken into account. Against Feetech's own nominal it is 0.90: the register does
   what Feetech says; LuwuDynamics' fitted error gain (1.32 × Feetech's) is what is high.
 - **Friction** on a free horn is 2–7 % of what either parameter set carries. The training model is
@@ -124,12 +128,14 @@ policy is concerned:
 **Gain (provisional 142, P 5).** The community policy was trained at `kp_fw` 5 on LuwuDynamics'
 model. To give this servo that model's duty per radian — the same stiffness and time constant
 against back-EMF — P would be 5 / 0.71 ≈ **7.0**, i.e. **gain 200** (any gain from 185 to 211 writes
-P 7). At 142 (P 5) the servo is 0.71 × the trained stiffness, its time constant 1.4 × the
-trained one. So the data **proposes 200**, with the confidence split:
+P 7). Taking the scale measured near P 7 (0.68) instead gives 5 / 0.68 ≈ 7.4, still P 7: at gain
+200 the servo gives about 0.95 of the trained stiffness. At 142 (P 5) it gives about 0.68 ×, its time
+constant about 1.5 × the trained one. So the data **proposes 200**, with the confidence split:
 
-- that P 5 is softer than the training model by about 0.7: **fair** — the linear part of the
-  response is measured well (both parameter sets imply the same g/kt, within 4 %), but on one
-  servo, at one supply, on a free horn;
+- that P 5 is softer than the training model by about 0.7: **good** on this servo — the linear
+  part of the response is measured well (both parameter sets imply the same g/kt, within 4 %) and
+  repeated across four of five recordings, start angles and an afternoon — but still one servo,
+  one supply, a free horn;
 - that matching the model's linear stiffness is the right target: **low**. The model is 30–60 ×
   stickier at small loads than the servo, so a policy trained against it may already push harder
   than this servo needs, and more gain on a servo with little friction makes shaking more likely.
