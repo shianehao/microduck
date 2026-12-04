@@ -189,6 +189,91 @@ class Recovery(unittest.TestCase):
         self.assertGreater(m["peak_velocity"], 0)
 
 
+class Pooling(unittest.TestCase):
+    """Several recordings analysed together: each keeps its own timeline, cmd ids and supply."""
+
+    def two(self, vin_b=7.4):
+        ps = sa.feetech_set()
+        # Same cmd ids and host clock in both (the synthesiser restarts them): the recordings must
+        # not be mixed up by either.
+        a = sa.synthesize(ps, 1.0, kps=(100,), noise=0.0005, seed=3)
+        b = sa.synthesize(ps, 1.0, kps=(200,), noise=0.0005, seed=4, vin=vin_b)
+        a["meta"]["started"], b["meta"]["started"] = "first", "second"
+        return a, b
+
+    def test_steps_are_windowed_and_started_by_their_own_recording(self):
+        a, b = self.two(vin_b=6.8)
+        pool = sa.Pool([a, b])
+        self.assertEqual(sorted({s["run_index"] for s in pool.segments}), [0, 1])
+        segs = sa.usable(pool)
+        arr = sa.seg_arrays(pool, segs)
+        for j, s in enumerate(segs):
+            run = pool.runs[s["run_index"]]
+            self.assertEqual(pool.window(s)[1].tolist(), run.window(s)[1].tolist())
+            self.assertEqual((arr["q0"][j], arr["dq0"][j]), run.initial(s))
+            self.assertEqual(arr["vin"][j], run.vin)
+        self.assertEqual(sorted(set(arr["vin"].tolist())), [6.8, 7.4])
+        self.assertAlmostEqual(pool.vin, 7.1)
+
+    def test_pooled_recovers_the_scale_like_one_does(self):
+        a, b = self.two()
+        result = sa.analyse([a, b], labels=["a.json", "b.json"])
+        self.assertEqual((result["param_set"], result["mapping"]), ("feetech", "kp/128"),
+                         result["refit"])
+        self.assertAlmostEqual(result["refit_sets"]["feetech"]["scale"], 1.0, delta=0.15)
+        self.assertEqual([r["steps"] for r in result["recordings"]], [4, 4])
+        self.assertEqual({m["recording"] for m in result["steps"]}, {1, 2})
+        text = sa.report([a, b], result)
+        self.assertIn("POOLED from 2 recordings", text)
+        for want in ("[1] a.json: started first", "[2] b.json: started second", "kp 100", "kp 200",
+                     "4 of 4 steps used", "  [2]  200"):
+            self.assertIn(want, text)
+
+    def test_each_step_is_simulated_at_its_own_supply(self):
+        # The second recording is of a servo on 6.8 V: averaged, or taken as 7.4 V, its gain
+        # would read about 8 % off; at its own supply the pooled fit finds 1.
+        a, b = self.two(vin_b=6.8)
+        result = sa.analyse([a, b])
+        self.assertAlmostEqual(result["refit_sets"]["feetech"]["scale"], 1.0, delta=0.12)
+        self.assertEqual([r["vin"] for r in result["recordings"]], [7.4, 6.8])
+        self.assertIn("supply 6.80–7.40 V", sa.report([a, b], result))
+
+    def test_one_path_is_exactly_what_it_was(self):
+        rec = sa.synthesize(sa.feetech_set(), 1.0, kps=(100,), noise=0.0005, seed=3)
+        result = sa.analyse(rec)
+        again = sa.analyse([rec])
+        self.assertEqual(json.dumps(result, default=float), json.dumps(again, default=float))
+        text = sa.report(rec, result)
+        self.assertEqual(text, sa.report([rec], again))
+        self.assertNotIn("recordings", result)
+        self.assertNotIn("recording", result["steps"][0])
+        self.assertNotIn("POOLED", text)
+        self.assertTrue(text.startswith("step response: joint 12 (servo 12), firmware synthetic"))
+        self.assertIn("\n  kp   P   amp ", text)
+
+    def test_different_servos_are_refused(self):
+        a, b = self.two()
+        b["meta"]["servo_id"] = 13
+        with self.assertRaises(ValueError):
+            sa.Pool([a, b])
+
+    def test_main_takes_several_paths(self):
+        a, b = self.two()
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, r in enumerate((a, b)):
+                paths.append(os.path.join(d, f"run{i}.json"))
+                with open(paths[-1], "w") as f:
+                    json.dump(r, f)
+            out = os.path.join(d, "out.json")
+            p = subprocess.run([sys.executable, os.path.join(HERE, "step_analysis.py"), *paths,
+                                "--json", out], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(f"[2] {paths[1]}:", p.stdout)
+            with open(out) as f:
+                self.assertEqual(len(json.load(f)["recordings"]), 2)
+
+
 class StepTool(unittest.TestCase):
     """`coproc_tool.py step` against `coproc_tool.py fake --servo-model feetech`."""
 
