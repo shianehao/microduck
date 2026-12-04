@@ -870,7 +870,8 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
 `feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
 per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
-core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, none has had torque**. The sketch selects it with
+core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, and driven once** (step 5,
+2026-12-04, on a 2S battery at 8.3 V with no current limit). The sketch selects it with
 `COPROC_BUS_FEETECH=1`, off by default.
 
 **Sources.** The register map was checked against the replica repository
@@ -1082,8 +1083,15 @@ joint's Kp, Kd and limit (§3.2.1). Nothing in the firmware acts on a mismatch: 
 the next `cmd` that changes a setting writes it again. The bench's step-response tool
 (`coproc_tool.py step`, `coproc-firmware/README.md` step 5) refuses to start until the gain and
 limit read back as sent and the servo reads torque off, and confirms torque off at the end from
-`torque_read`. Host-tested on `sim_feetech` (whose register 40 reads 1 while torque is on);
-**whether an HD-1910's register 40 reads 1 under torque, and 0 after torque off, is unverified**.
+`torque_read`. Host-tested on `sim_feetech` (whose register 40 reads 1 while torque is on), and
+**seen on the bench, 2026-12-04, 8.3 V battery, no current limit**: the HD-1910's register 40 read 1
+under torque and 0 after torque off.
+
+**The step run, seen on the bench, 2026-12-04, 8.3 V battery, no current limit** (the README's step 5
+has the table and files): kp 50 / 100 / 200 (P 2 / 4 / 7) moved 94–98 % of ±0.05 rad, rise 0.37 /
+0.2 / 0.12 s, overshoot ≤ 3 %, steady error 0.9–3.1 mrad. The simple model fits to 1.4 mrad RMSE
+with gain scale 0.71–0.90; the best BAM M6 hypothesis (Feetech's, kp/128) only to 25.4 mrad, and its
+continuous-scale fits end at s = 3.00, so the mapping and the parameter set are **not settled**.
 
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
@@ -1095,7 +1103,7 @@ between the board's UART and the bus and whether it echoes; the speed and curren
 direction table; whether a missing servo in a sync read delays the ones after it; whether the board's
 own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit; the gain scale
 (kp/128 as derived or half of it) and which BAM parameter set fits, which step 5's `coproc_tool.py
-step` and `tools/step_analysis.py` answer; whether register 40 reads back as the simulator's does.
+step` and `tools/step_analysis.py` have a first, weak answer to (above).
 
 ### 6.6 The BMI270 and the fusion
 
