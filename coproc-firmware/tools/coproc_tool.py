@@ -812,9 +812,15 @@ def run_check(args) -> int:
     a = h.wait(lambda: next((x for tt, x in h.answers if tt >= t and x.get("id") is None), None), 0.5)
     ok(code_of(a) == -32700, "a line that is not JSON is answered -32700", json.dumps(a))
 
-    t = h.send_raw(b"{\"pad\":\"" + b"x" * (4 * MAX_LINE) + b"\"}\n")
-    rid, _ = h.request("no_such_method", {})
-    ok(code_of(h.answer(rid)) == -32601, "an over-long line costs one line: the next is served")
+    # 4 KB in one write: ~65 USB packets back to back, whose receive interrupts hold the board's
+    # loop for milliseconds — enough to cost the IMU a sample, and to land in `read_max_us`
+    # (coproc.md §6.6, "What read_max_us counts"). --skip-overlong leaves it out.
+    if args.skip_overlong:
+        print("SKIP the over-long line (--skip-overlong)")
+    else:
+        t = h.send_raw(b"{\"pad\":\"" + b"x" * (4 * MAX_LINE) + b"\"}\n")
+        rid, _ = h.request("no_such_method", {})
+        ok(code_of(h.answer(rid)) == -32601, "an over-long line costs one line: the next is served")
     ok(h.state_after(time.monotonic(), timeout=0.2) is not None, "the stream carries on after bad lines")
 
     # --- the watchdog (§5) -----------------------------------------------------------------
@@ -1909,6 +1915,10 @@ def main() -> int:
                    help="also check the latch by moving joint 0 (put a real robot on a stand)")
     c.add_argument("--nudge", type=float, default=0.05, help="rad joint 0 is moved by --move")
     c.add_argument("--skip-watchdog", action="store_true", help="skip the checks that enable torque")
+    c.add_argument("--skip-overlong", action="store_true",
+                   help="skip the over-long line (4 KB in one write): on the board its USB receive "
+                        "interrupts hold the loop for milliseconds, which the IMU's since-boot "
+                        "read_max_us, missed and drdy_mismatch then show (coproc.md §6.6)")
     st = sub.add_parser("stats", help="print the link counters a co-processor reports in its hello result")
     st.add_argument("--port", required=True)
     st.add_argument("--baud", type=int, default=1_000_000)

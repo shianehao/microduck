@@ -1231,6 +1231,28 @@ with Wire1, as before. `xfer_max_us` is the longest read on the bus, from its st
 start-up (the 8 KB configuration, the settings) still blocks on either port: each transaction is
 started and polled to its end.
 
+**What `read_max_us` counts.** Wall time, on the driver's clock, from before a half begins to
+after it ends — so an interrupt that lands inside a half is charged to it like the half's own work.
+Nothing else is: a start-up's transactions, a restart's included, are `step_max_us`, and a TWIM
+recovery is inside `pollRead`, so counted here but also in `twim_recoveries`. On the board the
+interrupt that matters is USB's receive callback (~70 µs a packet, under `USBDevice`'s lock, §6.5),
+and it is back to back only while the host writes faster than the loop drains: `coproc_tool.py
+check`'s over-long line, 4 KB in one write (~65 packets), and `stress`'s bursts. Firmware 0.20 on a
+bare board showed it (2026-12-04): `read_max_us` ~52 from boot, **1691** after one `check`, with
+`missed` 1 and `drdy_mismatch` 2; rebooting without `check` kept them normal. Read on the host
+(`test_twim.cpp`, `twim_interrupt_inside_a_read_is_charged_to_it_…`), the three are one event:
+the receive interrupts hold the loop ~3 ms past an edge, then ~1.7 ms more inside the next read's
+start, so that read reaches the bus after the following edge and takes the newer sample — one sample
+missed, and two mismatches (that read had one edge for two periods, the next sample two edges for
+one). The interrupt alone moves only `read_max_us`; the held loop alone, nothing. None of it is the
+IMU's or the port's: no restart, no `i2c_errors`, no `twim_*`. It is not accounted away either —
+the driver cannot tell an interrupt's time from its own, and a loop that USB holds for milliseconds
+is worth seeing — so **read the IMU's maxima and its `missed` / `drdy_mismatch` on a board that has
+not run `check` since boot** (or run it with `--skip-overlong`), as `link`'s maxima already are
+(the README's bench recipe). `robotd` never writes such a burst: one `hello`, then a `cmd` of ~0.4
+KB (~6 packets, ~0.4 ms of interrupts) every 20 ms and a `stats` request every 5 s, so under it
+`read_max_us` can read a few hundred µs, but the loop is not held long enough to straddle an edge.
+
 **The TWIM on the board** (2026-12-03, `f0725784`, 60 s of `stats` and 30 s of `ages` each; the
 README has the table). The chip takes the repeated start, which the board had not sent it before
 (Wire1 sent a stop between the register and the read, as Arduino's library does): start-up and reads

@@ -474,3 +474,95 @@ TEST(twim_paced_frame_with_a_failed_read_still_leaves) {
   for (size_t i = 1; i < r.at.size(); ++i) CHECK(r.at[i] - r.at[i - 1] <= 11000);
   CHECK(maxImuAge(frames) <= 5000 + 625 + 2 * 50 + 10);
 }
+
+// What `coproc_tool.py check` leaves in the counters on the board (firmware 0.20: `read_max_us`
+// 1691, `missed` 1, `drdy_mismatch` 2 after a check; tens of µs and 0 without one). The checker's
+// over-long line is 4 KB in one write, ~65 USB packets whose receive interrupts hold the loop
+// (coproc.md §6.6, "What `read_max_us` counts"). Interrupt time is wall time like any other, so
+// one landing inside a half of a data read is charged to `read_max_us`; and a loop held long enough
+// that the read it starts on an edge reaches the bus after the next edge takes the newer sample:
+// one sample missed, and two mismatches (that read had one edge for two periods, the next two edges
+// for one). Neither alone gives the three: the interrupt alone moves only `read_max_us`; the held
+// loop alone moves nothing.
+TEST(twim_interrupt_inside_a_read_is_charged_to_it_and_a_straddled_edge_costs_a_sample) {
+  // The board's TWIM, with an interrupt (`stealUs` of it, once) taken as TwimPort::startRead
+  // begins (its first look at the peripheral): inside the driver's measurement of that half.
+  struct InterruptedTwim : sim::Twim {
+    explicit InterruptedTwim(sim::Bmi270& c) : sim::Twim(c), chip(c) {}
+    bool ready() override {
+      if (stealUs > 0) chip.advance(stealUs);
+      stealUs = 0;
+      return sim::Twim::ready();
+    }
+    sim::Bmi270& chip;
+    uint64_t stealUs = 0;
+  };
+  // `holdUs`: how late after an edge the loop's next pass comes; `stealUs`: the interrupt inside
+  // the read that pass starts.
+  auto run = [](uint64_t holdUs, uint64_t stealUs) {
+    sim::Bmi270 chip;
+    chip.gyroNoise = 0.0012;
+    chip.accNoise = 0.015;
+    InterruptedTwim twim(chip);
+    coproc::TwimPort port(twim);
+    coproc::Bmi270Options o;
+    o.drdy = &chip.int1;
+    Bmi270 drv(port, o);
+    coproc::Bmi270Sample s;
+    for (int i = 0; i < 300000 && !drv.running(); ++i) {
+      chip.advance(50);
+      drv.poll(s);
+    }
+    CHECK(drv.running());
+    auto steady = [&](uint64_t us) {
+      for (uint64_t t = 0; t < us; t += 50) {
+        chip.advance(50);
+        drv.poll(s);
+      }
+    };
+    steady(500000);
+    ImuStats before;
+    drv.stats(before);
+    CHECK_EQ(before.missed, uint32_t(0));
+    CHECK_EQ(before.drdyMismatch, uint32_t(0));
+    CHECK_EQ(before.readMaxUs, uint32_t(0));
+    // Just past an edge whose read is done: the next edge is due in under 5 ms.
+    uint32_t edges0 = 0, at0 = 0;
+    chip.int1.read(edges0, at0);
+    uint32_t edges = edges0, at = at0;
+    while (edges == edges0 || drv.reading()) {
+      chip.advance(50);
+      drv.poll(s);
+      chip.int1.read(edges, at);
+    }
+    // The loop held (no pass) until `holdUs` after the next edge, then a pass whose read start
+    // is interrupted for `stealUs`.
+    uint32_t nextEdge = at + 5000;
+    chip.advance(nextEdge + holdUs - chip.micros());
+    twim.stealUs = stealUs;
+    drv.poll(s);
+    steady(200000);
+    ImuStats after;
+    drv.stats(after);
+    CHECK_EQ(after.restarts, uint32_t(0));
+    CHECK_EQ(after.i2cErrors, uint32_t(0));
+    CHECK_EQ(after.twimRecoveries + after.twimTimeouts + after.twimErrors, uint32_t(0));
+    CHECK_EQ(std::string(after.drdy), std::string("paced"));
+    return after;
+  };
+  ImuStats both = run(3000, 1700), heldOnly = run(3000, 0), interruptOnly = run(0, 1700);
+  std::printf("    held 3.0 ms + 1.7 ms interrupt in the read: read_max_us %u, missed %u, mismatch %u; "
+              "held only: %u, %u, %u; interrupt only: %u, %u, %u\n",
+              both.readMaxUs, both.missed, both.drdyMismatch, heldOnly.readMaxUs, heldOnly.missed,
+              heldOnly.drdyMismatch, interruptOnly.readMaxUs, interruptOnly.missed,
+              interruptOnly.drdyMismatch);
+  CHECK_EQ(both.readMaxUs, uint32_t(1700));
+  CHECK_EQ(both.missed, uint32_t(1));
+  CHECK_EQ(both.drdyMismatch, uint32_t(2));
+  CHECK_EQ(heldOnly.readMaxUs, uint32_t(0));
+  CHECK_EQ(heldOnly.missed, uint32_t(0));
+  CHECK_EQ(heldOnly.drdyMismatch, uint32_t(0));
+  CHECK_EQ(interruptOnly.readMaxUs, uint32_t(1700));
+  CHECK_EQ(interruptOnly.missed, uint32_t(0));
+  CHECK_EQ(interruptOnly.drdyMismatch, uint32_t(0));
+}
