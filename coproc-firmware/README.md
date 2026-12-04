@@ -1100,7 +1100,9 @@ showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [an
    parameters, × the gain the firmware's P gives as kp/128 intends or half of it (kp/256) — fits
    best, first with each set's friction as published, then with the friction scaled by a fitted
    factor (the verdict), with the gain scale per kp. `python3
-   coproc-firmware/tools/step_analysis.py step-joint12/run.json` re-runs it (about a minute).
+   coproc-firmware/tools/step_analysis.py step-joint12/run.json` re-runs it (about a minute); name several `run.json`s of the same servo
+   and it pools their steps into one fit (each step keeps its recording's timeline and supply
+   voltage; the report lists the recordings and marks each step's).
    Both parameter sets predicted that the kp 50 steps would barely move (P 2 on 0.05 rad is a duty
    of 1.6 %, under their static friction); on the bench they moved 94 % (below).
 
@@ -1233,8 +1235,9 @@ steps before resting 1 step past it. It did not repeat; cause unknown.
 
 **Analysis** ([`report.txt`](bench/2026-12-04-step-joint12-p56/report.txt) is this run alone;
 [`report-pooled.txt`](bench/2026-12-04-step-joint12-p56/report-pooled.txt) fits both runs' 20 steps
-together — `step_analysis.py` takes one recording, so the pooling was a throwaway wrapper around its
-`analyse`, which on the first run alone reproduces `report-refit.txt`'s fits):
+together, made by `python3 tools/step_analysis.py bench/2026-12-04-step-joint12/run.json
+bench/2026-12-04-step-joint12-p56/run.json` (the first pooled version was a throwaway wrapper; the
+tool now pools natively, each step simulated at its own recording's supply):
 
 | friction-fitted | first run (P 2/4/7) | this run (P 5/6) | pooled |
 |---|---|---|---|

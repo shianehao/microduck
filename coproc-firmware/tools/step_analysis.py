@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Step responses of one HD-1910, recorded by `coproc_tool.py step`, analysed.
 
-    step_analysis.py RUN.json [--plot out.png] [--luwu-json PATH] [--feetech-json PATH]
+    step_analysis.py RUN.json [RUN2.json ...] [--plot out.png] [--json out.json]
+                     [--luwu-json PATH] [--feetech-json PATH]
     step_analysis.py --selftest           synthesise a run from a known model and analyse it
 
 What it answers, for `docs/ideas/hd1910-policy.md` §4 step 1:
@@ -45,6 +46,16 @@ values the replica quotes (R/docs/HD-1910-M6参数来源.md: R 2.97 Ω, armature
 motor 0.353 / external 0.043, delay 1 ms, Stribeck terms ~0, stall 1.37 N·m → kt 0.567); the free-
 horn terms it does not quote — friction_base, friction_viscous — are LuwuDynamics' and are flagged
 in the report. Pass the real file when you have it.
+
+Several recordings of the same servo (say, one per kp set, or a repeat) are analysed together by
+naming them all: every recording keeps its own timeline and cmd ids (a `Pool` hands each step to
+its recording for its frames and start state), and only the fits see the steps as one set. The
+supply voltage is per recording: each step is simulated at its own recording's vin (the BAM model
+takes vin per step; the simple model's k1 is fitted at the pool's mean vin and scaled per step),
+so recordings at different supplies are pooled, never averaged. Recordings of different joints or
+servos are refused. With one path the output is exactly what it was before pooling existed. The
+report says it is pooled and which step came from which recording; `--plot` draws every step, titled
+with its recording.
 
 numpy only; matplotlib for `--plot` when installed.
 """
@@ -297,7 +308,8 @@ def simulate_simple(params, segs, delay, horizon):
     ps = simple_set(k1, b, f)
     s = dict(segs)
     # kt · vin · g / R = k1  →  with kt = √b, R = 1, vin = 1: g = k1/√b. Duty has no cap here.
-    s["vin"] = np.ones_like(segs["vin"])
+    # k1 is stated at the reference supply; a step at another one drives in proportion.
+    s["vin"] = segs["vin"] / segs["vin_ref"] if "vin_ref" in segs else np.ones_like(segs["vin"])
     s["cap"] = np.full_like(segs["cap"], np.inf)
     ps.error_gain = k1 / math.sqrt(b)
     return simulate(ps, s, 1.0, delay, horizon)
@@ -347,6 +359,50 @@ class Run:
         dq0 = float(np.interp(seg["t0"], self.t, self.v))
         return q0, dq0
 
+    def vin_of(self, seg) -> float:
+        return self.vin
+
+
+class Pool:
+    """Several `Run`s of one servo, seen as one set of steps. Each recording keeps its own
+    timeline, frames and cmd ids; a step (`segments`) carries `run_index` and is windowed, started
+    and supplied by its own recording, so the fits (which only see steps) need not know. `vin` is
+    the mean of the recordings' (the reference the simple model's k1 is stated at); each step is
+    simulated at `vin_of(seg)`, its recording's own. One recording makes a `Pool` that behaves
+    exactly like that `Run`."""
+
+    def __init__(self, recs: list, labels=None):
+        if not recs:
+            raise ValueError("no recordings")
+        self.runs = [Run(r) for r in recs]
+        self.labels = list(labels) if labels else [f"#{i + 1}" for i in range(len(recs))]
+        ident = {(r.meta.get("joint"), r.meta.get("servo_id")) for r in self.runs}
+        if len(ident) > 1:
+            raise ValueError("recordings are of different servos (joint, servo_id): "
+                             + ", ".join(f"{j} / {sid}" for j, sid in sorted(ident, key=str)))
+        vins = [r.vin for r in self.runs]
+        self.vin = sum(vins) / len(vins)
+        self.meta = self.runs[0].meta
+        self.segments = [dict(s, run_index=i) for i, r in enumerate(self.runs) for s in r.segments]
+
+    def window(self, seg):
+        return self.runs[seg["run_index"]].window(seg)
+
+    def initial(self, seg):
+        return self.runs[seg["run_index"]].initial(seg)
+
+    def vin_of(self, seg) -> float:
+        return self.runs[seg["run_index"]].vin
+
+    @property
+    def pooled(self) -> bool:
+        return len(self.runs) > 1
+
+
+def as_recs(rec) -> list:
+    """`rec` is one recording (a dict) or a list of them."""
+    return list(rec) if isinstance(rec, (list, tuple)) else [rec]
+
 
 def seg_arrays(run: Run, segs: list):
     q0, dq0 = zip(*(run.initial(s) for s in segs))
@@ -356,7 +412,8 @@ def seg_arrays(run: Run, segs: list):
         "target": np.array([s["target"] for s in segs], dtype=float),
         "p": np.array([s["p"] for s in segs], dtype=float),
         "cap": np.array([s.get("limit", 1000) / 1000.0 for s in segs], dtype=float),
-        "vin": np.full(len(segs), run.vin),
+        "vin": np.array([run.vin_of(s) for s in segs], dtype=float),
+        "vin_ref": run.vin,  # what the simple model's k1 is stated at
     }
 
 
@@ -651,15 +708,26 @@ def usable(run: Run, max_duty_fraction=0.8):
     return out
 
 
-def analyse(rec: dict, luwu: ParamSet | None = None, feetech: ParamSet | None = None) -> dict:
+def analyse(rec, luwu: ParamSet | None = None, feetech: ParamSet | None = None,
+            labels=None) -> dict:
+    """`rec` is a recording, or a list of recordings of one servo to pool (`Pool`); `labels` names
+    them in the report (paths, from `main`)."""
     luwu = luwu or luwu_set()
     feetech = feetech or feetech_set()
-    run = Run(rec)
+    run = Pool(as_recs(rec), labels)
     segs = usable(run)
     if not segs:
         raise ValueError("no step with enough frames to analyse")
     result = {"vin": run.vin, "steps": [metrics(run, s) for s in segs], "combos": {}, "sets": {},
               "refit": {}, "refit_sets": {}, "per_kp": {}}
+    if run.pooled:
+        for m, s in zip(result["steps"], segs):
+            m["recording"] = s["run_index"] + 1
+        result["recordings"] = [
+            {"index": i + 1, "label": run.labels[i], "started": r.meta.get("started"),
+             "firmware": r.meta.get("firmware"), "kps": sorted({s["kp"] for s in r.segments}),
+             "vin": r.vin, "steps": sum(1 for s in segs if s["run_index"] == i),
+             "recorded_steps": len(r.segments)} for i, r in enumerate(run.runs)]
     kps = sorted({s["kp"] for s in segs})
     for ps in (luwu, feetech):
         # As published: the set's own friction.
@@ -707,17 +775,33 @@ def fmt(v, unit="", digits=3):
     return f"{v:.{digits}f}{unit}"
 
 
-def report(rec: dict, result: dict) -> str:
-    meta = rec.get("meta", {})
+def report(rec, result: dict) -> str:
+    recs = as_recs(rec)
+    meta = recs[0].get("meta", {})
+    pooled = result.get("recordings")
     lines = []
-    lines.append(f"step response: joint {meta.get('joint')} (servo {meta.get('servo_id')}), "
-                 f"firmware {meta.get('firmware')}, supply {result['vin']:.2f} V "
-                 f"(slow.volts), {meta.get('started', '')}")
+    if pooled:
+        vins = [r["vin"] for r in pooled]
+        lo, hi = f"{min(vins):.2f}", f"{max(vins):.2f}"
+        supply = lo if lo == hi else f"{lo}–{hi}"
+        lines.append(f"step response, POOLED from {len(pooled)} recordings: joint {meta.get('joint')} "
+                     f"(servo {meta.get('servo_id')}), supply {supply} V "
+                     f"(slow.volts; each step is simulated at its own recording's)")
+        for r in pooled:
+            lines.append(f"  [{r['index']}] {r['label']}: started {r['started'] or '—'}, firmware "
+                         f"{r['firmware'] or '—'}, kp {', '.join(str(k) for k in r['kps'])}, "
+                         f"supply {r['vin']:.2f} V, {r['steps']} of {r['recorded_steps']} steps used")
+        lines.append("  each recording keeps its own timeline; only the fits see the steps together")
+    else:
+        lines.append(f"step response: joint {meta.get('joint')} (servo {meta.get('servo_id')}), "
+                     f"firmware {meta.get('firmware')}, supply {result['vin']:.2f} V "
+                     f"(slow.volts), {meta.get('started', '')}")
     lines.append("")
-    lines.append("  kp   P   amp     moved  ss_err  steps   dead   rise "
+    lines.append(("  rec " if pooled else "") + "  kp   P   amp     moved  ss_err  steps   dead   rise "
                  "  settle  overshoot  peak_v")
     for m in result["steps"]:
         lines.append(
+            (f"  [{m['recording']}]" if pooled else "") +
             f"  {m['kp']:>3} {m['p']:>3} {m['amplitude']:+.3f}  "
             f"{fmt(m.get('moved_fraction'), '', 2):>5} {fmt(m.get('steady_error'), '', 4):>7} "
             f"{fmt(m.get('steady_steps'), '', 1):>5} "
@@ -780,7 +864,7 @@ def report(rec: dict, result: dict) -> str:
     return "\n".join(lines)
 
 
-def plot(rec: dict, result: dict, path: str, luwu=None, feetech=None) -> bool:
+def plot(rec, result: dict, path: str, luwu=None, feetech=None) -> bool:
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -789,7 +873,7 @@ def plot(rec: dict, result: dict, path: str, luwu=None, feetech=None) -> bool:
         return False
     luwu = luwu or luwu_set()
     feetech = feetech or feetech_set()
-    run = Run(rec)
+    run = Pool(as_recs(rec))
     segs = usable(run)
     n = len(segs)
     cols = 4
@@ -809,7 +893,8 @@ def plot(rec: dict, result: dict, path: str, luwu=None, feetech=None) -> bool:
         for key, (times, sim) in sims.items():
             ax.plot(times, sim[:, j], lw=1, label=key)
         ax.axhline(s["target"], color="grey", lw=0.5)
-        ax.set_title(f"kp {s['kp']} (P {s['p']}) {s['target'] - s['from']:+.2f} rad", fontsize=8)
+        tag = f"[{s['run_index'] + 1}] " if run.pooled else ""
+        ax.set_title(f"{tag}kp {s['kp']} (P {s['p']}) {s['target'] - s['from']:+.2f} rad", fontsize=8)
     axes[0][0].legend(fontsize=6)
     fig.tight_layout()
     fig.savefig(path, dpi=110)
@@ -881,7 +966,8 @@ def synthesize(ps: ParamSet, scale: float, kps=(50, 100, 200), amplitudes=(0.05,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("run", nargs="?", help="run.json from coproc_tool.py step")
+    ap.add_argument("run", nargs="*", help="run.json from coproc_tool.py step; several of the same "
+                    "servo are pooled")
     ap.add_argument("--plot", help="write a PNG (needs matplotlib)")
     ap.add_argument("--luwu-json", help="LuwuDynamics' 1910_m6.json (default: the copy built in)")
     ap.add_argument("--feetech-json", help="ftservo-bam's feetech_hd1910_7_4V/m6.json "
@@ -893,12 +979,19 @@ def main(argv=None) -> int:
     luwu, feetech = luwu_set(args.luwu_json), feetech_set(args.feetech_json)
     if args.selftest:
         rec = synthesize(feetech, 1.0, noise=0.0005)
+        labels = None
     elif args.run:
-        with open(args.run) as f:
-            rec = json.load(f)
+        rec = []
+        for path in args.run:
+            with open(path) as f:
+                rec.append(json.load(f))
+        labels = args.run
     else:
         ap.error("a run.json, or --selftest")
-    result = analyse(rec, luwu, feetech)
+    try:
+        result = analyse(rec, luwu, feetech, labels)
+    except ValueError as e:
+        ap.error(str(e))
     print(report(rec, result))
     if args.json:
         with open(args.json, "w") as f:
