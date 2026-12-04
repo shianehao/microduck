@@ -1,0 +1,121 @@
+Read-only readings around the servo 13 re-test, 2026-12-04, firmware microduck-coproc/0.22
+usbfix feetech (writable build, present 0x7800, flashed once). Copied from the tools' output.
+narrow.py is a scratch script: one read-only hello (optional `present`), then a stats request and
+3 s of state frames. In a narrowed session the joints outside it read 0.
+
+== right after flashing, `stats --seconds 20` (sends no hello: the build's own session) ==
+session: present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order), writable
+idle for 20 s ...
+{"rx_bytes": 76, "lines": 2, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 2825, "out_overflow": 0, "rx_peak": 38, "rx_ring_peak": 38, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 2330, "drain_max_us": 233, "tick_max_us": 2282, "pump_max_us": 194, "gap_max_us": 154, "rx_isr_max_us": 62, "rx_size_fixed": 0, "connects": 1, "fast_cmds": 0, "frames_paced": 2780, "answer_us": 975, "answer_max_us": 975, "tx_frame_max_us": 2280}
+answers: the longest took 975 us of the loop (the last 975 us); a frame waited in the USB queue up to 2280 us
+bus over the run (counts as differences; masks, read-backs and maxima as at the end, maxima since boot) {"driver": "feetech", "cycles": 1990, "replies": 7960, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 0, "reboots": 0, "cycle_max_us": 2558, "poll_max_us": 185, "stale": 0, "present": 30720, "writable": true, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 2221, "first_us_min": 0, "first_us_max": 56, "first_us_hist": [1990, 0, 0, 0, 0, 0], "done_us_min": 1020, "done_us_max": 1080, "rx_bytes": 171055, "rx_overflow": 0, "uart_rx_bytes": 171055, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 205, "ctl_replies": 205, "ctl_known": 30720, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}
+bus present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order)
+bus answers: 7960 of 1990 reads (400.0 %), timeouts 0, cut mid-answer 0, late bytes 0 (whole late answers 0, latest 0 us after the request)
+bus bad frames 0 = echo 0 + short 0 + long 0 + id 0 + len 0 + dup 0; junk bytes 0; bad checksum 0
+bus timing after the request: first byte 0..56 us [<100:1990 <200:0 <500:0 <1000:0 <2000:0 >=2000:0], all answers in 1020..1080 us, deadline 2221 us
+bus receive path: the UART received 171055 bytes, the port took 171055 (0 lost on the board: 0 with the DMA ring, firmware 0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), ring overflow 0; UART errors: overrun 0, framing 0, break 0
+bus points to: nothing conclusive
+
+== before the runs, after `check` (check-ro.txt): read-only hellos, present 0x2000 then the build's ==
+asked present 0x2000 no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x2000: joints 13 (JOINT_IDS order), read-only (asked: present 0x2000, read-only)
+bus.present 0x2000 writable False
+{'present': 8192, 'writable': False, 'ctl_known': 8192, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 144}
+torque False volts 8.3 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos 0 temp 0
+joint 12 pos 0 temp 0
+joint 13 pos 1.2303 temp 31
+joint 14 pos 0 temp 0
+
+asked present build no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+bus.present 0x7800 writable False
+{'present': 30720, 'writable': False, 'ctl_known': 30720, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 144}
+torque False volts 8.224999 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos -2.5556 temp 31
+joint 12 pos 0.9311 temp 30
+joint 13 pos 1.2303 temp 31
+joint 14 pos 1.6797 temp 31
+
+== after the runs, before the servo power cycle ==
+2026-12-04 19:24:34
+asked present build no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+bus.present 0x7800 writable False
+{'present': 30720, 'writable': False, 'ctl_known': 30720, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 144}
+torque False volts 8.224999 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos -2.5556 temp 33
+joint 12 pos 0.9311 temp 32
+joint 13 pos 0.8866 temp 34
+joint 14 pos 1.6797 temp 33
+
+session: present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order), read-only
+{"rx_bytes": 408400, "lines": 2699, "garbled": 1, "overlong": 1, "partial": 0, "errors": 82, "frames": 57584, "out_overflow": 0, "rx_peak": 64, "rx_ring_peak": 4155, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 11497, "drain_max_us": 1678, "tick_max_us": 11386, "pump_max_us": 713, "gap_max_us": 519, "rx_isr_max_us": 76, "rx_size_fixed": 326, "connects": 13, "fast_cmds": 2663, "frames_paced": 57539, "answer_us": 1022, "answer_max_us": 1103, "tx_frame_max_us": 7318}
+answers: the longest took 1103 us of the loop (the last 1022 us); a frame waited in the USB queue up to 7318 us
+bus {"driver": "feetech", "cycles": 57585, "replies": 106746, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 144, "reboots": 0, "cycle_max_us": 3129, "poll_max_us": 1556, "stale": 0, "present": 30720, "writable": false, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 2221, "first_us_min": 0, "first_us_max": 56, "first_us_hist": [57585, 0, 0, 0, 0, 0], "done_us_min": 0, "done_us_max": 1082, "rx_bytes": 2354887, "rx_overflow": 0, "uart_rx_bytes": 2354887, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 5959, "ctl_replies": 5959, "ctl_known": 30720, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}
+bus present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order)
+bus answers: 106746 of 57585 reads (185.4 %), timeouts 0, cut mid-answer 0, late bytes 0 (whole late answers 0, latest 0 us after the request)
+bus bad frames 0 = echo 0 + short 0 + long 0 + id 0 + len 0 + dup 0; junk bytes 0; bad checksum 0
+bus timing after the request: first byte 0..56 us [<100:57585 <200:0 <500:0 <1000:0 <2000:0 >=2000:0], all answers in 0..1082 us, deadline 2221 us
+bus receive path: the UART received 2354887 bytes, the port took 2354887 (0 lost on the board: 0 with the DMA ring, firmware 0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), ring overflow 0; UART errors: overrun 0, framing 0, break 0
+bus points to: nothing conclusive
+
+== after the owner cycled the servo power, one servo per session, then all four ==
+2026-12-04 19:26:34
+asked present 0x800 no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x0800: joints 11 (JOINT_IDS order), read-only (asked: present 0x0800, read-only)
+bus.present 0x800 writable False
+{'present': 2048, 'writable': False, 'ctl_known': 2048, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 4426, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 0}
+torque False volts 8.2 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos -2.5556 temp 32
+joint 12 pos 0 temp 0
+joint 13 pos 0 temp 0
+joint 14 pos 0 temp 0
+
+asked present 0x1000 no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x1000: joints 12 (JOINT_IDS order), read-only (asked: present 0x1000, read-only)
+bus.present 0x1000 writable False
+{'present': 4096, 'writable': False, 'ctl_known': 4096, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 4426, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 0}
+torque False volts 8.2 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos 0 temp 0
+joint 12 pos 0.9311 temp 31
+joint 13 pos 0 temp 0
+joint 14 pos 0 temp 0
+
+asked present 0x2000 no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x2000: joints 13 (JOINT_IDS order), read-only (asked: present 0x2000, read-only)
+bus.present 0x2000 writable False
+{'present': 8192, 'writable': False, 'ctl_known': 8192, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 4426, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 0}
+torque False volts 8.3 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos 0 temp 0
+joint 12 pos 0 temp 0
+joint 13 pos 0.8882 temp 32
+joint 14 pos 0 temp 0
+
+asked present 0x4000 no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x4000: joints 14 (JOINT_IDS order), read-only (asked: present 0x4000, read-only)
+bus.present 0x4000 writable False
+{'present': 16384, 'writable': False, 'ctl_known': 16384, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 4426, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 0}
+torque False volts 8.2 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos 0 temp 0
+joint 12 pos 0 temp 0
+joint 13 pos 0 temp 0
+joint 14 pos 1.6797 temp 32
+
+asked present 0x7800 no write
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7800: joints 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: present 0x7800, read-only)
+bus.present 0x7800 writable False
+{'present': 30720, 'writable': False, 'ctl_known': 30720, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'timeouts': 4426, 'bad_frames': 0, 'bad_checksum': 0, 'refused': 0}
+torque False volts 8.2 torque_read 0 hw [0, 0, 0, 0, 0]
+joint 11 pos -2.5556 temp 32
+joint 12 pos 0.9311 temp 31
+joint 13 pos 0.8882 temp 32
+joint 14 pos 1.6797 temp 32

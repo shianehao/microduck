@@ -1158,7 +1158,8 @@ cause unknown, and all five kept recordings pooled give 0.90 (0.71). `s` falls s
 (0.93 at P 2, 0.85–0.86 at P 5 / 6, pooled).
 Three more servos (IDs 11, 13, 14, the README's step 5) give the same kp/128 verdict with free
 scales of 0.92 / 0.82 / 0.79 (0.72 / 0.66 / 0.65) against this one's 0.90 (0.71), and one of them,
-13, shows 4–8 times the others' friction on the free horn.
+13, shows 4–8 times the others' friction on the free horn (2.4–4.4 times when re-tested the same
+day).
 
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
