@@ -1193,7 +1193,8 @@ IMU's read is in (`Imu::reading`), so it carries its own edge's sample, not the 
 `age_us.imu` was expected to be the bus time and a pass, ~0.6 ms where Wire1's blocking read made it
 ~1.3 ms; on the board it read 2.2 ms p50 with the TWIM and 2.3 ms with Wire1 (below) — the
 expectation left out the frame's formatting, which `age_us` includes by definition ("Where a frame's
-age goes", below), ~1.4 ms of it until firmware 0.20 cut it to ~0.15 ms: ~1.0 ms expected since. A read that fails ends at once and the frame leaves with the sample before, as a
+age goes", below), ~1.4 ms of it until firmware 0.20 cut it to ~0.15 ms: 0.97 ms p50 on the board
+since. A read that fails ends at once and the frame leaves with the sample before, as a
 blocking failure did.
 
 The board's port is the nRF52840's **TWIM1, by EasyDMA, with no interrupt**, as the servo bus's
@@ -1287,8 +1288,8 @@ Cortex-M4F, `-Os`, `streamState` with the fakes' reads, ~0.3 k of it), 0.19 → 
 | every number set (a walking robot's) | 652 | 53.7 k | 10.3 k |
 
 At the bench's ~2 cycles an instruction (45 k ≈ 1.40 ms), a bare board's frame is ~0.16 ms from the
-readings taken to the stamp, so `age_us.imu` p50 should fall by ~1.25 ms, 2.2 → ~1.0 ms, and the
-diagnostic build's `taken` → `stamped` from ~1.4 ms to ~0.15 ms, nearly all of it `taken` →
+readings taken to the stamp, so `age_us.imu` p50 was expected to fall by ~1.25 ms, 2.2 → ~1.0 ms,
+and the diagnostic build's `taken` → `stamped` from ~1.4 ms to ~0.15 ms, nearly all of it `taken` →
 `built` (`built` is now every member but `age_us` written; `stamped` follows at once). A robot's
 frame, every number set, ~0.3 ms. Flash +576 bytes (default build: 132608, RAM 71664 unchanged;
 diagnostic 133984 / 76928; Feetech read-only 138808 / 74512). ArduinoJson stays: it parses every
@@ -1308,6 +1309,15 @@ since the last report, which starts a new window (`core/frame_stages.h`); `copro
 prints them. The default build's code, wire and size are unchanged (132032 bytes flash, 71664 RAM,
 as 0.19); the diagnostic build is 133344 / 76928 (0.20: 132608 / 71664 and 133984 / 76928). The
 bench recipe is the README's.
+
+**0.20 on the board** (2026-12-04, `3e95e80`; the README has the table and stages). `age_us.imu` p50
+0.97 ms on the plain build (0.19: 2.21) and 1.10 ms on the one-servo bench read-only (2.34); the
+diagnostic build's `taken` → `stamped` 140 µs, and its `stamped` p50 (990 µs) is `ages`' p50, which
+confirms that the formatting was the age. CPU busy 18.2 % (29.9 %), 21.2 % with the servo (32.6 %).
+No `seq` gaps; `|servo − IMU|` p50 0.17 ms, p99 0.24; every servo read answered. The read-back of
+the HD-1910: `ctl_known` 0x1000, `torque_read` 0, `ctl_mismatch` 0, gains 32 / 40, limit 1000.
+Noted: `check`'s traffic cost the IMU a sample and raised `read_max_us` to 1691 (52 without it), and
+`coproc_tool.py stats --seconds` shows the read-back members as run differences (0).
 
 **Failures.** A start-up that fails (no answer, a wrong CHIP_ID, a configuration that does not
 load, settings that do not read back) is retried every 0.5 s, five times, then the driver stays
@@ -1431,11 +1441,11 @@ as spinning, not work. The answer read before the run is inside the run (a hello
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The BMI270's read on the TWIM (firmware 0.19, §6.6) is checked on the board (2026-12-03). Not yet:
   under a robot's load. Why `age_us.imu` did not fall by the ~0.7 ms the shorter read suggested is
-  accounted for from the bench's own numbers (§6.6, "Where a frame's age goes": ~1.4 ms of it is the
-  frame's formatting); the diagnostic build that confirms it stage by stage is still to be run on
-  the board. Firmware 0.20 writes the frame straight into the line (§6.6: ~5 k instructions for a
-  bare board's frame against ~45 k; `age_us.imu` p50 expected ~1.0 ms against 2.2): host-tested
-  and cross-compiled, not yet on the board (README, "The frame written directly (0.20)").
+  accounted for from the bench's own numbers (§6.6, "Where a frame's age goes": ~1.4 ms of it was
+  the frame's formatting). Firmware 0.20 writes the frame straight into the line (§6.6: ~5 k
+  instructions for a bare board's frame against ~45 k) and is checked on the board (2026-12-04:
+  `age_us.imu` p50 0.97 ms against 2.2, the diagnostic build's stages agreeing). Not yet: under a
+  robot's load.
 - The measurement §4 asks for: built (protocol 3, firmware 0.14; `robotctl health`'s `ages`) and
   taken on the one-servo bench (§4.3: p99 18 ms at use, inside the training's 15–30 ms). Firmware
   0.15's pacing by the data-ready (§4) is benched too (§4.3: P0.11 is the data-ready, `|servo −
