@@ -72,13 +72,14 @@ struct BusStats {
   uint32_t badFrames = 0;     // malformed, unexpected id or length, or an echo that did not match
   uint32_t echoSeen = 0;      // our own broadcast read back while no echo was expected
   uint32_t queueFull = 0;     // writes refused because the transmit queue was full
-  uint32_t refused = 0;       // writes refused because the build is read-only
+  uint32_t refused = 0;       // writes refused because the build or the session is read-only
   uint32_t reboots = 0;       // servo reboots sent
   uint32_t cycleMaxUs = 0;    // the longest read transaction, request to last answer
   uint32_t pollMaxUs = 0;     // the longest the driver held the loop in one step
   uint16_t stale = 0;         // a bit per joint (JOINT_IDS order) with no fresh reading now
   // Since firmware 0.16: the joints the driver reads, a bit per joint in JOINT_IDS order (the fake
-  // has all of them). Reported as `bus.present` only by a driver that sets `hasPresent`.
+  // has all of them). Reported as `bus.present` only by a driver that sets `hasPresent`. Since
+  // 0.22 the session's (Bus::setSession), which a hello may have narrowed from the build's.
   bool hasPresent = false;
   uint16_t present = 0;
 
@@ -150,9 +151,23 @@ constexpr uint32_t FIRST_HIST_US[BusStats::FIRST_HIST - 1] = {100, 200, 500, 100
 // Contract the core keeps, so a driver need not defend against it: `writeGoals` is only called
 // while torque is meant to be on, or immediately before turning it on — some servos (Feetech's
 // among them) switch torque on when a goal is written.
+//
+// "All joints" is the session's (protocol 6, firmware 0.22, coproc.md §3.1.1): a `hello` narrows
+// the joints the build drives and says whether this host may write. A driver reads, reports and
+// writes only the session's joints, and while the session is read-only it refuses (Error, counted
+// in `refused`) goals, torque on, gain and torque limit without a byte sent — torque off and
+// reboot still go out. Until a hello says otherwise the session is the build's own.
 class Bus {
  public:
   virtual ~Bus() = default;
+  // The build's bounds on a session: the joints it was built to drive (a bit per joint, JOINT_IDS
+  // order) and whether it may write at all.
+  virtual uint16_t buildPresent() const = 0;
+  virtual bool buildWritable() const = 0;
+  // A new session, within those bounds (the core checks them first). It changes only which joints
+  // are read and written and whether writes are refused: turning torque off on the joints the last
+  // session drove is the core's, before it calls this.
+  virtual void setSession(uint16_t present, bool write) = 0;
   virtual BusStatus readJoints(JointSample& out) = 0;
   virtual BusStatus readSlow(SlowSample& out) = 0;
   virtual BusStatus writeGoals(const float goals[NUM_JOINTS]) = 0;

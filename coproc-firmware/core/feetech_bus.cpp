@@ -91,10 +91,40 @@ FeetechOptions::FeetechOptions() {
 }
 
 FeetechBus::FeetechBus(HalfDuplexPort& port, const FeetechOptions& options)
-    : port_(port), opt_(options) {
+    : port_(port),
+      opt_(options),
+      session_(buildPresent()),
+      writable_(!options.readOnly) {
   memset(joints_, 0, sizeof joints_);
   stats_.driver = opt_.name;
   stats_.diag = true;
+}
+
+uint16_t FeetechBus::buildPresent() const {
+  return static_cast<uint16_t>(opt_.present & ((1u << NUM_JOINTS) - 1));
+}
+
+void FeetechBus::setSession(uint16_t present, bool write) {
+  // Within the build's bounds whatever the caller asked: the core checks them and answers, and
+  // this is the last place a joint the build does not drive could be named.
+  session_ = static_cast<uint16_t>(present & buildPresent());
+  writable_ = write && !opt_.readOnly;
+  // A joint that joins the session is read before it is reported: its reading, if any, is from
+  // before (and readJoints fails until it is fresh, as at boot). One that leaves is no longer
+  // asked, read back or written (present()).
+  //
+  // What the last session set is not this one's to re-apply after a servo's reboot (endReboot):
+  // a read-only session must send no gain, limit or goal, and a writable one sends its own with
+  // its next cmd (the core forgets them too).
+  haveGain_ = false;
+  havePwm_ = false;
+  haveGoals_ = false;
+}
+
+bool FeetechBus::refuse() {
+  if (writable_) return false;
+  ++stats_.refused;
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -569,16 +599,13 @@ BusStatus FeetechBus::readSlow(SlowSample& out) {
   // control write: a mask that mixed before and after would say nothing.
   uint16_t known = 0, on = 0;
   readback(known, on);
-  out.hasTorqueRead = known == static_cast<uint16_t>(opt_.present & ((1u << NUM_JOINTS) - 1));
+  out.hasTorqueRead = known == session_;
   out.torqueRead = on;
   return BusStatus::Ok;
 }
 
 BusStatus FeetechBus::writeGoals(const float goals[NUM_JOINTS]) {
-  if (opt_.readOnly) {
-    ++stats_.refused;
-    return BusStatus::Error;
-  }
+  if (refuse()) return BusStatus::Error;
   uint8_t data[2 * NUM_JOINTS];
   for (size_t j = 0; j < NUM_JOINTS; ++j) {
     goalSteps_[j] = radToSteps(goals[j], opt_.direction[j], opt_.zeroSteps[j]);
@@ -589,10 +616,7 @@ BusStatus FeetechBus::writeGoals(const float goals[NUM_JOINTS]) {
 }
 
 BusStatus FeetechBus::setGain(uint16_t kp) {
-  if (opt_.readOnly) {
-    ++stats_.refused;
-    return BusStatus::Error;
-  }
+  if (refuse()) return BusStatus::Error;
   gain_[0] = kpFromXl330(kp);
   gain_[1] = opt_.kd;
   gain_[2] = opt_.ki;
@@ -604,10 +628,7 @@ BusStatus FeetechBus::setGain(uint16_t kp) {
 }
 
 BusStatus FeetechBus::setTorque(bool on) {
-  if (opt_.readOnly && on) {
-    ++stats_.refused;
-    return BusStatus::Error;
-  }
+  if (on && refuse()) return BusStatus::Error;
   torqueOn_ = on;
   haveTorque_ = true;
   torqueSinceReboot_ = true;
@@ -617,10 +638,7 @@ BusStatus FeetechBus::setTorque(bool on) {
 }
 
 BusStatus FeetechBus::setPwmLimit(uint16_t pwm) {
-  if (opt_.readOnly) {
-    ++stats_.refused;
-    return BusStatus::Error;
-  }
+  if (refuse()) return BusStatus::Error;
   torqueLimit_ = torqueLimitFromPwm(pwm);
   havePwm_ = true;
   uint8_t data[2 * NUM_JOINTS];
@@ -642,7 +660,7 @@ BusStatus FeetechBus::reboot(size_t joint) {
 bool FeetechBus::stats(BusStats& out) {
   out = stats_;
   out.hasPresent = true;
-  out.present = opt_.present;
+  out.present = session_;
   out.junkBytes = parser_.skipped() - lateSkipped_;
   port_.stats(out);
   allFresh(port_.micros(), &out.stale);

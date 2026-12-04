@@ -115,10 +115,13 @@ struct FeetechOptions {
   int8_t direction[NUM_JOINTS];  // feetech_config.h
   int16_t zeroSteps[NUM_JOINTS];  // feetech_config.h
   // A bit per joint that is on this bus. Joints off it are neither read nor written and report
-  // 0 rad, 0 rad/s, 0 mA — for a bench with fewer than fifteen servos, never for a robot.
+  // 0 rad, 0 rad/s, 0 mA — for a bench with fewer than fifteen servos, never for a robot. The
+  // build's bound: a hello's session may narrow it (setSession, coproc.md §3.1.1), never widen it.
   uint16_t present = (1u << NUM_JOINTS) - 1;
   // Reads only: goals, torque on, gain and torque limit are refused (BusStatus::Error) without a
   // byte sent; torque off and reboot are still sent. For a first bench, where nothing must move.
+  // The build's bound too: no session of a read-only build writes. A writable build's session is
+  // read-only unless its hello asked for writes.
   bool readOnly = false;
   // The line hands back every byte sent (a TX/RX pair joined by a resistor, an adapter that does
   // not gate its receiver): the driver checks and skips that many bytes after each request.
@@ -171,6 +174,9 @@ class FeetechBus : public Bus {
   // the queue (10 µs a byte; a cmd's goals are 53 bytes) — `BusStats::pollMaxUs`.
   void poll();
 
+  uint16_t buildPresent() const override;
+  bool buildWritable() const override { return !opt_.readOnly; }
+  void setSession(uint16_t present, bool write) override;
   BusStatus readJoints(JointSample& out) override;
   BusStatus readSlow(SlowSample& out) override;
   BusStatus writeGoals(const float goals[NUM_JOINTS]) override;
@@ -208,7 +214,10 @@ class FeetechBus : public Bus {
     bool haveCtl;
   };
 
-  bool present(size_t j) const { return (opt_.present >> j) & 1u; }
+  // In the session: read, reported and written. Never outside the build's `present`.
+  bool present(size_t j) const { return (session_ >> j) & 1u; }
+  // A write may go out: refused, and counted, while the session is read-only.
+  bool refuse();
   bool fresh(size_t j, uint32_t now) const;
   bool allFresh(uint32_t now, uint16_t* staleMask) const;
 
@@ -236,6 +245,9 @@ class FeetechBus : public Bus {
 
   HalfDuplexPort& port_;
   FeetechOptions opt_;
+  // The session (setSession): the build's own until a hello sets one.
+  uint16_t session_;
+  bool writable_;
   feetech::StatusParser parser_;
   Joint joints_[NUM_JOINTS];
 

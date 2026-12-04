@@ -184,12 +184,12 @@ int main(int argc, char** argv) {
                                   bmiOptions);
   coproc::Imu& imu = bmi270 ? static_cast<coproc::Imu&>(bmiImu) : static_cast<coproc::Imu&>(fakeImu);
   config.firmware =
-      bmi270 ? (twim ? (noDrdy ? "microduck-coproc/0.21 pty bmi270-sim twim nodrdy" PTY_DIAG
-                               : "microduck-coproc/0.21 pty bmi270-sim twim" PTY_DIAG)
-                     : (noDrdy ? "microduck-coproc/0.21 pty bmi270-sim nodrdy" PTY_DIAG
-                               : "microduck-coproc/0.21 pty bmi270-sim" PTY_DIAG))
-             : (fakeImu.paced ? "microduck-coproc/0.21 pty fakeimu paced" PTY_DIAG
-                              : "microduck-coproc/0.21 pty fakeimu" PTY_DIAG);
+      bmi270 ? (twim ? (noDrdy ? "microduck-coproc/0.22 pty bmi270-sim twim nodrdy" PTY_DIAG
+                               : "microduck-coproc/0.22 pty bmi270-sim twim" PTY_DIAG)
+                     : (noDrdy ? "microduck-coproc/0.22 pty bmi270-sim nodrdy" PTY_DIAG
+                               : "microduck-coproc/0.22 pty bmi270-sim" PTY_DIAG))
+             : (fakeImu.paced ? "microduck-coproc/0.22 pty fakeimu paced" PTY_DIAG
+                              : "microduck-coproc/0.22 pty fakeimu" PTY_DIAG);
   PtyLink out(master, slave);
   static coproc::Coproc core(bus, imu, clock, out, config);  // static: ~16 KB of buffers
   core.begin();
