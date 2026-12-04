@@ -954,8 +954,10 @@ Two conditions gate the bring-up, each for its own reason:
 One more refusal is the answer's, not the bring-up's: on a co-processor robot `robot.enable` turning
 the policy on is refused, with a reason, when the servos' fresh torque read-back says a present joint
 holds no torque while the robot is meant to be torqued ([`coproc.md`](coproc.md) §7). An absent or
-stale read-back never refuses, a robot already walking is not stopped by one, and a Dynamixel robot
-has none.
+stale read-back never refuses, a Dynamixel robot has none. A robot already walking is stopped by one
+that disagrees on two fresh frames in a row: the loop clears `enabled` as `robot.enable off` does,
+leaves torque on, logs an ERROR naming the joints, and does not resume by itself, so the next
+`robot.enable` meets the refusal above.
 
 **Being down is not one of them.** An earlier revision refused there, back when `apply` held a
 fallen robot at limp gain and a ramp would have been writing a stand-up that could not happen;
@@ -987,7 +989,7 @@ robot.
 
 | method | answer |
 |---|---|
-| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1; its counters live since API 76, from a periodic `stats`, §3.2.3), with how old the readings the loop used were (`coproc.ages`, §4) and, since API 77, the torque the servos read back (`coproc.torque_read`, §3.2.1; reported, and judged only by `robot.enable`'s refusal) |
+| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1; its counters live since API 76, from a periodic `stats`, §3.2.3), with how old the readings the loop used were (`coproc.ages`, §4) and, since API 77, the torque the servos read back (`coproc.torque_read`, §3.2.1; reported; judged only by `robot.enable`'s refusal and the loop's mid-walk stop) |
 | `robot.safeToRestart` | false while the policy is enabled and the robot is moving |
 | `robot.modelApi` | constant |
 

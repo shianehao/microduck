@@ -784,10 +784,16 @@ fn apply_servo_gate(
                 && let Some(path) = cfg.slot(slot)
                 && let Some(why) = servos_refusal(path, family)
             {
-                tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+                tracing::error!(
+                    slot = slot.as_str(),
+                    "{why}; this robot's own policy runs anyway"
+                );
             }
         } else if !Slot::SKILLS.contains(&slot) {
-            tracing::error!(slot = slot.as_str(), "{why}; this robot's own policy runs anyway");
+            tracing::error!(
+                slot = slot.as_str(),
+                "{why}; this robot's own policy runs anyway"
+            );
         }
     }
     for skill in policy_params.resolved().skills {
@@ -1808,14 +1814,39 @@ impl CoprocSample {
 /// reads as unknown, and unknown never refuses.
 const TORQUE_READ_MAX_AGE_MS: u64 = 3_000;
 
-/// Why the servos' read-back torque forbids starting to walk, or `None` to let it start.
+/// The servos' read-back torque, when it is evidence that the robot is not holding the torque it is
+/// meant to have: the one condition the start gate ([`torque_read_refusal`]) and the mid-walk stop
+/// ([`TorqueWatch`]) both act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TorqueDisagreement {
+    /// The read-back, a bit per joint in `JOINT_NAMES` order.
+    mask: u32,
+    /// The present joints that read no torque, same order.
+    missing: u32,
+}
+
+impl TorqueDisagreement {
+    /// The joints that read no torque, as people read them.
+    fn names(&self) -> String {
+        proto::JOINT_NAMES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.missing & (1 << i) != 0)
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Whether the servos' read-back torque disagrees with the torque the robot is meant to have, or
+/// `None` when it does not or cannot be said.
 ///
-/// Refuses only on a claim that is present and wrong: a read-back that is fresh, a latch that says
-/// the robot is torqued, and a present joint the servos say is not holding torque. No co-processor
-/// (Dynamixel bus), no read-back (firmware before 0.18, or not every joint re-read since the last
-/// write), an old one, or a latch that says limp (a robot about to be brought up from limp reads
-/// zero, which is the truth) are all unknown or fine, not evidence.
-fn torque_read_refusal(health: Option<&proto::CoprocHealth>) -> Option<String> {
+/// A disagreement only on a claim that is present and wrong: a read-back that is fresh, a latch that
+/// says the robot is torqued, and a present joint the servos say is not holding torque. No
+/// co-processor (Dynamixel bus), no read-back (firmware before 0.18, or not every joint re-read
+/// since the last write), an old one, or a latch that says limp (a robot about to be brought up from
+/// limp reads zero, which is the truth) are all unknown or fine, not evidence.
+fn torque_read_disagreement(health: Option<&proto::CoprocHealth>) -> Option<TorqueDisagreement> {
     let health = health?;
     let mask = health.torque_read?;
     if health.torque_read_age_ms? > TORQUE_READ_MAX_AGE_MS {
@@ -1838,21 +1869,99 @@ fn torque_read_refusal(health: Option<&proto::CoprocHealth>) -> Option<String> {
         None if mask == 0 => (1u32 << proto::JOINT_NAMES.len()) - 1,
         None => 0,
     };
-    if missing == 0 {
-        return None;
-    }
-    let names: Vec<&str> = proto::JOINT_NAMES
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| missing & (1 << i) != 0)
-        .map(|(_, name)| *name)
-        .collect();
+    (missing != 0).then_some(TorqueDisagreement { mask, missing })
+}
+
+/// Why the servos' read-back torque forbids starting to walk, or `None` to let it start.
+fn torque_read_refusal(health: Option<&proto::CoprocHealth>) -> Option<String> {
+    let d = torque_read_disagreement(health)?;
     Some(format!(
-        "not starting to walk: the servos report no torque on {} (read-back mask {mask:#06x}) \
+        "not starting to walk: the servos report no torque on {} (read-back mask {:#06x}) \
          while the robot is meant to be torqued — run `robotctl health`, check the servo supply, \
          then `robotctl robot init` again",
-        names.join(", ")
+        d.names(),
+        d.mask
     ))
+}
+
+/// How many `slow` read-backs in a row must disagree before walking is stopped. One odd read is
+/// not a fault; the board's own warning (`duck_control::coproc`) debounces the same way.
+const TORQUE_WATCH_FRAMES: u32 = 2;
+
+/// Watches the servos' read-back while the robot walks (`docs/design/coproc.md` §7): the same
+/// condition that refuses a start, on [`TORQUE_WATCH_FRAMES`] consecutive fresh `slow`s, stops it.
+#[derive(Debug, Default)]
+struct TorqueWatch {
+    /// The newest read-back frame already judged.
+    seen: Option<u64>,
+    /// Consecutive judged frames that disagreed.
+    run: u32,
+}
+
+impl TorqueWatch {
+    /// Look at this tick. `walking` is whether the policy is driving the legs and nothing that
+    /// changes torque on purpose (sit, rest, power-off) is under way. Returns the disagreement
+    /// when this tick's frame is the last of the run; the caller stops walking.
+    ///
+    /// Only frames that arrive while walking count, a frame without a read-back (every joint not
+    /// re-read since a control write) breaks the run, and a frame is judged once however many
+    /// ticks see it.
+    fn observe(
+        &mut self,
+        walking: bool,
+        status: Option<&duck_control::coproc::CoprocStatus>,
+    ) -> Option<TorqueDisagreement> {
+        let Some(status) = status else {
+            *self = Self::default();
+            return None;
+        };
+        if !walking || status.torque_read.is_none() {
+            self.seen = Some(status.torque_read_seq);
+            self.run = 0;
+            return None;
+        }
+        if self.seen == Some(status.torque_read_seq) {
+            return None;
+        }
+        self.seen = Some(status.torque_read_seq);
+        match torque_read_disagreement(Some(&coproc_health(status))) {
+            Some(d) => {
+                self.run += 1;
+                if self.run >= TORQUE_WATCH_FRAMES {
+                    self.run = 0;
+                    return Some(d);
+                }
+                None
+            }
+            None => {
+                self.run = 0;
+                None
+            }
+        }
+    }
+}
+
+/// One tick of the mid-walk check: when the read-back has disagreed for long enough, stop walking
+/// the way `robot.enable off` does (clear `enabled`; the loop holds or stands as it does on any
+/// disable) and say so. Torque is left on: a robot with a servo out falls harder limp.
+/// Returns whether it stopped.
+fn stop_walking_on_torque_disagreement(
+    watch: &mut TorqueWatch,
+    walking: bool,
+    status: Option<&duck_control::coproc::CoprocStatus>,
+    intents: &Intents,
+) -> bool {
+    let Some(d) = watch.observe(walking, status) else {
+        return false;
+    };
+    tracing::error!(
+        joints = d.names(),
+        mask = format!("{:#06x}", d.mask),
+        "stopping: the servos report no torque on a joint while the robot is walking — torque \
+         is left on; `robot.enable` stays refused until the read-back agrees (`robotctl health`)"
+    );
+    intents.set_enabled(false);
+    true
 }
 
 /// The co-processor backend's status in the wire's vocabulary. Field for field: the backend
@@ -3125,6 +3234,7 @@ async fn control_loop<T: RobotIo>(
     let mut bus_drops_quiet = 0u32;
     let mut bus_drops_window = 0u32;
     let mut was_driving = false;
+    let mut torque_watch = TorqueWatch::default();
     // Whether this enable has had its posture check — see `posture`. Once per enable, so a bus
     // hiccup that pauses the driving for a few ticks does not re-judge a robot mid-stride.
     let mut posture_checked = false;
@@ -4951,6 +5061,15 @@ async fn control_loop<T: RobotIo>(
             }
         }
         was_driving = driving;
+
+        // A servo that stops holding torque mid-walk stops the walk (`coproc.md` §7). Only while
+        // the policy drives and no sit, rest or power-off is changing torque on purpose.
+        stop_walking_on_torque_disagreement(
+            &mut torque_watch,
+            driving && shutdown_sit.is_none() && shutdown_rest.is_none(),
+            safety.coproc_status().as_ref(),
+            &intents,
+        );
 
         // Voltage adaptation: the servos' effective kP tracks their supply, so scaling the
         // action by (nominal / measured) holds the robot's response steady as the pack
@@ -7251,8 +7370,9 @@ fn dispatch(
             // to the standing policy like any other enable.
             // Starting to walk is refused when the servos' own read-back says a joint is not
             // holding the torque the robot is meant to have. Turning off is never refused, and
-            // neither is an enable on a robot already walking: if the read-back starts to
-            // disagree mid-walk the board's warning is logged and nothing else acts on it yet.
+            // neither is an enable on a robot already walking: a read-back that starts to
+            // disagree mid-walk is the control loop's to act on (`TorqueWatch`), which clears
+            // `enabled`, so the next start comes through here.
             let refusal = (on && !intents.enabled())
                 .then(|| torque_read_refusal(state.coproc.load_full().map(|s| s.now()).as_ref()))
                 .flatten();
@@ -9525,7 +9645,10 @@ mod tests {
             ..Default::default()
         };
         s.coproc.store(Some(Arc::new(CoprocSample::of(&status))));
-        assert!(enable(&intents, true).accepted, "mid-walk is not acted on");
+        assert!(
+            enable(&intents, true).accepted,
+            "the dispatcher does not act mid-walk; the loop does"
+        );
         assert!(intents.enabled());
         assert!(enable(&intents, false).accepted, "off is never refused");
         assert!(!intents.enabled());
@@ -9533,6 +9656,206 @@ mod tests {
             !enable(&intents, true).accepted,
             "but a start from stopped is"
         );
+    }
+
+    /// A co-processor status carrying read-back frame `seq`, as the loop would see it.
+    fn read_back_status(
+        seq: u64,
+        mask: Option<u32>,
+        latch: Option<bool>,
+        age: Duration,
+        present: Option<u32>,
+    ) -> duck_control::coproc::CoprocStatus {
+        use duck_control::coproc::{BoardCounters, BusCounters, CoprocStatus};
+        CoprocStatus {
+            connected: true,
+            links: 1,
+            stats: Some(BoardCounters {
+                bus: Some(BusCounters {
+                    present,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            stats_age: Some(Duration::from_secs(1)),
+            torque_read: mask,
+            torque_read_age: mask.map(|_| age),
+            torque_read_seq: seq,
+            torque: latch,
+            ..Default::default()
+        }
+    }
+
+    /// One tick of the mid-walk check against `status`; whether it stopped walking.
+    fn watch_tick(
+        watch: &mut TorqueWatch,
+        walking: bool,
+        status: &duck_control::coproc::CoprocStatus,
+        intents: &Intents,
+    ) -> bool {
+        stop_walking_on_torque_disagreement(watch, walking, Some(status), intents)
+    }
+
+    /// A joint reads no torque while the robot walks: the second fresh frame in a row stops the
+    /// walk (and says so at ERROR, naming the joint and the mask), torque is left alone, and the
+    /// restart is refused while the read-back still disagrees and allowed once it agrees.
+    #[test]
+    fn two_disagreeing_read_backs_while_walking_stop_the_walk() {
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                std::io::Write::write(&mut *self.0.lock().unwrap(), b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let log = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+
+        let fresh = Duration::from_millis(300);
+        let present = Some(0b1111);
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let mut watch = TorqueWatch::default();
+        // Joint 3 reads off, the others on; the latch says torqued.
+        let bad = |seq| read_back_status(seq, Some(0b0111), Some(true), fresh, present);
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!watch_tick(&mut watch, true, &bad(1), &intents));
+            // The same frame seen on every tick between slows is one frame, not many.
+            for _ in 0..50 {
+                assert!(!watch_tick(&mut watch, true, &bad(1), &intents));
+            }
+            assert!(intents.enabled(), "one odd read does not stop the walk");
+            assert!(watch_tick(&mut watch, true, &bad(2), &intents));
+        });
+        assert!(!intents.enabled(), "walking stopped through the intents");
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains(proto::JOINT_NAMES[3]), "{log}");
+        assert!(log.contains("0x0007"), "{log}");
+        assert!(!log.contains(proto::JOINT_NAMES[2]), "{log}");
+
+        // The stop did not touch torque: nothing was asked of the board, and the latch the status
+        // carries still says torqued. And it does not repeat on the frames that follow.
+        assert!(!watch_tick(&mut watch, true, &bad(3), &intents));
+
+        // No auto-resume: a start is refused while the read-back still disagrees, and goes
+        // through once it agrees.
+        let s = state();
+        let enable = |s: &RobotState| -> proto::IntentResult {
+            dispatch(
+                s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotEnable(proto::EnableParams {
+                    on: true,
+                    toggle: false,
+                }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        s.coproc.store(Some(Arc::new(CoprocSample::of(&bad(3)))));
+        assert!(!enable(&s).accepted);
+        assert!(!intents.enabled());
+        let good = read_back_status(4, Some(0b1111), Some(true), fresh, present);
+        s.coproc.store(Some(Arc::new(CoprocSample::of(&good))));
+        assert!(enable(&s).accepted);
+        assert!(intents.enabled());
+    }
+
+    /// Only consecutive frames count: an agreeing frame, or one with no read-back, between two
+    /// disagreeing ones starts the count again.
+    #[test]
+    fn a_single_disagreeing_read_back_keeps_walking() {
+        let fresh = Duration::from_millis(300);
+        let present = Some(0b1111);
+        let bad = |seq| read_back_status(seq, Some(0), Some(true), fresh, present);
+        let good = |seq| read_back_status(seq, Some(0b1111), Some(true), fresh, present);
+        let none = |seq| read_back_status(seq, None, Some(true), fresh, present);
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let mut watch = TorqueWatch::default();
+        assert!(!watch_tick(&mut watch, true, &bad(1), &intents));
+        assert!(!watch_tick(&mut watch, true, &good(2), &intents));
+        assert!(!watch_tick(&mut watch, true, &bad(3), &intents));
+        assert!(!watch_tick(&mut watch, true, &none(3), &intents));
+        assert!(!watch_tick(&mut watch, true, &bad(4), &intents));
+        assert!(intents.enabled());
+    }
+
+    /// Stale, absent, unknown and limp read-backs, and a Dynamixel bus (no status at all), never
+    /// stop the walk, however many frames.
+    #[test]
+    fn unknown_read_backs_do_not_stop_the_walk() {
+        let fresh = Duration::from_millis(300);
+        let present = Some(0b1111);
+        let stale = Duration::from_millis(TORQUE_READ_MAX_AGE_MS + 1);
+        let cases = [
+            read_back_status(0, Some(0), Some(true), stale, present),
+            read_back_status(0, None, Some(true), fresh, present),
+            read_back_status(0, Some(0), None, fresh, present),
+            // The board itself says limp: a different state.
+            read_back_status(0, Some(0), Some(false), fresh, present),
+            // A joint that is not present is not missed.
+            read_back_status(0, Some(0b0111), Some(true), fresh, Some(0b0111)),
+        ];
+        for (n, case) in cases.into_iter().enumerate() {
+            let intents = Intents::new();
+            intents.set_enabled(true);
+            let mut watch = TorqueWatch::default();
+            for seq in 1..=10 {
+                let status = duck_control::coproc::CoprocStatus {
+                    torque_read_seq: seq,
+                    ..case.clone()
+                };
+                assert!(!watch_tick(&mut watch, true, &status, &intents), "case {n}");
+            }
+            assert!(intents.enabled(), "case {n}");
+        }
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let mut watch = TorqueWatch::default();
+        for _ in 0..10 {
+            assert!(!stop_walking_on_torque_disagreement(
+                &mut watch, true, None, &intents
+            ));
+        }
+        assert!(intents.enabled());
+    }
+
+    /// Not walking — standing after init, sitting, resting, shutting down — nothing happens, and
+    /// frames that arrive before walking starts do not count towards the stop.
+    #[test]
+    fn a_disagreeing_read_back_does_nothing_when_not_walking() {
+        let fresh = Duration::from_millis(300);
+        let bad = |seq| read_back_status(seq, Some(0), Some(true), fresh, Some(0b1111));
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let mut watch = TorqueWatch::default();
+        for seq in 1..=10 {
+            assert!(!watch_tick(&mut watch, false, &bad(seq), &intents));
+        }
+        assert!(intents.enabled(), "not walking: left alone");
+        // Walking starts: the first frame seen then is the first of a run, not the third.
+        assert!(!watch_tick(&mut watch, true, &bad(11), &intents));
+        assert!(intents.enabled());
+        // And a sit or rest that begins resets the run.
+        assert!(!watch_tick(&mut watch, false, &bad(12), &intents));
+        assert!(!watch_tick(&mut watch, true, &bad(13), &intents));
+        assert!(intents.enabled());
     }
 
     /// `robot.rest` on a robot that cannot sit (no policy driving) is what is left of a rest: a
@@ -11704,6 +12027,129 @@ mod tests {
         );
         let reason = errors.get(Slot::Walk).expect("the reason is kept");
         assert!(reason.contains("51"), "and it names the shape: {reason}");
+    }
+
+    /// A policy file in its own directory, with a manifest beside it that claims `servos` (or
+    /// says nothing about them). Own directory, because `manifest.json` is per directory.
+    fn policy_with_claim(
+        root: &std::path::Path,
+        name: &str,
+        servos: Option<&str>,
+    ) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = match servos {
+            Some(s) => format!(r#"{{"robot":{{"model":"microduck","servos":"{s}"}}}}"#),
+            None => r#"{"robot":{"model":"microduck"}}"#.to_owned(),
+        };
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        dir.join("policy.onnx")
+    }
+
+    /// **The servo gate at startup, for slots.** An override whose manifest names the other family
+    /// falls back to the robot's own and says why; a matching claim, an absent one and an unknown
+    /// bus keep it.
+    #[test]
+    fn a_slot_for_the_other_servos_falls_back_at_startup() {
+        use params::ServoFamily::{Hd1910, Xl330};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wrong = policy_with_claim(dir.path(), "wrong", Some("hd1910"));
+        let right = policy_with_claim(dir.path(), "right", Some("xl330"));
+        let silent = policy_with_claim(dir.path(), "silent", None);
+
+        let mut policy = params::PolicyParams::default();
+        policy.set_slot(Slot::Walk, Some(wrong.clone()));
+        policy.set_slot(Slot::Stand, Some(right.clone()));
+        policy.set_slot(Slot::SitStand, Some(silent.clone()));
+        policy.set_slot(Slot::Roulade, Some(wrong.clone()));
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut policy, &mut errors, Some(Xl330));
+
+        assert_eq!(*policy.slot(Slot::Walk), None, "mismatch falls back");
+        assert_eq!(*policy.slot(Slot::Roulade), None, "a skill slot too");
+        assert_eq!(*policy.slot(Slot::Stand), Some(right.clone()), "matching");
+        assert_eq!(*policy.slot(Slot::SitStand), Some(silent), "absent");
+        for slot in [Slot::Walk, Slot::Roulade] {
+            let why = errors.get(slot).expect("the reason is kept");
+            assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        }
+        assert!(errors.get(Slot::Stand).is_none() && errors.get(Slot::SitStand).is_none());
+        assert_eq!(
+            policy.resolved().walk,
+            PathBuf::from(params::POLICY_DIR).join("velstand.onnx")
+        );
+
+        // The other way round, on the same files.
+        let mut policy = params::PolicyParams::default();
+        policy.set_slot(Slot::Stand, Some(right));
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut policy, &mut errors, Some(Hd1910));
+        assert_eq!(*policy.slot(Slot::Stand), None);
+        assert!(errors.get(Slot::Stand).is_some());
+
+        // Unknown family: everything is kept.
+        let mut policy = params::PolicyParams::default();
+        policy.set_slot(Slot::Walk, Some(wrong.clone()));
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut policy, &mut errors, None);
+        assert_eq!(*policy.slot(Slot::Walk), Some(wrong));
+        assert!(errors.get(Slot::Walk).is_none());
+    }
+
+    /// A skill for the other servos is not offered, and `robot.do` refuses it with the gate's
+    /// message; one that matches, or says nothing, is offered. Nothing leaves the config.
+    #[test]
+    fn a_skill_for_the_other_servos_is_refused_when_started() {
+        use params::ServoFamily::Xl330;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill = |name: &str, path| params::SkillDef {
+            name: name.into(),
+            path: Some(path),
+            duration: 1.0,
+            ..Default::default()
+        };
+        let mut params = Params::default();
+        params.policy.skills = vec![
+            skill(
+                "wave",
+                policy_with_claim(dir.path(), "wave", Some("hd1910")),
+            ),
+            skill("bow", policy_with_claim(dir.path(), "bow", Some("xl330"))),
+            skill("nod", policy_with_claim(dir.path(), "nod", None)),
+        ];
+        let mut errors = SlotErrors::default();
+        apply_servo_gate(&mut params.policy, &mut errors, Some(Xl330));
+        assert_eq!(params.policy.skills.len(), 3, "nothing is deleted");
+        assert!(errors.0.is_empty(), "a skill is not a slot");
+
+        let s = RobotState::new(
+            &params,
+            std::path::Path::new("/test/robotd.toml"),
+            false,
+            false,
+        );
+        s.policies
+            .store(Arc::new(PolicyNames::of(&params.policy.resolved())));
+        s.homed.store(true, Ordering::Relaxed);
+        let intents = Arc::new(Intents::new());
+        intents.set_enabled(true);
+        let ask = |name: &str| -> proto::IntentResult {
+            dispatch(
+                &s,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotDo(proto::DoParams { skill: name.into() }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        let refused = ask("wave");
+        assert!(!refused.accepted);
+        let why = refused.reason.unwrap();
+        assert!(why.contains("hd1910") && why.contains("xl330"), "{why}");
+        assert_eq!(intents.take_skills().skills, 0, "a refusal must not queue");
+        assert!(ask("bow").accepted);
+        assert!(ask("nod").accepted);
     }
 
     /// **Only overrides are dropped.** An official path that will not load is a broken release,

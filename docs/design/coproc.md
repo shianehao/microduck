@@ -286,7 +286,8 @@ long ago it arrived, and `torque_read_agrees` whether it agrees with the torque 
 reports (a mask with any joint on reads as on). All three are absent while the firmware sends none —
 unknown, not off. They are not in `concerns` and do not reach `healthy`, but `robot.enable` judges
 them at the one moment that matters (§7): a fresh mask that says a present joint holds no torque
-while the latch says the robot is torqued refuses the start of walking. `robotctl health` prints `torque read back: on 0x1000 (agrees, 0.3 s ago)`, says
+while the latch says the robot is torqued refuses the start of walking, and the same condition on
+two fresh `slow`s in a row stops a walk in progress. `robotctl health` prints `torque read back: on 0x1000 (agrees, 0.3 s ago)`, says
 `DISAGREES` when it does not, and a `ctl` line with the bus' read-back members. The snapshot's age
 is told to the second under a minute (`just now` only for the first two).
 
@@ -1451,6 +1452,14 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   (`TORQUE_READ_MAX_AGE_MS`; older is unknown) and says a present joint holds no torque while the
   latch says the robot is torqued; the reason names the joints and says to run `robotctl health`,
   check the servo supply and `robot.init` again. Absent, stale or latch-unknown read-backs never
-  refuse, and neither does a robot already walking: a disagreement that starts mid-walk is only
-  logged and does not stop the robot. Whether it should is an open question for the owner. Not yet
-  run against a real servo.
+  refuse. **A disagreement that starts mid-walk stops the walk.** While the policy drives the legs,
+  the control loop judges the same condition on every new `slow` read-back (`torque_read_seq`, one
+  per frame), and two fresh frames in a row that disagree clear `enabled` as `robot.enable off`
+  does: the gait stops and the robot holds or stands as on any disable. Torque is left on (a robot
+  with one servo out falls harder limp), and an ERROR names the joints and the mask. There is no
+  new field: `robot.health` shows `torque_read_agrees: false`, and nothing resumes by itself, so
+  walking restarts only on a new `robot.enable`, which the refusal above keeps refused until the
+  read-back agrees. A frame without a read-back, an agreeing one, a stale one, a limp latch and a
+  Dynamixel bus never count; and nothing counts while a sit, rest or power-off is under way, whose
+  control writes (torque, gain) also forget every read-back until each joint is read again (§6.5).
+  Not yet run against a real servo.
