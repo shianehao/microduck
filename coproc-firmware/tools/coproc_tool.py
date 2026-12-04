@@ -2176,17 +2176,16 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.mode == "step":
-        return run_step(args)
-    if args.mode == "bench":
-        return run_bench(args)
-    if args.mode == "stats":
-        return run_stats(args)
-    if args.mode == "watch":
-        return run_watch(args)
-    if args.mode == "ages":
-        return run_ages(args)
-    if args.mode == "stress":
-        return run_stress(args)
+        return run_step(args)  # handles Ctrl-C itself: torque off first, then exit 130
+    quiet = {"bench": run_bench, "stats": run_stats, "watch": run_watch, "ages": run_ages,
+             "stress": run_stress}
+    if args.mode in quiet:
+        # Listen-only or torque-untouched: Ctrl-C is the normal way to stop them, and ends quietly.
+        try:
+            return quiet[args.mode](args)
+        except KeyboardInterrupt:
+            print(f"{args.mode}: interrupted", file=sys.stderr)
+            return 130
 
     if args.mode == "fake":
         run_fake(args)
