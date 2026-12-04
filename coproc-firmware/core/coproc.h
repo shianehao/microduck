@@ -48,7 +48,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.20";
+  const char* firmware = "microduck-coproc/0.21";
   // The longest a `stats` request waits for the slack after a frame (coproc.md §6.1) before it is
   // answered anyway: frames come every period, or at the latest every period plus the backstop,
   // so this is reached only when none is being emitted at all.

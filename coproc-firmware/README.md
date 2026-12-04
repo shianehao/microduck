@@ -743,8 +743,8 @@ no refusal. `bench --seconds 30`, three runs, each on a freshly booted board:
 | 3 | 1848 | 7235 | 2918 | 1144 | 1145 | 9272 | 0 |
 
 The ring's peak is one `stress` burst (~1900 bytes), about a quarter of 8 KB. **The peaks and
-maxima in `link` count from boot**, so a `bench` run right after `check` includes the checker's
-traffic: that is where 0.5's single-run 2107, and probably 0.4's 3264 and 0.3's 3899, came from.
+maxima in `link` count from boot** (as do `imu`'s: [after `check`](#reading-the-imus-counters-after-check)),
+so a `bench` run right after `check` includes the checker's traffic: that is where 0.5's single-run 2107, and probably 0.4's 3264 and 0.3's 3899, came from.
 To compare builds, reboot (re-upload, or unplug the board's own USB) before each `bench`. The
 per-phase maxima vary two- to three-fold between runs, so one run says little about them.
 
@@ -766,6 +766,8 @@ interrupts during a pass), and that is the next thing to find.
 python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20            # idle host
 python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20 --stream   # robotd's cmd traffic
 ```
+
+Over a run the `bus` line shows its counters (`cycles`, `timeouts`, `ctl_reads`, …) as differences and everything else as it stands at the end: masks (`present`, `stale`, `ctl_known`, `torque_read`, `ctl_mismatch`), read-backs (`kp_read`, `kd_read`, `limit_read`) and maxima, which are since boot.
 
 Three `cpu` lines follow the other counters. Against the pty (`coproc_pty`, 5 s, streaming):
 
@@ -1565,7 +1567,8 @@ build is read-only.
    formatting), `|servo - imu|` p50 still 0.8 ms (the fake servos: edge to release, unchanged).
    From `stats`: `out_overflow` 0, `imu.missed` 0 over the run, the drdy report `paced`; the `cpu`
    busy figure is 18.2 % against 0.19's 29.9 % (the `tick` stage's work 3.8 % against 16.4 %).
-   Read `imu`'s since-boot maxima after a fresh boot: `check`'s own traffic raises them (below).
+   Read `imu`'s since-boot maxima after a fresh boot: `check`'s own traffic raises them (up to `missed` 1,
+   `drdy_mismatch` 2 and `read_max_us` in the ms: [below](#reading-the-imus-counters-after-check)).
 2. **The diagnostic build**, the same board:
    ```sh
    coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-diag --define COPROC_DIAG_FRAME_STAGES=1
@@ -1627,6 +1630,47 @@ Noted, not fixed:
   `xfer_max_us` 1342, `missed` 1, `drdy_mismatch` 2 (`loop_max_us` 8071); after a fresh boot with no
   `check`, 30 s of `stats` read 52, 696, 0, 0 (2121), busy 17.8 %. `check`'s traffic costs the IMU a
   sample or two; which of its steps was not looked into.
+
+### The TWIM's deadline counts from its start (0.21)
+
+[`coproc.md`](../docs/design/coproc.md) §6.6 owns the mechanism. Until 0.20 `TwimPort::begin` stamped
+the transfer's start *before* the start task, so an interrupt landing between the two (a USB receive
+of ~70 µs, or a burst of them) was spent from the deadline of a read that had not begun; a healthy
+read could then be judged timed out (`twim_timeouts`, a failed read, the STOP path). From 0.21 the
+stamp is taken after the start task, and the STOP's after the STOP task. Host-tested
+(`twim_interrupt_before_the_start_task_does_not_time_a_healthy_read_out`). On the board, the check is
+that `twim_timeouts` stays 0 through `check`.
+
+### Reading the IMU's counters after `check`
+
+`imu`'s `read_max_us`, `missed` and `drdy_mismatch` count from boot, like `link`'s maxima ([Receive
+headroom](#receive-headroom-04-and-05)), and `check` moves them on the board: its over-long line is
+4 KB in one write, whose USB receive interrupts hold the loop for milliseconds. On 0.20 that was
+`read_max_us` 1691, `missed` 1, `drdy_mismatch` 2 after one `check`, from ~52 / 0 / 0 at boot.
+That is the interrupts, not the IMU or the TWIM; [`coproc.md`](../docs/design/coproc.md) §6.6
+("What `read_max_us` counts") owns the account. To see it, on a **bare board at 5 V over USB**
+(fake servos: `check`'s watchdog steps enable torque on nothing real), after a fresh boot (reset
+or replug):
+
+```sh
+P=/dev/ttyACM0
+python3 coproc-firmware/tools/coproc_tool.py stats --port $P                   # 1. boot
+python3 coproc-firmware/tools/coproc_tool.py check --port $P --skip-overlong   # 2.
+python3 coproc-firmware/tools/coproc_tool.py stats --port $P                   # 3.
+python3 coproc-firmware/tools/coproc_tool.py check --port $P                   # 4. with the 4 KB line
+python3 coproc-firmware/tools/coproc_tool.py stats --port $P                   # 5.
+```
+
+- **Should not move**, 1 → 3 → 5: `imu.restarts`, `i2c_errors`, `twim_errors` / `twim_timeouts` /
+  `twim_recoveries` (all 0), `state` `running`, `drdy` `paced`, `step_max_us` (the start-up's).
+- **1 → 3** (`check` without the burst): `read_max_us` still tens of µs, `missed` 0,
+  `drdy_mismatch` 0. If they move here, something other than the burst holds the loop: report all
+  three `stats`.
+- **3 → 5** (the burst): `read_max_us` may jump to ~1–2 ms, with `missed` +0–1 and `drdy_mismatch`
+  +0–2 (whether a read lands in the interrupts is luck), and `link.loop_max_us` or `gap_max_us`
+  likely in the ms too. Expected.
+- For any figure of the IMU's own cost, reboot first and do not run `check` (or run it with
+  `--skip-overlong`), as for `bench`.
 
 ### Trying it on a bare board (a plan for the bench)
 

@@ -14,9 +14,11 @@ bool TwimPort::begin(uint8_t addr, size_t txLen, uint8_t* dst, size_t rxLen) {
   // The address byte, then each byte; a read adds its repeated start's address byte.
   size_t bytes = 1 + txLen + (rxLen > 0 ? 1 + rxLen : 0);
   deadlineUs_ = static_cast<uint32_t>((2u * bytes * opt_.nsPerByte) / 1000u) + opt_.slackUs;
-  startUs_ = hw_.micros();
   phase_ = Phase::Running;
   hw_.start(addr, tx_, txLen, rx_, rxLen);
+  // After the start task, not before: an interrupt between the two (a USB receive) would otherwise
+  // be spent from the deadline before the transfer had begun (0.21).
+  startUs_ = hw_.micros();
   return true;
 }
 
@@ -58,7 +60,7 @@ I2cPort::Xfer TwimPort::poll(uint32_t& endUs) {
     failed_ = true;
     hw_.stop();
     phase_ = Phase::Stopping;
-    stopUs_ = now;
+    stopUs_ = hw_.micros();  // after the STOP task, as the start's is
     return Xfer::Pending;
   }
   if (phase_ == Phase::Stopping && now - stopUs_ > opt_.stopWaitUs) {
