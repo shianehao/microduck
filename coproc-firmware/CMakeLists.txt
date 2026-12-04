@@ -26,6 +26,7 @@ target_compile_options(coproc_core PRIVATE ${COPROC_FLAGS})
 set(COPROC_TEST_SOURCES
   test/main.cpp
   test/test_protocol.cpp
+  test/test_session.cpp
   test/test_watchdog.cpp
   test/test_framing.cpp
   test/test_cmd_scan.cpp

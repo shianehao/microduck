@@ -5,8 +5,10 @@
 #   e.g.  ci_check_pty.sh build/coproc-firmware/coproc_pty --bmi270 --twim
 #
 # Starts PTY_BINARY in the background, reads the pty path it prints on its first line (giving up
-# after 10 s), runs `coproc_tool.py check --port <that path>`, and always stops the simulator,
-# whatever the check did. Exits with the checker's status. README, "Without the board".
+# after 10 s), runs `coproc_tool.py check --port <that path>` twice — a read-only session, which
+# checks the refusals, then a `--write` one, which checks torque coming back (coproc.md §3.1.1) —
+# and always stops the simulator, whatever the checks did. Exits non-zero if either failed.
+# README, "Without the board".
 
 set -euo pipefail
 
@@ -51,9 +53,11 @@ if [[ -z "$port" ]]; then
     exit 1
 fi
 
-echo "== $(basename "$pty_bin") $* on $port"
 status=0
+echo "== $(basename "$pty_bin") $* on $port, read-only session"
 python3 "$script_dir/coproc_tool.py" check --port "$port" || status=$?
+echo "== $(basename "$pty_bin") $* on $port, writable session (--write)"
+python3 "$script_dir/coproc_tool.py" check --port "$port" --write || status=$?
 if ((status != 0)); then
     echo "-- simulator stderr (tail)" >&2
     tail -n 20 "$work/err" >&2 || true

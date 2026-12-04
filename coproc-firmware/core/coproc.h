@@ -48,7 +48,7 @@ struct Config {
   float jointMin[NUM_JOINTS];
   float jointMax[NUM_JOINTS];
   // Sent in the hello result, which the host ignores beyond `protocol`: for a person reading a log.
-  const char* firmware = "microduck-coproc/0.21";
+  const char* firmware = "microduck-coproc/0.22";
   // The longest a `stats` request waits for the slack after a frame (coproc.md §6.1) before it is
   // answered anyway: frames come every period, or at the latest every period plus the backstop,
   // so this is reached only when none is being emitted at all.
@@ -145,6 +145,10 @@ class Coproc {
   uint32_t holdMs() const { return holdMs_; }
   uint32_t limpMs() const { return limpMs_; }
   uint32_t hostProtocol() const { return hostProtocol_; }
+  // The session the last good hello opened (coproc.md §3.1.1): the joints it reads and writes,
+  // and whether it may write. The build's own until a hello sets one.
+  uint16_t sessionPresent() const { return sessionPresent_; }
+  bool sessionWritable() const { return sessionWrite_; }
   uint64_t seq() const { return seq_; }
   const float* holdPose() const { return holdPose_; }
   const Counters& counters() const { return counters_; }
@@ -230,6 +234,8 @@ class Coproc {
   uint32_t lastCmdMs_ = 0;
   Watchdog wd_ = Watchdog::Ok;
   uint32_t hostProtocol_ = 0;
+  uint16_t sessionPresent_ = 0;
+  bool sessionWrite_ = false;
 
   bool haveApplied_ = false;
   uint64_t applied_ = 0;

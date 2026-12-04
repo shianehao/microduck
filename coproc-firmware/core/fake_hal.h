@@ -27,12 +27,26 @@ class FakeClock : public Clock {
 
 // Servos that are where they were told, instantly, while torque is on; that stay put while it is
 // off. Records what it was asked so tests can check the core's bus traffic.
+//
+// The session (coproc.md §3.1.1, firmware 0.22) as a real driver keeps it: a joint outside
+// `sessionPresent` reads 0 and is never moved, and a read-only session refuses goals, torque on,
+// gain and the torque limit, counted in `refused`. The build's bounds are `buildMask` and
+// `buildWrite`, all fifteen joints and writable unless a test says otherwise.
 class FakeBus : public Bus {
  public:
   FakeBus() {
     for (size_t i = 0; i < NUM_JOINTS; ++i) {
       temps_c[i] = 30.0f;
     }
+  }
+
+  uint16_t buildPresent() const override { return buildMask; }
+  bool buildWritable() const override { return buildWrite; }
+  void setSession(uint16_t present, bool write) override {
+    ++sessions;
+    sessionPresent = present;
+    sessionWrite = write;
+    sessionSet = true;
   }
 
   BusStatus readJoints(JointSample& out) override {
@@ -43,6 +57,9 @@ class FakeBus : public Bus {
     memset(out.velocities, 0, sizeof out.velocities);
     out.hasCurrents = measuresLoad;
     for (size_t i = 0; i < NUM_JOINTS; ++i) out.currents_ma[i] = torqueOn ? 40.0f : 0.0f;
+    for (size_t i = 0; i < NUM_JOINTS; ++i) {
+      if (!inSession(i)) out.positions[i] = out.currents_ma[i] = 0.0f;
+    }
     // Made up as it is read: its age is its synthesis time, `sampleAgeUs` (0) ago.
     out.hasAge = true;
     out.ageUs = sampleAgeUs;
@@ -58,18 +75,21 @@ class FakeBus : public Bus {
     // What the servos hold, as a real bus reads it back (0.18): here, what was last set.
     out.hasTorqueRead = reportsTorqueRead;
     out.torqueRead = torqueReadMask >= 0 ? static_cast<uint16_t>(torqueReadMask)
-                     : torqueOn          ? static_cast<uint16_t>((1u << NUM_JOINTS) - 1)
+                     : torqueOn          ? session()
                                          : 0;
     return BusStatus::Ok;
   }
 
   BusStatus writeGoals(const float goals[NUM_JOINTS]) override {
     note(false);
+    if (refuse()) return BusStatus::Error;
     ++goalWrites;
     if (failWrites) return BusStatus::Error;
-    memcpy(lastGoals, goals, sizeof lastGoals);
+    for (size_t i = 0; i < NUM_JOINTS; ++i) {
+      if (inSession(i)) lastGoals[i] = goals[i];
+    }
     if (torqueOn) {
-      memcpy(positions, goals, sizeof positions);
+      memcpy(positions, lastGoals, sizeof positions);
     } else {
       // Allowed only as the step just before torque on; `contractBreaches` says if it was not.
       goalsWhileOff = true;
@@ -79,6 +99,7 @@ class FakeBus : public Bus {
 
   BusStatus setGain(uint16_t value) override {
     note(false);
+    if (refuse()) return BusStatus::Error;
     ++gainWrites;
     if (failWrites) return BusStatus::Error;
     kp = value;
@@ -87,6 +108,7 @@ class FakeBus : public Bus {
 
   BusStatus setTorque(bool on) override {
     note(on);
+    if (on && refuse()) return BusStatus::Error;
     ++torqueWrites;
     if (failWrites) return BusStatus::Error;
     if (on && !torqueOn) memcpy(positions, lastGoals, sizeof positions);
@@ -96,6 +118,7 @@ class FakeBus : public Bus {
 
   BusStatus setPwmLimit(uint16_t value) override {
     note(false);
+    if (refuse()) return BusStatus::Error;
     ++pwmWrites;
     if (failWrites) return BusStatus::Error;
     pwm = value;
@@ -119,8 +142,9 @@ class FakeBus : public Bus {
     out = BusStats();
     out.driver = "fake";
     out.cycles = reads;
+    out.refused = refused;
     out.hasPresent = true;
-    out.present = static_cast<uint16_t>((1u << NUM_JOINTS) - 1);
+    out.present = session();
     return true;
   }
 
@@ -147,8 +171,25 @@ class FakeBus : public Bus {
   int lastReboot = -1;
   uint32_t reads = 0, goalWrites = 0, gainWrites = 0, torqueWrites = 0, pwmWrites = 0,
            reboots = 0;
+  // The build's bounds, and the session the core last set (the build's until it sets one).
+  uint16_t buildMask = static_cast<uint16_t>((1u << NUM_JOINTS) - 1);
+  bool buildWrite = true;
+  bool sessionSet = false;
+  uint16_t sessionPresent = 0;
+  bool sessionWrite = false;
+  uint32_t sessions = 0;  // setSession calls
+  uint32_t refused = 0;   // writes refused by a read-only session
+
+  uint16_t session() const { return sessionSet ? sessionPresent : buildMask; }
+  bool writable() const { return sessionSet ? sessionWrite : buildWrite; }
+  bool inSession(size_t i) const { return (session() >> i) & 1u; }
 
  private:
+  bool refuse() {
+    if (writable()) return false;
+    ++refused;
+    return true;
+  }
   void note(bool torqueOnNext) {
     if (goalsWhileOff && !torqueOnNext) ++breaches;
     goalsWhileOff = false;

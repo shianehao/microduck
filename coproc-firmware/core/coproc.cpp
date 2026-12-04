@@ -69,6 +69,10 @@ Coproc::Coproc(Bus& bus, Imu& imu, Clock& clock, Link& link, const Config& confi
       arena_(arenaBuf_, sizeof arenaBuf_) {
   drdyHook_.core = this;
   imu_.setDrdyListener(&drdyHook_);
+  // Before any hello, the build's own session: what every firmware before 0.22 drove, so a board
+  // that restarts under a host that kept the port (and sends no new hello) is driven as before.
+  sessionPresent_ = bus_.buildPresent();
+  sessionWrite_ = bus_.buildWritable();
 }
 
 void Coproc::begin() {
@@ -295,6 +299,65 @@ bool Coproc::handleHello(uint64_t id, JsonObjectConst params) {
     sendError(id, INVALID_PARAMS, "watchdog_limp_ms must exceed watchdog_hold_ms");
     return false;
   }
+
+  // The session (protocol 6, coproc.md §3.1.1): `present` may narrow the joints the build drives,
+  // never widen them; absent, it is the build's. A session writes only when its hello says
+  // `"write":true`, and never on a build compiled read-only. Absent or false is read-only — so a
+  // host from before protocol 6, which never says it, reads and streams and cannot move a joint.
+  const uint16_t build = bus_.buildPresent();
+  uint16_t newPresent = build;
+  JsonVariantConst presentv = params["present"];
+  if (!presentv.isNull()) {
+    if (!presentv.is<uint32_t>()) {
+      sendError(id, INVALID_PARAMS, "present must be a bit mask of joints (an integer)");
+      return false;
+    }
+    uint32_t want = presentv.as<uint32_t>();
+    if ((want & ~static_cast<uint32_t>(build)) != 0) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "present 0x%04lx names joints this build does not drive (0x%04x)",
+               static_cast<unsigned long>(want), static_cast<unsigned>(build));
+      sendError(id, INVALID_PARAMS, msg);
+      return false;
+    }
+    newPresent = static_cast<uint16_t>(want);
+  }
+  bool newWrite = false;
+  JsonVariantConst writev = params["write"];
+  if (!writev.isNull()) {
+    if (!writev.is<bool>()) {
+      sendError(id, INVALID_PARAMS, "write must be a bool");
+      return false;
+    }
+    newWrite = writev.as<bool>();
+    if (newWrite && !bus_.buildWritable()) {
+      sendError(id, INVALID_PARAMS,
+                "write refused: this build is read-only (COPROC_FEETECH_READ_ONLY=1); flash a "
+                "writable build");
+      return false;
+    }
+  }
+
+  // A hello that changes the session first turns torque off on every joint the session before it
+  // drove, so no servo is left holding torque that this session cannot reach (a joint dropped
+  // from `present` is not even limped by the watchdog any more) or cannot command (a read-only
+  // session). One that repeats it — a robotd restarting — leaves torque as it is, as every hello
+  // did before 0.22. If the torque off cannot be queued, nothing changes and the hello says so.
+  if (newPresent != sessionPresent_ || newWrite != sessionWrite_) {
+    if (bus_.setTorque(false) != BusStatus::Ok) {
+      sendError(id, BUS_ERROR, "could not turn torque off to change the session; nothing changed");
+      return false;
+    }
+    torque_ = Torque::Off;
+    // The new session's joints get their gain and limit from its next cmd, not from a cache of
+    // what the last one sent to other joints.
+    haveKp_ = false;
+    havePwm_ = false;
+    if (mode_ == Mode::Following) mode_ = Mode::Holding;
+    bus_.setSession(newPresent, newWrite);
+    sessionPresent_ = newPresent;
+    sessionWrite_ = newWrite;
+  }
   holdMs_ = newHold;
   limpMs_ = newLimp;
   // A different protocol is served, not refused (§3.2.1): named fields fail on their own.
@@ -500,7 +563,12 @@ void Coproc::applyCmd(uint64_t id, const CmdParams& p) {
   // An answer only when something needs saying (§3.1.2): the cmd is still applied as far as it
   // went, and the next one, carrying the whole state, retries the rest.
   if (busFailed) {
-    sendError(id, BUS_ERROR, "bus error applying cmd");
+    // In a read-only session a refused write is the expected failure: say so, so a host that
+    // forgot `"write":true` (one from before protocol 6) reads why it cannot move a joint.
+    sendError(id, BUS_ERROR,
+              sessionWrite_ ? "bus error applying cmd"
+                            : "read-only session: goals, torque on, gain and torque limit are "
+                              "refused (hello without \"write\":true, or a read-only build)");
   } else if (clamped) {
     char msg[64];
     snprintf(msg, sizeof msg, "targets[%u] outside the joint's limits; clamped",
@@ -813,6 +881,9 @@ void Coproc::writeCounters(JsonText& t, bool full) {
     // Since 0.16: the joints the driver reads, so the host need not guess an absent one from a
     // 0.0 reading.
     if (bs.hasPresent) t.u32("present", bs.present);
+    // Since 0.22: whether this session may write (coproc.md §3.1.1) — the hello's `write`, and
+    // false on a read-only build whatever was asked.
+    t.boolean("writable", sessionWrite_);
     // Since 0.11, a real driver's diagnosis of lost answers (coproc.md §6.5); the fake has none.
     if (bs.diag) {
       t.u32("bad_echo", bs.badEcho);

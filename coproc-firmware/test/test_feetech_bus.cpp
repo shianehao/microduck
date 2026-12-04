@@ -1028,3 +1028,167 @@ TEST(feetech_under_the_core_slow_carries_torque_as_read_back) {
   CHECK_EQ(bus["torque_read"].as<int>(), 1 << 12);
   CHECK_EQ(bus["ctl_mismatch"].as<int>(), 0);
 }
+
+// --- The session (protocol 6, firmware 0.22, coproc.md §3.1.1) ----------------------------------
+
+namespace {
+
+// The servo IDs a sync write or sync read names (FF FF FE LEN INSTR ADDR DL, then the IDs).
+std::vector<uint8_t> idsIn(const std::vector<uint8_t>& p) {
+  std::vector<uint8_t> ids;
+  if (p.size() < 8 || (p[4] != ft::SYNC_WRITE && p[4] != ft::SYNC_READ)) return ids;
+  size_t step = p[4] == ft::SYNC_WRITE ? 1u + p[6] : 1u;
+  for (size_t k = 7; k + step <= p.size() - 1; k += step) ids.push_back(p[k]);
+  return ids;
+}
+
+std::string sessionHello(uint64_t id, const char* extra) {
+  return "{\"id\":" + std::to_string(id) +
+         ",\"method\":\"hello\",\"params\":{\"protocol\":6," + extra + "}}";
+}
+
+}  // namespace
+
+// One writable build serves one joint's bench step: the hello narrows `present` to joint 12 and
+// asks to write. Every packet the board sends from then on — reads, read-backs, gain, limit, goals,
+// torque — names servo 12 and no other, and the others keep their torque off and their goals.
+TEST(feetech_session_a_joint_outside_it_is_never_written) {
+  CoreRig r;  // a writable build of all fifteen
+  r.advance(50);
+  uint16_t goals[NUM_JOINTS];
+  for (size_t j = 0; j < NUM_JOINTS; ++j) goals[j] = r.line.servos[j].goal();
+  r.send(sessionHello(1, "\"present\":4096,\"write\":true"));
+  r.advance(30);
+  size_t from = r.line.packets.size();
+  r.link.lines.clear();
+  for (int i = 2; i < 60; ++i) {
+    r.send(cmdWith(static_cast<uint64_t>(i), 0.1f, "true", "120", "300"));
+    r.advance(20);
+  }
+  CHECK(r.answers().empty());
+  CHECK(r.line.byId(12)->torque());
+  CHECK_EQ(r.line.byId(12)->goal(), ft::radToSteps(0.1f, 1, 0));
+  for (size_t j = 0; j < NUM_JOINTS; ++j) {
+    const sim::Servo& s = r.line.servos[j];
+    if (s.id == 12) continue;
+    CHECK(!s.torque());
+    CHECK_EQ(s.goal(), goals[j]);
+    CHECK_EQ(int(s.mem[ft::REG_KP]), 32);  // the EPROM's, never written
+  }
+  size_t writes = 0;
+  for (size_t i = from; i < r.line.packets.size(); ++i) {
+    const auto& p = r.line.packets[i];
+    if (p[4] == ft::SYNC_WRITE) ++writes;
+    for (uint8_t id : idsIn(p)) CHECK_EQ(int(id), 12);
+  }
+  CHECK(writes >= 4);  // gain, limit, goals, torque
+  // And the answers report the session.
+  r.send("{\"id\":100,\"method\":\"stats\"}");
+  r.advance(20);
+  auto a = r.answers();
+  CHECK(!a.empty());
+  if (a.empty()) return;
+  auto bus = a.back()["result"]["bus"];
+  CHECK_EQ(bus["present"].as<int>(), 1 << 12);
+  CHECK_EQ(bus["writable"].as<bool>(), true);
+  CHECK_EQ(rig::str(bus["driver"]), std::string("feetech"));
+  CHECK_EQ(bus["ctl_known"].as<int>() & ~(1 << 12), 0);
+}
+
+// Narrowing a session whose joints hold torque turns torque off on all of them first — one sync
+// write naming every joint of the session before — so none is left stiff out of every later
+// write's reach, the watchdog's limp included.
+TEST(feetech_session_narrowing_turns_the_old_joints_off_first) {
+  CoreRig r;
+  r.advance(50);
+  r.send(sessionHello(1, "\"write\":true"));
+  r.send(cmdWith(2, 0.1f, "true"));
+  r.advance(30);
+  for (const sim::Servo& s : r.line.servos) CHECK(s.torque());
+  size_t from = r.line.packets.size();
+  r.send(sessionHello(3, "\"present\":4096,\"write\":true"));
+  r.advance(30);
+  for (const sim::Servo& s : r.line.servos) CHECK(!s.torque());
+  bool sawOff = false;
+  for (size_t i = from; i < r.line.packets.size(); ++i) {
+    const auto& p = r.line.packets[i];
+    if (p[4] == ft::SYNC_WRITE && p[5] == ft::REG_TORQUE_ENABLE) {
+      CHECK(!sawOff);
+      sawOff = true;
+      CHECK_EQ(idsIn(p).size(), size_t(NUM_JOINTS));
+      CHECK_EQ(int(p[8]), 0);
+    } else {
+      for (uint8_t id : idsIn(p)) CHECK_EQ(int(id), 12);
+    }
+  }
+  CHECK(sawOff);
+  // The watchdog's limp reaches the one joint left; the other fourteen are off already.
+  r.send(cmdWith(4, 0.1f, "true"));
+  r.advance(30);
+  CHECK(r.line.byId(12)->torque());
+  r.advance(2100);
+  CHECK(!r.line.byId(12)->torque());
+}
+
+// On a writable build a hello without `"write":true` is the read-only build's session: nothing
+// that moves a joint leaves the board, `refused` counts what was asked, the answer says why.
+TEST(feetech_session_without_write_sends_nothing_that_moves) {
+  CoreRig r;
+  r.advance(50);
+  r.send(sessionHello(1, "\"joints\":15"));
+  r.advance(10);
+  size_t from = r.line.packets.size();
+  r.link.lines.clear();
+  r.send(cmdWith(2, 0.2f, "true", "120", "300"));
+  r.advance(30);
+  r.send(cmdWith(3, 0.2f, "false", "null"));
+  r.advance(30);
+  for (size_t i = from; i < r.line.packets.size(); ++i) {
+    const auto& p = r.line.packets[i];
+    bool read = p[4] == ft::SYNC_READ;
+    bool torqueOff = p[4] == ft::SYNC_WRITE && p[5] == ft::REG_TORQUE_ENABLE && p[8] == 0;
+    CHECK(read || torqueOff);
+  }
+  for (const sim::Servo& s : r.line.servos) CHECK(!s.torque());
+  auto a = r.answers();
+  CHECK_EQ(a.size(), size_t(1));
+  if (!a.empty()) CHECK_EQ(a[0]["error"]["code"].as<int>(), 1);
+  coproc::BusStats s;
+  r.bus->stats(s);
+  CHECK(s.refused >= 3);
+  CHECK_EQ(s.present, uint16_t(0x7FFF));
+}
+
+// A build compiled read-only: `"write":true` is refused at hello, and the driver itself refuses a
+// session asking to write even if one were set — the build is the hard guard.
+TEST(feetech_session_a_read_only_build_cannot_be_opened_for_writes) {
+  coproc::FeetechOptions o;
+  o.readOnly = true;
+  o.present = JOINT_12 | JOINT_13;
+  o.name = "feetech read-only";
+  {
+    BusRig r(o);
+    CHECK(!r.bus->buildWritable());
+    CHECK_EQ(r.bus->buildPresent(), uint16_t(JOINT_12 | JOINT_13));
+    r.bus->setSession(0x7FFF, true);
+    float g[NUM_JOINTS] = {};
+    CHECK(r.bus->writeGoals(g) == BusStatus::Error);
+    CHECK(r.bus->setTorque(true) == BusStatus::Error);
+    coproc::BusStats s;
+    r.bus->stats(s);
+    CHECK_EQ(s.present, uint16_t(JOINT_12 | JOINT_13));  // never wider than the build
+  }
+  CoreRig r(o);
+  r.advance(30);
+  r.link.lines.clear();
+  r.send(sessionHello(1, "\"write\":true"));
+  r.send(sessionHello(2, "\"present\":4096"));
+  auto a = r.answers();
+  CHECK_EQ(a.size(), size_t(2));
+  if (a.size() != 2) return;
+  CHECK_EQ(a[0]["error"]["code"].as<int>(), -32602);
+  CHECK(a[1]["error"].isNull());
+  CHECK_EQ(rig::str(a[1]["result"]["bus"]["driver"]), std::string("feetech read-only"));
+  CHECK_EQ(a[1]["result"]["bus"]["present"].as<int>(), 1 << 12);
+  CHECK_EQ(a[1]["result"]["bus"]["writable"].as<bool>(), false);
+}

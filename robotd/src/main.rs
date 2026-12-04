@@ -11793,10 +11793,12 @@ mod tests {
             let mut hello = String::new();
             heard.read_line(&mut hello).unwrap();
             let mut mcu = mcu;
-            mcu.write_all(
-                br#"{"id":1,"result":{"protocol":5,"firmware":"microduck-coproc/0.8 usbfix","link":{"garbled":0,"rx_size_fixed":12},"imu":{"driver":"bmi270","state":"running","ready":true}}}"#,
-            )
-            .unwrap();
+            // A co-processor that matches the host, whatever protocol the host speaks now.
+            let answer = format!(
+                r#"{{"id":1,"result":{{"protocol":{},"firmware":"microduck-coproc/0.8 usbfix","link":{{"garbled":0,"rx_size_fixed":12}},"imu":{{"driver":"bmi270","state":"running","ready":true}}}}}}"#,
+                duck_control::coproc::PROTOCOL
+            );
+            mcu.write_all(answer.as_bytes()).unwrap();
             mcu.write_all(b"\n").unwrap();
             let zeros = serde_json::to_string(&[0.0; NUM_JOINTS]).unwrap();
             for seq in 1..=20 {
@@ -11826,7 +11828,7 @@ mod tests {
         assert!(health.connected);
         assert_eq!(health.links, 1);
         assert_eq!(health.host_protocol, Some(duck_control::coproc::PROTOCOL));
-        assert_eq!(health.protocol, Some(5));
+        assert_eq!(health.protocol, Some(duck_control::coproc::PROTOCOL));
         assert_eq!(
             health.firmware.as_deref(),
             Some("microduck-coproc/0.8 usbfix")

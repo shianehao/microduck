@@ -83,8 +83,9 @@ TEST(after_limp_torque_stays_off_until_a_cmd_says_true) {
   CHECK_EQ(r->core.watchdog(), Watchdog::Limp);
   CHECK(r->core.torqueLatchedOff());
 
-  // A new host: hello, then cmds with torque null and then false.
-  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":2}}");
+  // A new host: hello (one that drives, so it asks to write), then cmds with torque null and
+  // then false.
+  r->send("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":6,\"write\":true}}");
   r->send(cmd(2, {}, "120", "null"));
   CHECK_EQ(r->core.watchdog(), Watchdog::Ok);
   CHECK(!r->bus.torqueOn);

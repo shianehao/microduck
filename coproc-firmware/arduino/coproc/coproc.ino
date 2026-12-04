@@ -82,12 +82,16 @@
 // with `tools/cross_compile.sh --define COPROC_BUS_FEETECH=1` (arduino-cli
 // `--build-property compiler.cpp.extra_flags=-DCOPROC_BUS_FEETECH=1`).
 //
-// With the driver, three more switches, all defaulting to the safe side:
-//   COPROC_FEETECH_READ_ONLY 1   reads only: goals, torque on, gain and torque limit are refused
-//                                without a byte sent. 0 only once a bench step that may move a
-//                                joint has been approved.
+// With the driver, three more switches, all defaulting to the safe side. The first two are the
+// build's bounds; since 0.22 each host's `hello` opens a session within them (coproc.md §3.1.1):
+// `present` narrows the joints, and only `"write":true` lets that session write — so one writable
+// build, flashed once, serves every joint's bench step (README "Bringing up one servo", 5).
+//   COPROC_FEETECH_READ_ONLY 1   reads only, whatever a hello asks: goals, torque on, gain and
+//                                torque limit are refused without a byte sent. The hard guard for
+//                                a first contact with a new servo; 0 for a build that may move one.
 //   COPROC_FEETECH_PRESENT       a bit per joint (JOINT_IDS order) that is on the bus; 0x7FFF is all
 //                                fifteen. A bench with one servo on joint 3 (ID 23) sets 0x0008.
+//                                A hello's `present` may only name joints of this mask.
 //   COPROC_FEETECH_ECHO 0        1 when the line hands back what the board sends (TX and RX joined
 //                                by a resistor; an adapter that does not gate its receiver).
 //
@@ -262,7 +266,7 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.21 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.22 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
 // which 0.7 marked "bmi270" while it was the switch); "nodrdy" the BMI270 not paced by its
@@ -303,7 +307,7 @@ extern "C" {
 #define COPROC_DIAG_NAME ""
 #endif
 #define COPROC_FIRMWARE                                                                      \
-  "microduck-coproc/0.21 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME \
+  "microduck-coproc/0.22 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME \
       COPROC_DIAG_NAME
 
 namespace {

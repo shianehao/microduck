@@ -51,8 +51,9 @@ namespace coproc {
 
 // The wire version (`coproc::PROTOCOL` on the host). 2 added `torque` to `state`; 3 added
 // `age_us` (coproc.md §3.3.1, §4); 4 added the `stats` request and `bus.present` (§3.1, §3.2.1);
-// 5 added `slow.torque_read`, torque as the servos hold it (§3.3.1, firmware 0.18).
-constexpr uint32_t PROTOCOL = 5;
+// 5 added `slow.torque_read`, torque as the servos hold it (§3.3.1, firmware 0.18); 6 added the
+// session, hello's `present` and `write` and `bus.writable` (§3.1.1, firmware 0.22).
+constexpr uint32_t PROTOCOL = 6;
 
 // Joints in `duck_ipc_proto::JOINT_NAMES` order; every array on the wire has this many.
 constexpr size_t NUM_JOINTS = 15;
