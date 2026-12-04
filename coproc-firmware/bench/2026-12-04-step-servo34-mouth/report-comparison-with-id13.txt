@@ -1,0 +1,19 @@
+Servo 34 (mouth, joint 9), which was ID 13 (right_knee, joint 13) until 2026-12-04: the same
+physical servo, next to its earlier recordings.
+
+step_analysis.py refused to pool the old and new recordings into one fit (the tool was not changed):
+
+  step_analysis.py: error: recordings are of different servos (joint, servo_id): 13 / 13, 9 / 34
+
+so the fits are set side by side:
+  as ID 34:            report-pooled-mouth.txt (this folder; angle A + B)
+  as ID 13, re-test:   ../2026-12-04-step-servo13-retest/report-pooled-retest.txt
+  as ID 13, rewired:   ../2026-12-04-step-servo13-rewired/report-pooled-rewired.txt
+  as ID 13, both:      ../2026-12-04-step-servo13-rewired/report-pooled-retest-and-rewired.txt
+
+| fit              | steps | s Feetech / Luwu | static friction F / L, mN.m | P2 moved (median) | P2 steady error, steps | P2 settle, s (median) |
+|------------------|-------|------------------|-----------------------------|-------------------|------------------------|-----------------------|
+| ID 13, re-test   | 40    | 0.86 / 0.68      | 3.01 / 2.24                 | .76-.93 (.875)    | 2.3-8                  | .39-.80 (.70)         |
+| ID 13, rewired   | 40    | 0.84 / 0.66      | 2.61 / 1.94                 | .77-.94 (.87)     | 2-7                    | .41-.82 (.69)         |
+| ID 13, both      | 80    | 0.85 / 0.67      | 2.81 / 2.09                 | .76-.94 (.87)     | 2-8                    | .39-.82 (.69)         |
+| ID 34            | 40    | 0.90 / 0.71      | 3.58 / 2.70                 | .61-.90 (.76)     | 4-11                   | .29-.57 (.42)         |

@@ -946,7 +946,8 @@ showed](#step-5-seen-on-the-bench-2026-12-04-83-v-battery-no-current-limit), [an
 angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-battery-no-current-limit),
 [and on three more servos](#step-5-on-servos-11-13-and-14-the-spread-between-servos-2026-12-04-83-v-battery-no-current-limit),
 [and on servo 13 again](#step-5-on-servo-13-again-on-firmware-022-2026-12-04-83-v-battery-no-current-limit),
-[and once more after rewiring](#step-5-on-servo-13-after-rewiring-2026-12-04-83-v-battery-no-current-limit)).
+[and once more after rewiring](#step-5-on-servo-13-after-rewiring-2026-12-04-83-v-battery-no-current-limit),
+[and as ID 34](#step-5-on-the-same-servo-as-id-34-mouth-2026-12-04-83-v-battery-no-current-limit)).
 
 1. **The servo, before the board** (done; tested on servo-debug at 5 V). One HD-1910 already commissioned (its ID set, zeroed with
    0x0B, as the replica does with FD or `servo-web`): note its ID and which joint that is in
@@ -1550,6 +1551,53 @@ beside](bench/2026-12-04-step-servo13-rewired/report-comparison-11-12-14.txt) (1
   B 2.51 / 1.83), but repeats of one servo have differed by more than that (ID 14: 0.97–1.57), so
   it is not put down to the wiring.
 - **ID 13 is still the outlier in friction**, 2–3.8× the other three (Feetech's set).
+
+### Step 5 on the same servo as ID 34 (mouth), 2026-12-04, 8.3 V battery, no current limit
+
+**On the 2S Li battery with no current limit again** (8.1–8.2 V). The owner renumbered the servo
+that was ID 13 (`right_knee`) to **ID 34 (`mouth`, joint 9)** with FD, and re-offset ID 11 (it now
+reads 0.0000 rad). Same board; one new 0.22 writable build, `COPROC_FEETECH_PRESENT=0x5A00` (joints
+9, 11, 12, 14; the same 139520 bytes of flash and 74512 of RAM). `step --joint 9 --kp 50 170 100
+200 142` twice (20:55 and 20:59), the arm unloaded, the owner typing `torque on` each time and
+turning it 0.43 rad by hand between the two. Only gear noise. Files in
+[`bench/2026-12-04-step-servo34-mouth/`](bench/2026-12-04-step-servo34-mouth/).
+
+**Around the runs** ([`read-only-around.txt`](bench/2026-12-04-step-servo34-mouth/read-only-around.txt)). Before re-flashing, on the
+0x7800 build, nothing answered as 13 while 11, 12 and 14 did (and the board sent no `state` frame,
+one present joint never having answered); that no other servo was already 34 rests on the owner's FD
+work. After flashing: every read answered over 20 s, `check` without `--write` passed, 39 checks
+([`check-ro.txt`](bench/2026-12-04-step-servo34-mouth/check-ro.txt)), and 9, 11, 12 and 14, read one per session, each held
+32 / 40 / 1000, torque off. No timeouts or bad frames through the runs, no `watchdog` `hold`, no
+`hw` bits, 33–34 °C. After the runs 34's RAM still held `kp_read` 5, `kd_read` 0, `limit_read` 339;
+after the owner cycled the servo power (3589 timeouts over the cycle, none growing afterwards) all
+four read 32 / 40 / 1000, torque off.
+
+**One line run twice.** The angle A line was run again after it had finished; `step` refused before
+connecting (the folder held a recording), and nothing was overwritten.
+
+**Against its recordings as ID 13.** `step_analysis.py` refuses to pool across the change
+(`recordings are of different servos (joint, servo_id): 13 / 13, 9 / 34`), so the fits are
+[set side by side](bench/2026-12-04-step-servo34-mouth/report-comparison-with-id13.txt); [ID 34, A + B](bench/2026-12-04-step-servo34-mouth/report-pooled-mouth.txt).
+
+| | ID 13 re-test | ID 13 rewired | **ID 34** |
+|---|---|---|---|
+| steps fitted | 40 | 40 | 40 |
+| best: Feetech kp/128; next best | 1.32× | 1.34× | 1.28× |
+| free scale `s`, Feetech / Luwu | 0.86 / 0.68 | 0.84 / 0.66 | 0.90 / 0.71 |
+| static friction, mN·m, F / L | 3.01 / 2.24 | 2.61 / 1.94 | **3.58 / 2.70** (A 3.41 / 2.62, B 3.69 / 2.79) |
+| P 2: moved (median) | .76–.93 (.875) | .77–.94 (.87) | .61–.90 (.76) |
+| P 2: steady error, steps | 2.3–8 | 2–7 | 4–11 |
+| P 2: settle, s (median) | .39–.80 (.70) | .41–.82 (.69) | .29–.57 (.42) |
+
+- **Friction is back up**, about 37 % over the rewired runs half an hour
+  earlier, and the P 2 moves fall shorter with it (the settle time is shorter beside a larger
+  standing error). It is 2.8–5.3× that of 11, 12 and 14. Still under the 5.15 / 4.09 of its first
+  sitting.
+- **`s` reads 0.03–0.06 higher**; the single recordings (0.89, 0.91 Feetech) sit just above the four
+  before (0.82–0.87).
+- **Why is not shown.** The ID is a register; between the sittings the servo was also handled, written
+  to with FD, and possibly carries its arm differently. Friction of this one servo has now read 5.15,
+  3.01, 2.61 and 3.58 over four sittings of one day.
 
 ### What happened on the bench (2026-12-02)
 
