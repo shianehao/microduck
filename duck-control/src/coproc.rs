@@ -116,8 +116,11 @@ use crate::model::NUM_JOINTS;
 /// method-not-found, which the host reads as "keep the connect-time counters", and omits `present`.
 /// 5 added `slow.torque_read` (firmware 0.18): torque as the servos hold it, read back from them
 /// rather than what the board last sent; a firmware on 4 omits it, which reads as unknown, and a
-/// host on 4 ignores it.
-pub const PROTOCOL: u32 = 5;
+/// host on 4 ignores it. 6 added the session (firmware 0.22, coproc.md §3.1.1): `hello`'s `write`,
+/// which this host sends `true` because it drives the robot, and `present`, which it leaves out so
+/// the session is every joint the build drives. A firmware on 5 ignores both; a firmware on 6 serves
+/// a host on 5, which sends no `write`, read-only — so installing firmware 0.22 needs this `robotd`.
+pub const PROTOCOL: u32 = 6;
 
 /// The longest line the reader keeps waiting for its newline. The firmware's longest is 3.5 KB
 /// (`MAX_OUT_LINE` in `coproc-firmware/core/coproc_config.h`); past four times that, what is
@@ -955,11 +958,15 @@ impl CoprocIo {
         self.last_cmd = None;
         self.first_state_by = Some(Instant::now() + FIRST_STATE_WAIT);
         self.next_stats = Some(Instant::now() + self.first_stats());
+        // `write`: this host drives the robot, so its session writes (protocol 6, coproc.md
+        // §3.1.1); without it the board serves the link read-only. No `present`: every joint the
+        // build drives.
         let hello = json!({
             "protocol": PROTOCOL,
             "joints": NUM_JOINTS,
             "watchdog_hold_ms": WATCHDOG_HOLD.as_millis() as u64,
             "watchdog_limp_ms": WATCHDOG_LIMP.as_millis() as u64,
+            "write": true,
         });
         if let Err(error) = self.request("hello", hello) {
             tracing::warn!(%error, "co-processor hello not sent");
@@ -1481,6 +1488,13 @@ fn take(line: &str, shared: &Shared) {
                     firmware = report.firmware.as_deref().unwrap_or("unnamed"),
                     "co-processor firmware"
                 );
+                // Protocol 6: a session that cannot write refuses every goal, gain and torque on.
+                // Logged once here, so the refusals that follow have a reason in the journal.
+                if result.pointer("/bus/writable") == Some(&Value::Bool(false)) {
+                    tracing::warn!(
+                        "co-processor session is read-only: it will refuse goals, gain and torque on"
+                    );
+                }
                 let mut latest = shared
                     .latest
                     .lock()
@@ -1800,6 +1814,20 @@ mod tests {
         assert_eq!(hello["params"]["joints"], NUM_JOINTS);
         assert_eq!(hello["params"]["watchdog_hold_ms"], 100);
         assert_eq!(hello["params"]["watchdog_limp_ms"], 2000);
+    }
+
+    /// Protocol 6 (coproc.md §3.1.1): a session writes only when its `hello` asks, so `robotd`,
+    /// which drives the robot, asks — and names no `present`, so the session is every joint the
+    /// build drives.
+    #[test]
+    fn the_hello_asks_to_write_on_protocol_6() {
+        assert_eq!(PROTOCOL, 6);
+        let (_io, _mcu, mut heard) = pair();
+        let hello = next_line(&mut heard);
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(hello["params"]["protocol"], 6);
+        assert_eq!(hello["params"]["write"], true);
+        assert!(hello["params"].get("present").is_none());
     }
 
     #[test]
