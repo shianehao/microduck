@@ -1719,23 +1719,32 @@ def run_step(args) -> int:
 
     def readback(want_p, targets, torque, phase, timeout=3.0):
         """Hold while the board reads the servo back until Kp, Kd 0 and the torque limit are what
-        was sent."""
+        was sent. cmds keep flowing while the `stats` answer comes (protocol 5 has `stats`): with
+        torque on, a wait without them is a watchdog hold, and a lost answer would be a limp."""
         end = time.monotonic() + timeout
         seen = None
         while time.monotonic() < end:
             stream(0.4, targets, torque, phase=phase)
-            b = (counters_result(h, quiet=True) or {}).get("bus") or {}
+            rid, _ = h.request("stats", {})
+            a = None
+            t_answer = time.monotonic() + 1.0
+            while a is None and time.monotonic() < t_answer:
+                stream(0.02, targets, torque, phase=phase)
+                a = h.answer(rid, timeout=0)
+            b = ((a or {}).get("result") or {}).get("bus") or {}
             seen = {k: b.get(k) for k in ("kp_read", "kd_read", "limit_read", "ctl_mismatch")}
             if (b.get("kp_read") == want_p and b.get("kd_read") == 0
                     and b.get("limit_read") == limit and not b.get("ctl_mismatch")):
                 return b
         raise StepAbort(f"the servo does not hold P {want_p}, D 0, limit {limit}: read back {seen}")
 
-    def torque_read(timeout):
-        """Wait for a `slow` that says what the servo holds; its bit for the joint, or None."""
-        got = h.state_after(time.monotonic(), lambda s: "torque_read" in (s.get("slow") or {}),
-                            timeout=timeout)
-        return None if got is None else bool(got[1]["slow"]["torque_read"] >> j & 1)
+    def reads_torque_on(since):
+        """Whether any `slow` received after `since` reads the joint's torque on. Only `slow`
+        carries it, about once a second, so every frame since counts, not only the newest."""
+        with h.cv:
+            return any(t > since and isinstance(s, dict)
+                       and (s.get("slow") or {}).get("torque_read", 0) >> j & 1
+                       for t, s in h.states)
 
     result_code = 0
     abort_reason = None
@@ -1752,14 +1761,14 @@ def run_step(args) -> int:
         state["torque_on"] = True
         state["on_since"] = time.monotonic()
         print(f"step: torque on at {hold_at:+.4f} rad", flush=True)
-        stream(0.2, pose, True, phase="torque on")
-        on = None
+        # Holding, cmds every 20 ms and every frame checked, until a `slow` received since torque
+        # on reads it on. One that left before the cmd landed still says off: that is not an
+        # answer, only the deadline is.
         t_end = time.monotonic() + 2.5
-        while on is not True and time.monotonic() < t_end:
-            stream(0.2, pose, True, phase="torque on")
-            on = torque_read(0.3)
-        if on is not True:
-            raise StepAbort("the servo does not read torque on")
+        while not reads_torque_on(state["on_since"]):
+            if time.monotonic() >= t_end:
+                raise StepAbort("the servo does not read torque on")
+            stream(0.1, pose, True, phase="torque on")
         q = check(h.latest(), "hold")
         if abs(q - hold_at) > args.still:
             raise StepAbort(f"moved {q - hold_at:+.4f} rad when torque came on")
