@@ -68,14 +68,20 @@ jobs:
       # runs as normal — it only fetches what the cache lacks, so a package updated since the
       # cache was saved is downloaded rather than missed. The cache is never rewritten once saved;
       # bump the key's `-vN` when the runner image moves and the mirror traffic creeps back.
+      #
+      # Every apt step in this file has `timeout-minutes: 10` and `Acquire::Retries=3`. On
+      # 2026-12-04 the `coverage` job on `main` sat in `apt-get` for over an hour (02:03 to 03:08
+      # UTC) on a hung mirror and was cancelled without running anything. A hung mirror should
+      # fail in minutes, so that a re-run is the fix; the retries absorb a transient blip first.
       - uses: actions/cache@v4
         with:
           path: ~/apt-archives
           key: apt-debs-${{ runner.os }}-${{ runner.arch }}-ubuntu-26.04-v1
-      - run: |
+      - timeout-minutes: 10
+        run: |
           mkdir -p ~/apt-archives/partial
-          sudo apt-get update
-          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
           sudo chown -R "$USER" ~/apt-archives
 
       - run: cargo fmt --all --check
@@ -291,10 +297,11 @@ jobs:
         with:
           path: ~/apt-archives
           key: apt-debs-${{ runner.os }}-${{ runner.arch }}-ubuntu-26.04-v1
-      - run: |
+      - timeout-minutes: 10
+        run: |
           mkdir -p ~/apt-archives/partial
-          sudo apt-get update
-          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
           sudo chown -R "$USER" ~/apt-archives
 
       # `xtask` is excluded because it is build tooling that never ships. It is exercised
@@ -424,10 +431,13 @@ jobs:
 
       # `step`'s analysis uses numpy. About three minutes, run from the tools directory as the README
       # does.
+      - name: Install numpy
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 python3-numpy
       - name: Step-analysis tests
         run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-numpy
           cd coproc-firmware/tools
           python3 -m unittest
 
