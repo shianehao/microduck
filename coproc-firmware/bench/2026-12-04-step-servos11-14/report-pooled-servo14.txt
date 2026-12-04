@@ -1,0 +1,115 @@
+step response, POOLED from 4 recordings: joint 14 (servo 14), supply 8.20 V (slow.volts; each step is simulated at its own recording's)
+  [1] coproc-firmware/bench/2026-12-04-step-servos11-14/servo14-angleA/run.json: started 2026-12-04 16:42:34, firmware microduck-coproc/0.21 usbfix feetech, kp 50, 100, 142, 170, 200, supply 8.20 V, 20 of 20 steps used
+  [2] coproc-firmware/bench/2026-12-04-step-servos11-14/servo14-angleB/run.json: started 2026-12-04 16:45:20, firmware microduck-coproc/0.21 usbfix feetech, kp 50, 100, 142, 170, 200, supply 8.20 V, 20 of 20 steps used
+  [3] coproc-firmware/bench/2026-12-04-step-servos11-14/servo14-angleB2/run.json: started 2026-12-04 16:47:06, firmware microduck-coproc/0.21 usbfix feetech, kp 50, 100, 142, 170, 200, supply 8.20 V, 20 of 20 steps used
+  [4] coproc-firmware/bench/2026-12-04-step-servos11-14/servo14-angleB3/run.json: started 2026-12-04 16:48:25, firmware microduck-coproc/0.21 usbfix feetech, kp 50, 100, 142, 170, 200, supply 8.20 V, 20 of 20 steps used
+  each recording keeps its own timeline; only the fits see the steps together
+
+  rec   kp   P   amp     moved  ss_err  steps   dead   rise   settle  overshoot  peak_v
+  [1]   50   2 +0.050   0.88  0.0061   4.0  0.032s  0.559s  0.651s   0.00    0.21
+  [1]   50   2 -0.050   0.93 -0.0031  -2.0  0.037s  0.518s  0.636s   0.04   -0.15
+  [1]   50   2 -0.050   0.86 -0.0077  -5.0  0.022s  0.549s  0.743s   0.00   -0.15
+  [1]   50   2 +0.050   0.92  0.0034   2.2  0.027s  0.569s  0.616s   0.01    0.15
+  [1]  170   6 +0.050   0.94  0.0031   2.0  0.021s  0.173s  0.274s   0.00    0.44
+  [1]  170   6 -0.050   0.97 -0.0015  -1.0  0.015s  0.162s  0.249s   0.03   -0.39
+  [1]  170   6 -0.050   0.94 -0.0031  -2.0  0.021s  0.142s  0.224s   0.00   -0.47
+  [1]  170   6 +0.050   0.97  0.0015   1.0  0.016s  0.163s  0.261s   0.00    0.39
+  [1]  100   4 +0.050   0.94  0.0031   2.0  0.021s  0.304s  0.416s   0.00    0.31
+  [1]  100   4 -0.050   0.97 -0.0015  -1.0  0.025s  0.264s  0.381s   0.00   -0.30
+  [1]  100   4 -0.050   0.94 -0.0031  -2.0  0.021s  0.254s  0.355s   0.03   -0.34
+  [1]  100   4 +0.050   0.97  0.0015   1.0  0.026s  0.245s  0.402s   0.00    0.30
+  [1]  200   7 +0.050   0.94  0.0031   2.0  0.020s  0.132s  0.213s   0.00    0.51
+  [1]  200   7 -0.050   0.97 -0.0015  -1.0  0.015s  0.163s  0.188s   0.03   -0.44
+  [1]  200   7 -0.050   0.94 -0.0031  -2.0  0.021s  0.122s  0.183s   0.03   -0.48
+  [1]  200   7 +0.050   0.97  0.0015   1.0  0.016s  0.142s  0.219s   0.03    0.45
+  [1]  142   5 +0.050   0.94  0.0031   2.0  0.020s  0.224s  0.324s   0.00    0.40
+  [1]  142   5 -0.050   0.97 -0.0015  -1.0  0.025s  0.224s  0.249s   0.00   -0.36
+  [1]  142   5 -0.050   0.94 -0.0031  -2.0  0.021s  0.203s  0.336s   0.00   -0.39
+  [1]  142   5 +0.050   0.97  0.0015   1.0  0.026s  0.224s  0.301s   0.00    0.36
+  [2]   50   2 +0.050   0.89  0.0058   3.7  0.021s  0.458s  0.601s   0.03    0.15
+  [2]   50   2 -0.050   0.93 -0.0031  -2.0  0.037s  0.579s  0.677s   0.00   -0.18
+  [2]   50   2 -0.050   0.94 -0.0031  -2.0  0.032s  0.488s  0.662s   0.03   -0.21
+  [2]   50   2 +0.050   0.94  0.0031   2.0  0.027s  0.589s  0.678s   0.03    0.15
+  [2]  170   6 +0.050   0.97  0.0015   1.0  0.020s  0.173s  0.315s   0.00    0.47
+  [2]  170   6 -0.050   0.97 -0.0015  -1.0  0.025s  0.152s  0.289s   0.00   -0.45
+  [2]  170   6 -0.050   0.97 -0.0015  -1.0  0.021s  0.142s  0.213s   0.00   -0.47
+  [2]  170   6 +0.050   0.97  0.0015   1.0  0.016s  0.173s  0.249s   0.03    0.41
+  [2]  100   4 +0.050   0.97  0.0015   1.0  0.021s  0.254s  0.396s   0.03    0.31
+  [2]  100   4 -0.050   0.97 -0.0015  -1.0  0.026s  0.305s  0.442s   0.00   -0.30
+  [2]  100   4 -0.050   0.97 -0.0015  -1.0  0.021s  0.223s  0.356s   0.00   -0.30
+  [2]  100   4 +0.050   0.97  0.0015   1.0  0.026s  0.274s  0.382s   0.03    0.30
+  [2]  200   7 +0.050   0.97  0.0015   1.0  0.020s  0.132s  0.233s   0.00    0.53
+  [2]  200   7 -0.050   0.97 -0.0015  -1.0  0.015s  0.132s  0.279s   0.03   -0.50
+  [2]  200   7 -0.050   0.97 -0.0015  -1.0  0.021s  0.132s  0.203s   0.00   -0.49
+  [2]  200   7 +0.050   0.97  0.0015   1.0  0.016s  0.133s  0.219s   0.03    0.47
+  [2]  142   5 +0.050   0.97  0.0015   1.0  0.021s  0.183s  0.345s   0.03    0.40
+  [2]  142   5 -0.050   0.97 -0.0015  -1.0  0.025s  0.254s  0.360s   0.00   -0.38
+  [2]  142   5 -0.050   0.97 -0.0015  -1.0  0.021s  0.183s  0.264s   0.00   -0.39
+  [2]  142   5 +0.050   0.97  0.0015   1.0  0.026s  0.223s  0.311s   0.03    0.33
+  [3]   50   2 +0.050   0.90  0.0048   3.2  0.032s  0.508s  0.570s   0.01    0.18
+  [3]   50   2 -0.050   0.77 -0.0107  -7.0  0.038s  0.365s  0.474s   0.00   -0.15
+  [3]   50   2 -0.050   0.92 -0.0046  -3.0  0.033s  0.467s  0.551s   0.03   -0.21
+  [3]   50   2 +0.050   0.92  0.0036   2.4  0.027s  0.508s  0.596s   0.01    0.15
+  [3]  170   6 +0.050   0.97  0.0015   1.0  0.020s  0.173s  0.325s   0.00    0.48
+  [3]  170   6 -0.050   0.94 -0.0031  -2.0  0.015s  0.173s  0.249s   0.00   -0.45
+  [3]  170   6 -0.050   0.97 -0.0015  -1.0  0.021s  0.162s  0.224s   0.00   -0.45
+  [3]  170   6 +0.050   0.97  0.0015   1.0  0.016s  0.193s  0.261s   0.00    0.45
+  [3]  100   4 +0.050   0.97  0.0015   1.0  0.021s  0.244s  0.395s   0.00    0.31
+  [3]  100   4 -0.050   0.94 -0.0031  -2.0  0.026s  0.264s  0.300s   0.00   -0.30
+  [3]  100   4 -0.050   0.97 -0.0015  -1.0  0.020s  0.253s  0.315s   0.00   -0.31
+  [3]  100   4 +0.050   0.97  0.0015   1.0  0.026s  0.244s  0.331s   0.03    0.33
+  [3]  200   7 +0.050   0.97  0.0015   1.0  0.021s  0.122s  0.264s   0.00    0.53
+  [3]  200   7 -0.050   0.97 -0.0015  -1.0  0.015s  0.142s  0.188s   0.00   -0.50
+  [3]  200   7 -0.050   0.97 -0.0015  -1.0  0.021s  0.122s  0.203s   0.00   -0.55
+  [3]  200   7 +0.050   0.97  0.0015   1.0  0.016s  0.122s  0.250s   0.00    0.48
+  [3]  142   5 +0.050   0.97  0.0015   1.0  0.020s  0.193s  0.426s   0.00    0.40
+  [3]  142   5 -0.050   0.97 -0.0015  -1.0  0.025s  0.204s  0.320s   0.00   -0.39
+  [3]  142   5 -0.050   0.97 -0.0015  -1.0  0.020s  0.193s  0.274s   0.03   -0.43
+  [3]  142   5 +0.050   0.97  0.0015   1.0  0.026s  0.214s  0.301s   0.00    0.35
+  [4]   50   2 +0.050   0.93  0.0037   2.4  0.021s  0.478s  0.580s   0.01    0.21
+  [4]   50   2 -0.050   0.94 -0.0031  -2.0  0.027s  0.477s  0.596s   0.03   -0.15
+  [4]   50   2 -0.050   0.94 -0.0031  -2.0  0.032s  0.458s  0.591s   0.00   -0.21
+  [4]   50   2 +0.050   0.94  0.0031   2.0  0.027s  0.446s  0.596s   0.03    0.17
+  [4]  170   6 +0.050   0.97  0.0015   1.0  0.021s  0.162s  0.315s   0.00    0.44
+  [4]  170   6 -0.050   0.97 -0.0015  -1.0  0.015s  0.153s  0.229s   0.00   -0.39
+  [4]  170   6 -0.050   0.97 -0.0015  -1.0  0.021s  0.132s  0.204s   0.03   -0.47
+  [4]  170   6 +0.050   0.97  0.0015   1.0  0.026s  0.162s  0.250s   0.00    0.45
+  [4]  100   4 +0.050   0.97  0.0015   1.0  0.020s  0.264s  0.345s   0.03    0.30
+  [4]  100   4 -0.050   0.97 -0.0015  -1.0  0.025s  0.243s  0.381s   0.00   -0.30
+  [4]  100   4 -0.050   0.97 -0.0015  -1.0  0.021s  0.223s  0.305s   0.03   -0.31
+  [4]  100   4 +0.050   0.97  0.0015   1.0  0.026s  0.234s  0.331s   0.00    0.35
+  [4]  200   7 +0.050   0.97  0.0015   1.0  0.021s  0.131s  0.192s   0.00    0.52
+  [4]  200   7 -0.050   0.97 -0.0015  -1.0  0.015s  0.133s  0.188s   0.03   -0.45
+  [4]  200   7 -0.050   0.97 -0.0015  -1.0  0.021s  0.122s  0.173s   0.00   -0.53
+  [4]  200   7 +0.050   0.97  0.0015   1.0  0.016s  0.142s  0.209s   0.03    0.51
+  [4]  142   5 +0.050   0.94  0.0031   2.0  0.020s  0.162s  0.233s   0.00    0.44
+  [4]  142   5 -0.050   0.97 -0.0015  -1.0  0.025s  0.224s  0.350s   0.00   -0.39
+  [4]  142   5 -0.050   0.97 -0.0015  -1.0  0.021s  0.173s  0.254s   0.03   -0.39
+  [4]  142   5 +0.050   0.97  0.0015   1.0  0.026s  0.224s  0.311s   0.00    0.36
+  moved and steady error against the goal as sent (whole steps, 1.534 mrad); dead time to 2 steps from the start; peak speed a 45 ms least-squares slope, rad/s
+
+simple model (q'' = k1·P·e − b·q' − f·sign q' with stiction, b = kt²/(R·J) from a set; k1, f, delay fitted over the steps below the cap). g = k1·kt/(b·Vin):
+  luwu     k1   83.5/P  b  44.5  f   0.60  delay  0.4 ms  RMSE  1.46 mrad  →  g 0.1429 duty/(P·rad), s = 0.65; kp → P 0.0403 (XL330 kp/128) or 0.0201 (kp/256)
+  feetech  k1  109.4/P  b  59.1  f   0.71  delay  0.6 ms  RMSE  1.37 mrad  →  g 0.1279 duty/(P·rad), s = 0.78; kp → P 0.0450 (XL330 kp/128) or 0.0225 (kp/256)
+  the firmware writes P = kp · 0.0353
+
+BAM M6 as published, four combinations (delay on a 2.5 ms grid, 0–60 ms), RMSE over every step:
+  feetech kp/128     20.46 mrad   delay  0.0 ms  (at the search bound)
+  luwu kp/128        25.28 mrad   delay  0.0 ms  (at the search bound)
+  feetech kp/256     33.97 mrad   delay  0.0 ms  (at the search bound)
+  luwu kp/256        40.59 mrad   delay  0.0 ms  (at the search bound)
+  luwu: best continuous scale s = 2.77, RMSE 9.41 mrad
+  feetech: best continuous scale s = 2.57, RMSE 7.06 mrad (assumed, not Feetech's: friction_base, friction_viscous, load_friction_external_stribeck, load_friction_motor_quad, dtheta_stribeck, alpha)
+
+BAM M6 with the friction fitted (every friction term × phi) and the delay (0–60 ms):
+  feetech kp/128      1.83 mrad   phi 0.162   delay 11.6 ms  <- best
+  luwu kp/256         2.48 mrad   phi 0.001   delay  0.2 ms  (at the bound: phi, delay)
+  luwu kp/128         2.77 mrad   phi 0.129   delay 17.7 ms
+  feetech kp/256      4.06 mrad   phi 0.001   delay  0.0 ms  (at the bound: phi, delay)
+  luwu: free scale s = 0.65, phi 0.040, delay 0.0 ms, RMSE 1.46 mrad; per kp 50: 0.66, 100: 0.65, 142: 0.64, 170: 0.64, 200: 0.64  (at the bound: delay)
+        static friction 1.02 mN·m fitted against the set's 25.4 mN·m
+  feetech: free scale s = 0.79, phi 0.081, delay 0.8 ms, RMSE 1.37 mrad; per kp 50: 0.80, 100: 0.80, 142: 0.78, 170: 0.77, 200: 0.77
+           static friction 1.28 mN·m fitted against the set's 15.8 mN·m
+
+verdict: feetech parameters, gain mapping kp/128 (friction fitted; next best 1.35× its RMSE). As published the best is feetech kp/128 at 20.5 mrad; the sets' own friction dominates these steps.
+s ≈ 1: the written P gives the duty the kp/128 derivation intends; s ≈ 0.5: half of it, as kp/256 would. kt and g are not separable on a free horn, nor J (taken from the sets, which agree: 0.0018 kg·m²); currents are not used (unit unverified).

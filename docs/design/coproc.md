@@ -870,7 +870,7 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
 `feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
 per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
-core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, and driven in several step runs** (step 5,
+core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, and four driven in step runs** (step 5,
 2026-12-04, on a 2S battery at 8.3 V with no current limit). The sketch selects it with
 `COPROC_BUS_FEETECH=1`, off by default.
 
@@ -1101,7 +1101,7 @@ either set even with no friction and no delay, and the free gain scale is 0.90 o
 this horn is the **friction**: the servo shows 2–7 % of it, and with all of it the first analysis
 (25.4 mrad, scale pushed to its bound) measured the friction rather than the gain. Delay from the
 board applying a `cmd` to the servo moving: 6–11 ms. Not settled by it: whether the gain follows the
-supply, friction under load, and the spread between servos.
+supply and friction under load.
 A second run the same day at kp 142 / 170 (P 5 / 6, the README's step 5) kept the kp/128 verdict
 but gave a free scale of 0.79 (0.62), about 12 % under the first and not a trend in P: between
 two runs on one servo, the scale was not pinned closer than that. Three more recordings that
@@ -1109,6 +1109,9 @@ afternoon, in one sitting at two start angles (−0.57 / −0.12 rad, all five k
 0.89–0.92 (0.71–0.73) with no angle or time effect above about 0.03: the 0.79 run is the odd one,
 cause unknown, and all five kept recordings pooled give 0.90 (0.71). `s` falls slightly with P
 (0.93 at P 2, 0.85–0.86 at P 5 / 6, pooled).
+Three more servos (IDs 11, 13, 14, the README's step 5) give the same kp/128 verdict with free
+scales of 0.92 / 0.82 / 0.79 (0.72 / 0.66 / 0.65) against this one's 0.90 (0.71), and one of them,
+13, shows 4–8 times the others' friction on the free horn.
 
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
@@ -1121,7 +1124,7 @@ direction table; whether a missing servo in a sync read delays the ones after it
 board's own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit
 (step 5 stayed far below it); whether the gain follows the supply, and the servo's friction under
 load, which a free horn's small steps cannot show (above: the gain scale itself is answered, kp/128,
-on one servo).
+on four servos).
 
 ### 6.6 The BMI270 and the fusion
 
