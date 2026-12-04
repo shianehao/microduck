@@ -262,7 +262,7 @@ extern "C" {
 
 // The markers after the version name what a build has. "usbfix": the received-length fix of
 // coproc.md §6.2 (every build has it). The others name a switch set away from its default, so the
-// plain build reads "microduck-coproc/0.20 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
+// plain build reads "microduck-coproc/0.21 usbfix": "feetech" / "feetech-ro" the HD-1910 driver,
 // read-only or not (default: fake servos); "mbedrx" the Feetech bus received through mbed's serial
 // driver (default: the sketch's own DMA ring, 0.12); "fakeimu" the fake IMU (default: the BMI270,
 // which 0.7 marked "bmi270" while it was the switch); "nodrdy" the BMI270 not paced by its
@@ -303,7 +303,7 @@ extern "C" {
 #define COPROC_DIAG_NAME ""
 #endif
 #define COPROC_FIRMWARE                                                                      \
-  "microduck-coproc/0.20 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME \
+  "microduck-coproc/0.21 usbfix" COPROC_BUS_NAME COPROC_RX_NAME COPROC_IMU_NAME COPROC_I2C_NAME \
       COPROC_DIAG_NAME
 
 namespace {

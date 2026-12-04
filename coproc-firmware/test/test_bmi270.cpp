@@ -573,7 +573,7 @@ TEST(bmi270_hello_with_every_counter_at_its_widest_fits) {
   coproc::Config config;
   // Longer than any the sketch builds: " wire1" (COPROC_IMU_TWIM_DMA 0) comes without the TWIM's
   // counters, which this answer has too.
-  config.firmware = "microduck-coproc/0.20 usbfix feetech-ro mbedrx nodrdy wire1";
+  config.firmware = "microduck-coproc/0.21 usbfix feetech-ro mbedrx nodrdy wire1";
   coproc::Coproc core(bus, imu, clock, link, config);
   core.begin();
   coproc::LinkStats& ls = core.linkStats();

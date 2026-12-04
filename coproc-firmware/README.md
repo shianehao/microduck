@@ -1593,6 +1593,16 @@ build is read-only.
 4. **Record** the three runs with the date and firmware strings in coproc.md §6.6, beside 0.19's
    table above, and upload the plain build last.
 
+### The TWIM's deadline counts from its start (0.21)
+
+[`coproc.md`](../docs/design/coproc.md) §6.6 owns the mechanism. Until 0.20 `TwimPort::begin` stamped
+the transfer's start *before* the start task, so an interrupt landing between the two (a USB receive
+of ~70 µs, or a burst of them) was spent from the deadline of a read that had not begun; a healthy
+read could then be judged timed out (`twim_timeouts`, a failed read, the STOP path). From 0.21 the
+stamp is taken after the start task, and the STOP's after the STOP task. Host-tested
+(`twim_interrupt_before_the_start_task_does_not_time_a_healthy_read_out`). On the board, the check is
+that `twim_timeouts` stays 0 through `check`.
+
 ### Reading the IMU's counters after `check`
 
 `imu`'s `read_max_us`, `missed` and `drdy_mismatch` count from boot, like `link`'s maxima ([Receive

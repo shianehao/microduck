@@ -1216,6 +1216,10 @@ host-tested (`core/twim_port.h`, `test/test_twim.cpp`, on a simulated TWIM, `tes
 - **A transfer not stopped by its deadline** — its bytes' time twice over and 0.3 ms, ~1.5 ms for
   the data read; a slave stretching SCL, or holding SDA — is sent STOP and fails (`twim_timeouts`).
   The deadline is noticed by a later pass, not waited out.
+  The deadline counts from the transfer's start, stamped after the start task (0.21): an interrupt
+  between the stamp and the task would otherwise be spent from a healthy transfer's deadline.
+  `xfer_max_us` keeps its own stamp, taken before the driver starts the read, so it still includes
+  such an interrupt.
 - **A STOP that does not end it within 0.1 ms** means the bus is held: the peripheral is disabled,
   power-cycled, the bus cleared — SCL clocked up to nine times until SDA is released, then a stop
   condition — and enabled again (`twim_recoveries`). That ~0.1 ms is the only time a data read holds

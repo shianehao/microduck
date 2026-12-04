@@ -566,3 +566,55 @@ TEST(twim_interrupt_inside_a_read_is_charged_to_it_and_a_straddled_edge_costs_a_
   CHECK_EQ(interruptOnly.missed, uint32_t(0));
   CHECK_EQ(interruptOnly.drdyMismatch, uint32_t(0));
 }
+
+// The deadline counts from the transfer's start, stamped after the start task (0.21). An interrupt
+// landing between the stamp and the task — a USB receive of ~70 µs, or a burst of them — used to be
+// spent from a healthy transfer's deadline, and the read was judged timed out.
+TEST(twim_interrupt_before_the_start_task_does_not_time_a_healthy_read_out) {
+  struct LateStartTwim : sim::Twim {
+    explicit LateStartTwim(sim::Bmi270& c) : sim::Twim(c), chip(c) {}
+    void start(uint8_t addr, const uint8_t* tx, size_t txLen, uint8_t* rx, size_t rxLen) override {
+      if (stealUs > 0) chip.advance(stealUs);  // the interrupt, inside the start
+      stealUs = 0;
+      sim::Twim::start(addr, tx, txLen, rx, rxLen);
+    }
+    sim::Bmi270& chip;
+    uint64_t stealUs = 0;
+  };
+  sim::Bmi270 chip;
+  chip.gyroNoise = 0.0012;
+  chip.accNoise = 0.015;
+  LateStartTwim twim(chip);
+  coproc::TwimPort port(twim);
+  coproc::Bmi270Options o;
+  o.drdy = &chip.int1;
+  Bmi270 drv(port, o);
+  coproc::Bmi270Sample s;
+  for (int i = 0; i < 300000 && !drv.running(); ++i) {
+    chip.advance(50);
+    drv.poll(s);
+  }
+  CHECK(drv.running());
+  auto steady = [&](uint64_t us) {
+    for (uint64_t t = 0; t < us; t += 50) {
+      chip.advance(50);
+      drv.poll(s);
+    }
+  };
+  steady(200000);
+  ImuStats before;
+  drv.stats(before);
+  // 1.7 ms of interrupt before the next read's start task: more than the ~1.5 ms deadline less the
+  // read's own ~0.62 ms, which the old stamp (taken before it) counted against the read.
+  twim.stealUs = 1700;
+  steady(200000);
+  ImuStats after;
+  drv.stats(after);
+  CHECK_EQ(twim.stealUs, uint64_t(0));
+  CHECK_EQ(after.twimTimeouts, uint32_t(0));
+  CHECK_EQ(after.twimErrors, uint32_t(0));
+  CHECK_EQ(after.twimRecoveries, uint32_t(0));
+  CHECK_EQ(after.i2cErrors - before.i2cErrors, uint32_t(0));
+  CHECK_EQ(after.restarts, uint32_t(0));
+  CHECK(after.samples - before.samples >= 38);
+}
