@@ -81,10 +81,50 @@ class Model(unittest.TestCase):
             self.assertGreater(q, 0.02, ps.name)
             self.assertLess(q, 0.05 + 1e-3, ps.name)
 
+    def test_less_friction_lets_a_low_gain_step_move(self):
+        # What the bench showed on 2026-12-04: P 2 moved 94 % of 0.05 rad. A set with a twentieth of
+        # its friction does too; its static loss scales with it.
+        ps = sa.feetech_set()
+        low = ps.with_friction(0.05)
+        self.assertGreater(abs(self.step(low, 2, 0.05)), 0.04)
+        self.assertAlmostEqual(low.static_friction(), 0.05 * ps.static_friction())
+        self.assertEqual(low["kt"], ps["kt"])
+        self.assertEqual(ps.with_friction(1.0).data, ps.data)
+
     def test_torque_off_does_not_move(self):
         j = sa.Joint(sa.feetech_set())
         j.advance(0.2, 0.3, 11, 1.0, 7.4, False)
         self.assertEqual(j.q, 0.0)
+
+
+class Metrics(unittest.TestCase):
+    def test_peak_speed_is_not_doubled_by_two_step_jumps(self):
+        # The HD-1910's reading moves two steps at a time at these speeds: a 0.15 rad/s ramp read
+        # at 100 Hz is 0, 2, 2, 4, 4 … steps. Frame to frame that is 0.31 rad/s; a slope is 0.15.
+        t = np.arange(0.0, 0.4, 0.01)
+        two = 2 * sa.RAD_PER_STEP
+        q = np.floor(0.15 * t / two) * two
+        self.assertAlmostEqual(np.max(np.diff(q) / np.diff(t)), 0.307, delta=0.01)
+        # A slope over a window still sees a jump more or less at its ends: within 0.04 rad/s.
+        self.assertAlmostEqual(sa.peak_slope(t, q), 0.15, delta=0.04)
+        self.assertAlmostEqual(sa.peak_slope(t, -q), -0.15, delta=0.04)
+
+    def test_errors_are_against_the_goal_as_sent(self):
+        # ±0.05 rad from −0.383495 rad is ±32.6 steps; the firmware sends 33.
+        self.assertAlmostEqual(sa.sent_goal(-0.333495), -217 * sa.RAD_PER_STEP)
+        self.assertAlmostEqual(sa.sent_goal(-0.433495), -283 * sa.RAD_PER_STEP)
+        rec = sa.synthesize(sa.feetech_set(), 1.0, kps=(200,), amplitudes=(0.05,), noise=0.0)
+        run = sa.Run(rec)
+        m = sa.metrics(run, run.segments[0])
+        self.assertAlmostEqual(m["goal_sent"], 33 * sa.RAD_PER_STEP)
+        self.assertAlmostEqual(m["steady_steps"], m["steady_error"] / sa.RAD_PER_STEP)
+
+    def test_at_bound(self):
+        self.assertTrue(sa.at_bound(3.0, (0.2, 3.0)))
+        self.assertTrue(sa.at_bound(0.0, (0.0, 0.06)))
+        self.assertTrue(sa.at_bound(0.0003, (0.0, 0.06)))
+        self.assertFalse(sa.at_bound(0.01, (0.0, 0.06)))
+        self.assertFalse(sa.at_bound(1.0, sa.SCALE_BOUNDS))
 
 
 class Recovery(unittest.TestCase):
@@ -101,6 +141,11 @@ class Recovery(unittest.TestCase):
         self.assertGreater(nxt, 1.5 * best)
         text = sa.report(rec, result)
         self.assertIn(f"verdict: {want_set} parameters, gain mapping {want_mapping}", text)
+        # With the friction fitted too, the published friction is found again (phi about 1).
+        refit = result["refit_sets"][want_set]
+        self.assertAlmostEqual(refit["scale"], scale, delta=0.15 * scale)
+        self.assertGreater(refit["phi"], 0.5)
+        self.assertLess(refit["phi"], 2.0)
         return result
 
     def test_feetech_at_kp_128(self):
@@ -110,6 +155,28 @@ class Recovery(unittest.TestCase):
 
     def test_luwu_at_kp_256(self):
         self.check(sa.luwu_set(), 0.5, "luwu", "kp/256")
+
+    def test_a_servo_with_little_friction(self):
+        # The bench's case: a servo with a few percent of the set's friction. As published every
+        # hypothesis misses and the scale is pushed up; with the friction fitted the right mapping
+        # wins clearly, at its scale, linear in P, with the friction found.
+        ps = sa.feetech_set().with_friction(0.04)
+        rec = sa.synthesize(ps, 1.0, kps=(50, 100, 200), noise=0.0005, seed=5, delay=0.008)
+        result = sa.analyse(rec)
+        self.assertEqual((result["param_set"], result["mapping"]), ("feetech", "kp/128"),
+                         result["refit"])
+        best = result["refit"][result["refit_best"]]["rmse"]
+        self.assertGreater(result["combos"][result["best"]]["rmse"], 3 * best)
+        self.assertGreater(result["sets"]["feetech"]["best_scale"], 1.5)
+        refit = result["refit_sets"]["feetech"]
+        self.assertAlmostEqual(refit["scale"], 1.0, delta=0.1)
+        self.assertGreater(refit["phi"], 0.02)
+        self.assertLess(refit["phi"], 0.08)
+        self.assertAlmostEqual(refit["delay"], 0.008, delta=0.006)
+        for kp, s in result["per_kp"]["feetech"].items():
+            self.assertAlmostEqual(s, 1.0, delta=0.12, msg=kp)
+        self.assertGreater(result["refit"]["feetech kp/256"]["rmse"], 1.5 * best)
+        self.assertIn("the sets' own friction dominates", sa.report(rec, result))
 
     def test_metrics_of_a_clean_step(self):
         rec = sa.synthesize(sa.feetech_set(), 1.0, kps=(200,), noise=0.0)

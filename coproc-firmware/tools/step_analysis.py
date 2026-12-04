@@ -24,7 +24,12 @@ Method. Every step is simulated from the measured state at the moment the board 
 - the **BAM M6 model** (Rhoban/bam's `Model.compute_frictions` and `Simulator.step`, re-implemented
   below for one joint with no external load), with each parameter set at s = 1 and s = 0.5: four
   combinations, each with its delay fitted on a grid, compared by RMSE over every step; and each
-  set's continuous best `s`.
+  set's continuous best `s`. Then the same four with every friction term scaled by a fitted
+  factor `phi` (and the delay), which gives the verdict, each set's free `s`, and `s` per kp at
+  that friction (is the duty linear in P?). Why: on the first bench run (2026-12-04, a free horn,
+  0.05 rad steps) the published frictions held the simulated servo still at P 2 and short at
+  P 4–7 while the real one moved 94–98 %, so the as-published fits measured the friction, not the
+  gain: 25 mrad RMSE, delays at 0 and scales pushed to 3–4. With `phi` fitted, 1.4 mrad.
 
 What it cannot identify: kt and g separately (only their ratio, from the time constant), nor J (a
 free horn's inertia is the motor's reflected armature, which both sets put at 0.0018 kg·m² — used
@@ -115,6 +120,12 @@ FEETECH_M6_QUOTED = {
 FEETECH_ASSUMED = ("friction_base", "friction_viscous", "load_friction_external_stribeck",
                    "load_friction_motor_quad", "dtheta_stribeck", "alpha")
 
+# Every term of BAM M6's friction (model.py `compute_frictions`), for `ParamSet.with_friction`.
+FRICTION_KEYS = ("friction_base", "friction_stribeck", "friction_viscous", "load_friction_motor",
+                 "load_friction_external", "load_friction_motor_stribeck",
+                 "load_friction_external_stribeck", "load_friction_motor_quad",
+                 "load_friction_external_quad")
+
 STS3215_ERROR_GAIN = 0.166  # Rhoban/bam feetech/actuator.py STS3215Actuator
 HD1910_ERROR_GAIN = 0.163   # ftservo-bam HD1910Actuator: 1 / (4000 · 2π / 4096)
 MAX_PWM = 0.97
@@ -142,6 +153,22 @@ class ParamSet:
 
     def __getitem__(self, k):
         return float(self.data.get(k, 0.0))
+
+    def with_friction(self, phi: float) -> "ParamSet":
+        """The same set with every friction term multiplied by `phi`: one nuisance knob, for a
+        free horn on small steps, where the sets' frictions (identified on a loaded pendulum, or
+        borrowed) are not what the servo shows (`fit_friction`)."""
+        ps = ParamSet.__new__(ParamSet)
+        ps.__dict__.update(self.__dict__)
+        ps.data = dict(self.data)
+        for k in FRICTION_KEYS:
+            if k in ps.data:
+                ps.data[k] = float(ps.data[k]) * phi
+        return ps
+
+    def static_friction(self) -> float:
+        """The loss at rest with no torque applied, N·m: friction_base + friction_stribeck."""
+        return self["friction_base"] + self["friction_stribeck"]
 
     def stall_torque(self, vin=7.4) -> float:
         return self["kt"] * vin * self.max_pwm / self["R"]
@@ -351,6 +378,31 @@ def horizon(run: Run, segs: list) -> float:
 # Per-step metrics
 
 
+def sent_goal(rad: float) -> float:
+    """The goal the servo was given: the firmware rounds a goal to whole encoder steps
+    (`radToSteps`). With an integer zero (always) that is the nearest step in joint radians."""
+    return round(rad / RAD_PER_STEP) * RAD_PER_STEP
+
+
+# Peak speed is a least-squares slope over this window, not a difference of two frames: the
+# HD-1910's reading moves in jumps of two steps (3.07 mrad) at these speeds, so at 100 Hz a 0.15
+# rad/s ramp reads as 0, 0.31, 0, 0.31 rad/s frame to frame (the bench, 2026-12-04). The slope
+# still sees one jump more or less at its window's ends: ±0.04 rad/s at 0.15 rad/s.
+SLOPE_WINDOW = 0.045
+
+
+def peak_slope(t, q, width=SLOPE_WINDOW) -> float:
+    best = 0.0
+    for i in range(t.size):
+        m = (t >= t[i]) & (t <= t[i] + width)
+        if np.count_nonzero(m) < 3:
+            continue
+        slope = float(np.polyfit(t[m], q[m], 1)[0])
+        if abs(slope) > abs(best):
+            best = slope
+    return best
+
+
 def metrics(run: Run, seg: dict) -> dict:
     t, q, v = run.window(seg)
     out = {"kp": seg["kp"], "p": seg["p"], "amplitude": seg["target"] - seg["from"]}
@@ -358,18 +410,24 @@ def metrics(run: Run, seg: dict) -> dict:
         out["note"] = "too few frames"
         return out
     q0 = float(np.interp(0.0, t, q)) if t[0] <= 0.0 else float(q[0])
-    target = float(seg["target"])
+    # Errors are against the goal as sent, in whole steps: ±0.05 rad from −0.3835 is ±32.6 steps
+    # and was sent as ±33, so against the unrounded target a servo that stopped one step short
+    # of its goal would read as 1.2 % shorter or longer than it was.
+    target = sent_goal(float(seg["target"]))
+    out["goal_sent"] = target
     span = target - q0
     out["start_error"] = seg["from"] - q0
     tail = q[t >= t[-1] - 0.2 * (t[-1] - t[0])]
     final = float(np.mean(tail))
     out["final"] = final
     out["steady_error"] = target - final
+    out["steady_steps"] = (target - final) / RAD_PER_STEP
     moved = final - q0
     out["moved_fraction"] = moved / span if span else float("nan")
     step = 2 * RAD_PER_STEP
-    # Dead time: until the reading leaves its start by more than two encoder steps.
-    away = np.nonzero(np.abs(q - q0) > step)[0]
+    # Dead time: until the reading is two encoder steps from its start (1.5 steps, so a first
+    # two-step jump counts whatever its float rounding). It includes the time to cover them.
+    away = np.nonzero(np.abs(q - q0) > 0.75 * step)[0]
     out["dead_time"] = float(t[away[0]]) if away.size else None
     if abs(moved) > 3 * step:
         frac = (q - q0) / moved
@@ -384,9 +442,7 @@ def metrics(run: Run, seg: dict) -> dict:
         outside = np.nonzero(np.abs(q - final) > band)[0]
         out["settling_time"] = float(t[outside[-1] + 1]) if outside.size and outside[-1] + 1 < t.size \
             else (0.0 if not outside.size else None)
-        dv = np.diff(q) / np.maximum(np.diff(t), 1e-4)
-        k = int(np.argmax(np.abs(dv))) if dv.size else 0
-        out["peak_velocity"] = float(dv[k]) if dv.size else 0.0
+        out["peak_velocity"] = peak_slope(t, q)
         out["peak_velocity_reg"] = float(v[np.argmax(np.abs(v))]) if v.size else 0.0
         # Initial slope: the rate over the first 30 ms after the reading starts to move.
         if out["dead_time"] is not None:
@@ -440,7 +496,19 @@ def rmse(x) -> float:
     return float(np.sqrt(np.mean(x ** 2))) if x.size else float("nan")
 
 
-DELAYS = np.arange(0.0, 0.0301, 0.0025)
+DELAYS = np.arange(0.0, 0.0601, 0.0025)
+SCALE_BOUNDS = (0.05, 20.0)
+PHI_BOUNDS = (1e-3, 3.0)
+DELAY_BOUNDS = (0.0, 0.06)
+
+
+def at_bound(value, bounds, rel=0.01) -> bool:
+    """Within `rel` of the searched span of either end (in log for a positive range)."""
+    lo, hi = bounds
+    if lo > 0:
+        value, lo, hi = math.log(max(value, 1e-300)), math.log(lo), math.log(hi)
+    tol = rel * (hi - lo)
+    return value <= lo + tol or value >= hi - tol
 
 
 def fit_bam(run, segs, ps: ParamSet, scale: float):
@@ -455,8 +523,10 @@ def fit_bam(run, segs, ps: ParamSet, scale: float):
     return best
 
 
-def fit_scale(run, segs, ps: ParamSet, delay: float):
-    """The continuous best gain scale for a set, at its best delay: golden section on log s."""
+def fit_scale(run, segs, ps: ParamSet, delay: float, iters=28):
+    """The continuous best gain scale for a set, at a given delay: golden section on log s over
+    SCALE_BOUNDS (the first version searched 0.2–3 and ended at 3 on the bench run: the sets'
+    friction, not the gain, was what it was compensating — `fit_friction`)."""
     arr = seg_arrays(run, segs)
     h = horizon(run, segs)
 
@@ -464,11 +534,11 @@ def fit_scale(run, segs, ps: ParamSet, delay: float):
         times, sim = simulate(ps, arr, math.exp(log_s), delay, h)
         return rmse(residuals(run, segs, times, sim))
 
-    a, b = math.log(0.2), math.log(3.0)
+    a, b = math.log(SCALE_BOUNDS[0]), math.log(SCALE_BOUNDS[1])
     g = (math.sqrt(5) - 1) / 2
     c, d = b - g * (b - a), a + g * (b - a)
     fc, fd = cost(c), cost(d)
-    for _ in range(28):
+    for _ in range(iters):
         if fc < fd:
             b, d, fd = d, c, fc
             c = b - g * (b - a)
@@ -479,6 +549,49 @@ def fit_scale(run, segs, ps: ParamSet, delay: float):
             fd = cost(d)
     s = math.exp((a + b) / 2)
     return s, cost(math.log(s))
+
+
+def fit_friction(run, segs, ps: ParamSet, scale: float | None = None, start=None, iters=40):
+    """A set with its friction multiplied by a fitted `phi`, the delay fitted, and the gain scale
+    fitted too when `scale` is None. A free horn on 0.05 rad steps barely loads the gearbox, so
+    the sets' friction — LuwuDynamics' identified on a loaded pendulum, Feetech's partly borrowed
+    from it — need not be the servo's; at P 2–4 it is larger than the whole drive (the bench run
+    of 2026-12-04: a static loss of 0.016 N·m against 0.02–0.05 N·m of drive). Fitting it as a
+    nuisance lets the gain mapping be compared on the part of the model the data can see."""
+    arr = seg_arrays(run, segs)
+    h = horizon(run, segs)
+    free = scale is None
+
+    def unpack(x):
+        s = math.exp(x[2]) if free else scale
+        return s, math.exp(x[0]), x[1]
+
+    def cost(x):
+        s, phi, d = unpack(x)
+        if not (PHI_BOUNDS[0] <= phi <= PHI_BOUNDS[1] and DELAY_BOUNDS[0] <= d <= DELAY_BOUNDS[1]
+                and SCALE_BOUNDS[0] <= s <= SCALE_BOUNDS[1]):
+            return 1e3
+        times, sim = simulate(ps.with_friction(phi), arr, s, d, h)
+        return rmse(residuals(run, segs, times, sim))
+
+    if start is None:
+        best = None
+        for log_phi in np.linspace(math.log(0.003), math.log(1.0), 6):
+            for d in (0.005, 0.015, 0.03):
+                x = [log_phi, d] + ([0.0] if free else [])
+                val = cost(x)
+                if best is None or val < best[1]:
+                    best = (x, val)
+        x0 = best[0]
+    else:
+        x0 = [math.log(start["phi"]), start["delay"]] + ([math.log(start["scale"])] if free else [])
+    x, val = nelder_mead(cost, x0, [0.4, 0.004] + ([0.15] if free else []), iters=iters)
+    s, phi, d = unpack(x)
+    return {"rmse": float(val), "scale": float(s), "phi": float(phi), "delay": float(d),
+            "static_friction": ps.with_friction(phi).static_friction(),
+            "at_bound": [name for name, v, b in (("phi", phi, PHI_BOUNDS), ("delay", d, DELAY_BOUNDS),
+                                                  ("scale", s, SCALE_BOUNDS))
+                         if (free or name != "scale") and at_bound(v, b)]}
 
 
 def fit_simple(run, segs, ps: ParamSet):
@@ -545,20 +658,42 @@ def analyse(rec: dict, luwu: ParamSet | None = None, feetech: ParamSet | None = 
     segs = usable(run)
     if not segs:
         raise ValueError("no step with enough frames to analyse")
-    result = {"vin": run.vin, "steps": [metrics(run, s) for s in segs], "combos": {}, "sets": {}}
+    result = {"vin": run.vin, "steps": [metrics(run, s) for s in segs], "combos": {}, "sets": {},
+              "refit": {}, "refit_sets": {}, "per_kp": {}}
+    kps = sorted({s["kp"] for s in segs})
     for ps in (luwu, feetech):
+        # As published: the set's own friction.
         for scale, label in ((1.0, "kp/128"), (0.5, "kp/256")):
             e, d = fit_bam(run, segs, ps, scale)
-            result["combos"][f"{ps.name} {label}"] = {"rmse": e, "delay": d}
+            result["combos"][f"{ps.name} {label}"] = {
+                "rmse": e, "delay": d, "at_bound": at_bound(d, (DELAYS[0], DELAYS[-1]))}
         best_label = min((k for k in result["combos"] if k.startswith(ps.name)),
                          key=lambda k: result["combos"][k]["rmse"])
         s, e = fit_scale(run, segs, ps, result["combos"][best_label]["delay"])
         result["sets"][ps.name] = {"best_scale": s, "rmse": e, "assumed": list(ps.assumed),
-                                   "kt": ps["kt"], "error_gain": ps.error_gain}
+                                   "kt": ps["kt"], "error_gain": ps.error_gain,
+                                   "static_friction": ps.static_friction(),
+                                   "at_bound": at_bound(s, SCALE_BOUNDS)}
+        # Friction fitted (×phi), with the delay: the same four hypotheses, then a free scale.
+        for scale, label in ((1.0, "kp/128"), (0.5, "kp/256")):
+            result["refit"][f"{ps.name} {label}"] = fit_friction(run, segs, ps, scale)
+        start = min((result["refit"][f"{ps.name} {lb}"] for lb in ("kp/128", "kp/256")),
+                    key=lambda c: c["rmse"])
+        free = fit_friction(run, segs, ps, None, start=start, iters=60)
+        result["refit_sets"][ps.name] = free
+        # The scale per kp, at the set's fitted friction and delay: is the duty linear in P?
+        if len(kps) > 1:
+            fitted = ps.with_friction(free["phi"])
+            result["per_kp"][ps.name] = {
+                kp: fit_scale(run, [s for s in segs if s["kp"] == kp], fitted, free["delay"],
+                              iters=20)[0] for kp in kps}
     result["best"] = min(result["combos"], key=lambda k: result["combos"][k]["rmse"])
+    result["refit_best"] = min(result["refit"], key=lambda k: result["refit"][k]["rmse"])
     small = [s for s in segs if not s["capped"]]
     result["simple"] = {ps.name: fit_simple(run, small or segs, ps) for ps in (luwu, feetech)}
-    best = result["best"]
+    # The verdict is the friction-fitted one: with the sets' own friction a free horn's small steps
+    # mostly measure the friction (the first report's 25 mrad, delays at 0 and scales at the bound).
+    best = result["refit_best"]
     result["mapping"] = best.split()[1]
     result["param_set"] = best.split()[0]
     return result
@@ -579,15 +714,19 @@ def report(rec: dict, result: dict) -> str:
                  f"firmware {meta.get('firmware')}, supply {result['vin']:.2f} V "
                  f"(slow.volts), {meta.get('started', '')}")
     lines.append("")
-    lines.append("  kp   P   amp     moved  ss_err   dead   rise "
+    lines.append("  kp   P   amp     moved  ss_err  steps   dead   rise "
                  "  settle  overshoot  peak_v")
     for m in result["steps"]:
         lines.append(
             f"  {m['kp']:>3} {m['p']:>3} {m['amplitude']:+.3f}  "
             f"{fmt(m.get('moved_fraction'), '', 2):>5} {fmt(m.get('steady_error'), '', 4):>7} "
+            f"{fmt(m.get('steady_steps'), '', 1):>5} "
             f"{fmt(m.get('dead_time'), 's', 3):>7} {fmt(m.get('rise_time'), 's', 3):>7} "
             f"{fmt(m.get('settling_time'), 's', 3):>7} {fmt(m.get('overshoot'), '', 2):>6} "
             f"{fmt(m.get('peak_velocity'), '', 2):>7}")
+    lines.append(f"  moved and steady error against the goal as sent (whole steps, "
+                 f"{RAD_PER_STEP * 1000:.3f} mrad); dead time to 2 steps from the start; peak speed "
+                 f"a {SLOPE_WINDOW * 1000:.0f} ms least-squares slope, rad/s")
     lines.append("")
     lines.append("simple model (q'' = k1·P·e − b·q' − f·sign q' with stiction, b = kt²/(R·J) from "
                  "a set; k1, f, delay fitted over the steps below the cap). g = k1·kt/(b·Vin):")
@@ -598,21 +737,43 @@ def report(rec: dict, result: dict) -> str:
                      f"{s['factor128']:.4f} (XL330 kp/128) or {s['factor256']:.4f} (kp/256)")
     lines.append(f"  the firmware writes P = kp · {KP_STEPS_AT_FULL_DUTY / KP_XL330_DIVISOR:.4f}")
     lines.append("")
-    lines.append("BAM M6, four combinations (delay fitted on a 2.5 ms grid), RMSE over every step:")
+    bound = "  (at the search bound)"
+    lines.append(f"BAM M6 as published, four combinations (delay on a 2.5 ms grid, "
+                 f"{DELAYS[0] * 1000:.0f}–{DELAYS[-1] * 1000:.0f} ms), RMSE over every step:")
     for k, c in sorted(result["combos"].items(), key=lambda kv: kv[1]["rmse"]):
-        mark = "  <- best" if k == result["best"] else ""
-        lines.append(f"  {k:16} {c['rmse'] * 1000:7.2f} mrad   delay {c['delay'] * 1000:4.1f} ms{mark}")
+        lines.append(f"  {k:16} {c['rmse'] * 1000:7.2f} mrad   delay {c['delay'] * 1000:4.1f} ms"
+                     f"{bound if c.get('at_bound') else ''}")
     for name, st in result["sets"].items():
         extra = f" (assumed, not Feetech's: {', '.join(st['assumed'])})" if st["assumed"] else ""
         lines.append(f"  {name}: best continuous scale s = {st['best_scale']:.2f}, RMSE "
-                     f"{st['rmse'] * 1000:.2f} mrad{extra}")
+                     f"{st['rmse'] * 1000:.2f} mrad{bound if st.get('at_bound') else ''}{extra}")
     lines.append("")
-    best = result["combos"][result["best"]]["rmse"]
-    others = sorted(c["rmse"] for k, c in result["combos"].items() if k != result["best"])
+    lines.append("BAM M6 with the friction fitted (every friction term × phi) and the delay "
+                 f"({DELAY_BOUNDS[0] * 1000:.0f}–{DELAY_BOUNDS[1] * 1000:.0f} ms):")
+    for k, c in sorted(result["refit"].items(), key=lambda kv: kv[1]["rmse"]):
+        mark = "  <- best" if k == result["refit_best"] else ""
+        lines.append(f"  {k:16} {c['rmse'] * 1000:7.2f} mrad   phi {c['phi']:.3f}   delay "
+                     f"{c['delay'] * 1000:4.1f} ms{mark}"
+                     f"{'  (at the bound: ' + ', '.join(c['at_bound']) + ')' if c['at_bound'] else ''}")
+    for name, c in result["refit_sets"].items():
+        st = result["sets"][name]
+        per = result["per_kp"].get(name)
+        per_txt = ("; per kp " + ", ".join(f"{kp}: {v:.2f}" for kp, v in per.items())) if per else ""
+        lines.append(f"  {name}: free scale s = {c['scale']:.2f}, phi {c['phi']:.3f}, delay "
+                     f"{c['delay'] * 1000:.1f} ms, RMSE {c['rmse'] * 1000:.2f} mrad{per_txt}"
+                     f"{'  (at the bound: ' + ', '.join(c['at_bound']) + ')' if c['at_bound'] else ''}")
+        lines.append(f"  {'':{len(name)}}  static friction {c['static_friction'] * 1000:.2f} mN·m "
+                     f"fitted against the set's {st['static_friction'] * 1000:.1f} mN·m")
+    lines.append("")
+    best = result["refit"][result["refit_best"]]["rmse"]
+    others = sorted(c["rmse"] for k, c in result["refit"].items() if k != result["refit_best"])
     margin = others[0] / best if best > 0 else float("inf")
+    pub = result["combos"][result["best"]]["rmse"]
     lines.append(f"verdict: {result['param_set']} parameters, gain mapping {result['mapping']} "
-                 f"(next best {margin:.2f}× its RMSE"
-                 f"{'; too close to call' if margin < 1.15 else ''})")
+                 f"(friction fitted; next best {margin:.2f}× its RMSE"
+                 f"{'; too close to call' if margin < 1.15 else ''}). As published the best is "
+                 f"{result['best']} at {pub * 1000:.1f} mrad"
+                 f"{"; the sets' own friction dominates these steps" if pub > 2 * best else ''}.")
     lines.append("s ≈ 1: the written P gives the duty the kp/128 derivation intends; s ≈ 0.5: half of "
                  "it, as kp/256 would. kt and g are not separable on a free horn, nor J (taken from "
                  "the sets, which agree: 0.0018 kg·m²); currents are not used (unit unverified).")

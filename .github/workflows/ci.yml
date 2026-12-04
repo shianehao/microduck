@@ -422,7 +422,7 @@ jobs:
           coproc-firmware/tools/ci_check_pty.sh "$build/coproc_pty" --bmi270 --twim
           coproc-firmware/tools/ci_check_pty.sh "$build/coproc_pty_diag"
 
-      # `step`'s analysis uses numpy. About a minute, run from the tools directory as the README
+      # `step`'s analysis uses numpy. About three minutes, run from the tools directory as the README
       # does.
       - name: Step-analysis tests
         run: |
