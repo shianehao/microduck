@@ -1539,6 +1539,9 @@ def step_plan(args) -> list[tuple[int, float]]:
     return plan
 
 
+STEP_RECORDING_FILES = ("run.json", "frames.csv", "report.txt")  # what `step` writes into --out
+
+
 def step_check_args(args) -> str | None:
     """Why these arguments are refused, or None."""
     if not 0 <= args.joint < NUM_JOINTS:
@@ -1574,6 +1577,12 @@ def run_step(args) -> int:
     why = step_check_args(args)
     if why:
         log(f"step: refused: {why}")
+        return 2
+    # Before connecting, so a refused re-run touches neither the board nor the old recording.
+    out = args.out or time.strftime("step-%Y%m%d-%H%M%S")
+    held = [n for n in STEP_RECORDING_FILES if os.path.exists(os.path.join(out, n))]
+    if held:
+        log(f"step: refused: {out} already holds a recording ({', '.join(held)}); give a new --out")
         return 2
     import step_analysis as sa
     j = args.joint
@@ -1869,7 +1878,6 @@ def run_step(args) -> int:
                     "started": time.strftime("%Y-%m-%d %H:%M:%S"), "abort": abort_reason,
                     "torque_off_confirmed": off, "host_clock": "time.monotonic"},
            "segments": segments, "frames": frames}
-    out = args.out or time.strftime("step-%Y%m%d-%H%M%S")
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "run.json"), "w") as f:
         json.dump(rec, f)
