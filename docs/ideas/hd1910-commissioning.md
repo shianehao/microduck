@@ -117,6 +117,15 @@ one-servo bench reads the sign); then −1 goes in where it is measured, not cop
 
 ## 6. Power
 
+- **Unplugging the pack does not power the servos off while the bus signal is connected.** On
+  2026-12-05, with no pack, all fifteen still answered at **3.3–3.4 V**, fed back through the
+  URT-2's signal line, and four of them did not answer at all. Seven that had been
+  through that stayed wrong after the pack was plugged back in and pulled again. Their present
+  current (69–70) read raw 2033–2037 (≈ 13 A) at rest, torque off, against 4–5 (≈ 30 mA) on the
+  others. Register 65 bit 3 (current) was set. A true power cycle cleared all seven: unplug the
+  pack **and** the adapter's USB (or the co-processor), wait 10 s, then connect the pack first and
+  the adapter last. Read a bus with the pack connected: below 4 V every servo reports a voltage
+  error, and other status bits are not to be trusted.
 - The servo takes 4–8.4 V, trips at 10 V; stalls at **2.0 A @ 7.4 V** (R/tools/FeeTech_HD1910M_Servo/
   README.md:25, R/docs/HD-1910训练前数据清单.md:127-129). A 2S pack is 8.4 V full: no stall tests
   straight off the charger (R/踩坑记录.md:41-43).
