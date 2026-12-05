@@ -4,6 +4,8 @@
     step_analysis.py RUN.json [RUN2.json ...] [--plot out.png] [--json out.json]
                      [--luwu-json PATH] [--feetech-json PATH]
     step_analysis.py --selftest           synthesise a run from a known model and analyse it
+    step_analysis.py --rank LABEL=RUN[,RUN...] [LABEL=...] [--rank-dir DIR] [--pin LABEL=ID ...]
+                     [--json out.json]            rank many servos and suggest who goes where
 
 What it answers, for `docs/ideas/hd1910-policy.md` §4 step 1:
 
@@ -53,9 +55,19 @@ its recording for its frames and start state), and only the fits see the steps a
 supply voltage is per recording: each step is simulated at its own recording's vin (the BAM model
 takes vin per step; the simple model's k1 is fitted at the pool's mean vin and scaled per step),
 so recordings at different supplies are pooled, never averaged. Recordings of different joints or
-servos are refused. With one path the output is exactly what it was before pooling existed. The
+servos are refused (except by `--rank`, below). With one path the output is exactly what it was
+before pooling existed. The
 report says it is pooled and which step came from which recording; `--plot` draws every step, titled
 with its recording.
+
+**Ranking** (`--rank`, `--rank-dir`). For a batch of servos stepped on the bench before assembly:
+one label per physical servo, each analysed from all its recordings (pooled across IDs: the label
+says they are one servo, whatever ID it had then), then a table best first and an assignment of
+labels to joints. The label is the identity, not the ID: servos are stepped at temporary IDs and
+renumbered. Best first is lowest static friction (Feetech set, fitted); servos within 10 % of the
+lowest of their group are ordered by `s`, highest first. A friction over twice the median of all
+labels is an outlier (the bench's servo 13: 2.6-3.0 mN·m against 0.7-1.3) and is only ever assigned
+to the head or the mouth. The load order and the pairing rule are `LOAD_ORDER`'s comment.
 
 numpy only; matplotlib for `--plot` when installed.
 """
@@ -67,6 +79,7 @@ import json
 import math
 import os
 import random
+import statistics
 import sys
 
 import numpy as np
@@ -369,15 +382,19 @@ class Pool:
     and supplied by its own recording, so the fits (which only see steps) need not know. `vin` is
     the mean of the recordings' (the reference the simple model's k1 is stated at); each step is
     simulated at `vin_of(seg)`, its recording's own. One recording makes a `Pool` that behaves
-    exactly like that `Run`."""
+    exactly like that `Run`.
 
-    def __init__(self, recs: list, labels=None):
+    Recordings of different (joint, servo_id) are refused, unless `same_servo` says the caller
+    knows they are one physical servo (`--rank`: a servo is tested at temporary IDs and renumbered
+    afterwards, so its ID is not its identity; the owner's label is)."""
+
+    def __init__(self, recs: list, labels=None, same_servo: bool = False):
         if not recs:
             raise ValueError("no recordings")
         self.runs = [Run(r) for r in recs]
         self.labels = list(labels) if labels else [f"#{i + 1}" for i in range(len(recs))]
         ident = {(r.meta.get("joint"), r.meta.get("servo_id")) for r in self.runs}
-        if len(ident) > 1:
+        if len(ident) > 1 and not same_servo:
             raise ValueError("recordings are of different servos (joint, servo_id): "
                              + ", ".join(f"{j} / {sid}" for j, sid in sorted(ident, key=str)))
         vins = [r.vin for r in self.runs]
@@ -709,12 +726,12 @@ def usable(run: Run, max_duty_fraction=0.8):
 
 
 def analyse(rec, luwu: ParamSet | None = None, feetech: ParamSet | None = None,
-            labels=None) -> dict:
+            labels=None, same_servo: bool = False) -> dict:
     """`rec` is a recording, or a list of recordings of one servo to pool (`Pool`); `labels` names
-    them in the report (paths, from `main`)."""
+    them in the report (paths, from `main`). `same_servo`: see `Pool`."""
     luwu = luwu or luwu_set()
     feetech = feetech or feetech_set()
-    run = Pool(as_recs(rec), labels)
+    run = Pool(as_recs(rec), labels, same_servo)
     segs = usable(run)
     if not segs:
         raise ValueError("no step with enough frames to analyse")
@@ -964,6 +981,237 @@ def synthesize(ps: ParamSet, scale: float, kps=(50, 100, 200), amplitudes=(0.05,
             "segments": segments, "frames": frames}
 
 
+# --------------------------------------------------------------------------------------------
+# Ranking many servos (`--rank`)
+
+# Mirrors of duck-ipc-proto's JOINT_NAMES / JOINT_IDS (src/lib.rs, the source of truth; the
+# co-processor's copy is coproc_tool.py's JOINT_IDS). test_rank.py compares both against the Rust.
+JOINT_NAMES = ("left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
+               "neck_pitch", "head_pitch", "head_yaw", "head_roll", "mouth",
+               "right_hip_yaw", "right_hip_roll", "right_hip_pitch", "right_knee", "right_ankle")
+JOINT_IDS = (20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14)
+
+# The joints' load, hardest first: the order the best servos are handed out in. A tuple with two
+# IDs is a left/right pair (right ID first), which gets two consecutive-rank servos so the legs are
+# matched; the better of the two goes to the first ID. Knees carry the most (they hold the
+# weight through the longest lever), then hip pitch, ankles, hip roll and hip yaw; the neck and head
+# carry little, the mouth nothing. A servo that is an outlier on friction (see `OUTLIER_FACTOR`)
+# is only given a head or mouth slot, the last of this list, from the end: 34, 32, 33, 31, 30.
+LOAD_ORDER = ((13, 23), (12, 22), (14, 24), (11, 21), (10, 20), (30,), (31,), (33,), (32,), (34,))
+# Where an outlier may go, first choice first: LOAD_ORDER's single slots, lightest first.
+HEAD_SLOTS = tuple(g[0] for g in reversed(LOAD_ORDER) if len(g) == 1)
+assert sorted(i for g in LOAD_ORDER for i in g) == sorted(JOINT_IDS)
+
+TIE_FRACTION = 0.10     # frictions within this of their group's lowest are ordered by s instead
+OUTLIER_FACTOR = 2.0    # friction over this times the median of all labels: head and mouth only
+RANK_KP = 50            # the step the P2 columns are about (P 2)
+
+
+def joint_name(servo_id: int) -> str:
+    return JOINT_NAMES[JOINT_IDS.index(servo_id)]
+
+
+def order_rows(rows: list) -> list:
+    """Best first: lowest `friction` ascending; a group is the lowest remaining friction and every
+    one within `TIE_FRACTION` above it, and inside a group the highest `scale` goes first (a
+    stiffer servo is the better of two equally loose ones). Anchored on the group's lowest so the
+    order is the same whatever order the rows came in."""
+    left = sorted(rows, key=lambda r: (r["friction"], r["label"]))
+    out = []
+    while left:
+        anchor = left[0]["friction"]
+        group = [r for r in left if r["friction"] <= anchor * (1 + TIE_FRACTION)]
+        left = left[len(group):]
+        out += sorted(group, key=lambda r: (-r["scale"], r["friction"], r["label"]))
+    return out
+
+
+def mark_outliers(rows: list) -> None:
+    med = statistics.median(r["friction"] for r in rows)
+    for r in rows:
+        r["outlier"] = r["friction"] > OUTLIER_FACTOR * med
+
+
+def assign(ranked: list, pins: dict | None = None) -> dict:
+    """Labels to joint IDs. `ranked` is `order_rows`' output with `outlier` set; `pins` maps label
+    to an ID that is fixed before the rest are assigned. Returns {"slots": {id: label},
+    "unfilled": [ids], "unassigned": [labels], "notes": [str]}."""
+    pins = dict(pins or {})
+    labels = [r["label"] for r in ranked]
+    notes = []
+    slots = {}
+    for label, sid in pins.items():
+        if label not in labels:
+            raise ValueError(f"--pin {label}={sid}: no such label (have {', '.join(labels)})")
+        if sid not in JOINT_IDS:
+            raise ValueError(f"--pin {label}={sid}: not a joint ID ({', '.join(map(str, JOINT_IDS))})")
+        if sid in slots:
+            raise ValueError(f"--pin: {slots[sid]} and {label} are both pinned to {sid}")
+        slots[sid] = label
+    free = [r for r in ranked if r["label"] not in pins]
+    for r in ranked:
+        if r["label"] in pins and r["outlier"] and pins[r["label"]] not in HEAD_SLOTS:
+            notes.append(f"{r['label']} is an outlier ({r['friction'] * 1000:.2f} mN·m) and is "
+                         f"pinned to {pins[r['label']]} ({joint_name(pins[r['label']])}) as asked")
+    outliers = [r["label"] for r in free if r["outlier"]]
+    good = [r["label"] for r in free if not r["outlier"]]
+    for sid in HEAD_SLOTS:
+        if sid not in slots and outliers:
+            slots[sid] = outliers.pop(0)
+    unassigned = list(outliers)
+    for group in LOAD_ORDER:
+        for sid in group:
+            if sid not in slots and good:
+                slots[sid] = good.pop(0)
+    unassigned += good
+    unfilled = [sid for g in LOAD_ORDER for sid in g if sid not in slots]
+    return {"slots": slots, "unfilled": unfilled, "unassigned": unassigned, "notes": notes}
+
+
+def _median(xs):
+    xs = [x for x in xs if x is not None and math.isfinite(x)]
+    return statistics.median(xs) if xs else None
+
+
+def rank_row(label: str, recs: list, result: dict) -> dict:
+    """One label's numbers, from its recordings and `analyse`'s result for them."""
+    p2 = [m for m in result["steps"] if m["kp"] == RANK_KP]
+    seen = []
+    # The ID it last had is the one of the recording started last (`meta.started` sorts as text);
+    # recordings without it keep the order they were given in.
+    for r in sorted(recs, key=lambda r: str(r.get("meta", {}).get("started") or "")):
+        key = (r.get("meta", {}).get("servo_id"), r.get("meta", {}).get("joint"))
+        if key in seen:
+            seen.remove(key)
+        seen.append(key)
+    fe, lu = result["refit_sets"]["feetech"], result["refit_sets"]["luwu"]
+    return {"label": label, "friction": fe["static_friction"], "scale": fe["scale"],
+            "friction_luwu": lu["static_friction"], "scale_luwu": lu["scale"],
+            "p2_moved": _median([m.get("moved_fraction") for m in p2]),
+            "p2_settle": _median([m.get("settling_time") for m in p2]),
+            "steps": len(result["steps"]), "recordings": len(recs),
+            "recorded_as": [{"id": i, "joint": j} for i, j in seen],
+            "last_id": seen[-1][0] if seen else None}
+
+
+def rank(labelled: dict, luwu=None, feetech=None, pins: dict | None = None, analyser=None) -> dict:
+    """`labelled` maps a label to the recordings of that one physical servo. Returns
+    {"table": rows best first, "assignment": [...], "unfilled": [...], "unassigned": [...],
+    "renumber": [...], "notes": [...]}. `analyser(recs, label)` replaces `analyse` (a test hook)."""
+    luwu, feetech = luwu or luwu_set(), feetech or feetech_set()
+    rows = []
+    for label, recs in labelled.items():
+        recs = [r for r in recs if r.get("segments")]
+        if not recs:
+            raise ValueError(f"{label}: no recording with any step")
+        try:
+            if analyser:
+                result = analyser(recs, label)
+            else:
+                result = analyse(recs, luwu, feetech, same_servo=True)
+        except ValueError as e:
+            raise ValueError(f"{label}: {e}") from e
+        rows.append(rank_row(label, recs, result))
+    if not rows:
+        raise ValueError("no servos to rank")
+    mark_outliers(rows)
+    ranked = order_rows(rows)
+    for i, r in enumerate(ranked, 1):
+        r["rank"] = i
+    a = assign(ranked, pins)
+    by_label = {r["label"]: r for r in ranked}
+    assignment, renumber = [], []
+    for group in LOAD_ORDER:
+        for sid in group:
+            label = a["slots"].get(sid)
+            r = by_label.get(label)
+            assignment.append({"joint": joint_name(sid), "id": sid, "label": label,
+                               "friction": r["friction"] if r else None,
+                               "scale": r["scale"] if r else None})
+            if r and r["last_id"] != sid:
+                renumber.append({"label": label, "from": r["last_id"], "to": sid})
+    return {"table": ranked, "assignment": assignment, "unfilled": a["unfilled"],
+            "unassigned": a["unassigned"], "renumber": renumber, "notes": a["notes"]}
+
+
+def rank_report(out: dict) -> str:
+    def mn(v):
+        return "—" if v is None else f"{v * 1000:.2f}"
+    lines = [f"servo ranking: {len(out['table'])} servos, best first (static friction of the Feetech "
+             f"set, fitted, mN·m; servos within {TIE_FRACTION:.0%} of the lowest of their group by s)",
+             "", "  #  label        fric F  fric L   s F   s L  P2 moved  P2 settle  steps  "
+             "recorded as"]
+    for r in out["table"]:
+        rec = ", ".join(f"{x['id']}" + (f" (joint {x['joint']})" if x["joint"] != x["id"] else "")
+                        for x in r["recorded_as"]) or "—"
+        moved = "—" if r["p2_moved"] is None else f"{r['p2_moved']:.2f}"
+        settle = "—" if r["p2_settle"] is None else f"{r['p2_settle']:.2f} s"
+        lines.append(f"  {r['rank']:>2} {r['label']:<12} {mn(r['friction']):>6} {mn(r['friction_luwu']):>7} "
+                     f"{r['scale']:>5.2f} {r['scale_luwu']:>5.2f} {moved:>9} {settle:>10} "
+                     f"{r['steps']:>6}  {rec}"
+                     + ("  outlier: head/mouth only" if r["outlier"] else ""))
+    lines.append(f"  P2 = kp {RANK_KP}, medians over the steps used; an outlier is a friction over "
+                 f"{OUTLIER_FACTOR:g}× the median of all labels")
+    lines += ["", "suggested assignment, hardest joint first (a pair gets two consecutive ranks, the "
+              "better to the first ID):", "  joint            ID  label        fric F    s F"]
+    for a in out["assignment"]:
+        lines.append((f"  {a['joint']:<15} {a['id']:>3}  {a['label'] or '—':<12} "
+                      f"{mn(a['friction']):>6} " + (f"{a['scale']:>6.2f}" if a["scale"] is not None else "")).rstrip())
+    if out["unfilled"]:
+        lines.append("  unfilled: " + ", ".join(f"{i} ({joint_name(i)})" for i in out["unfilled"]))
+    if out["unassigned"]:
+        lines.append("  no slot for: " + ", ".join(out["unassigned"]))
+    lines += [f"  note: {n}" for n in out["notes"]]
+    lines += ["", "renumbering (one servo on the bus at a time; a label's last recorded ID → its new one):"]
+    if out["renumber"]:
+        lines += [f"  {x['label']}: {x['from'] if x['from'] is not None else '?'} → {x['to']}"
+                  for x in out["renumber"]]
+    else:
+        lines.append("  none")
+    return "\n".join(lines)
+
+
+def read_rank_args(items, rank_dir) -> dict:
+    """{label: [recording, ...]} from `--rank LABEL=RUN[,RUN...]` items and `--rank-dir DIR` (each
+    immediate subdirectory is a label, every run.json beneath it one of its recordings)."""
+    paths: dict[str, list] = {}
+    for item in items or []:
+        label, eq, rest = item.partition("=")
+        if not eq or not label or not rest:
+            raise ValueError(f"--rank {item!r}: want LABEL=run.json[,run.json...]")
+        paths.setdefault(label, []).extend(p for p in rest.split(",") if p)
+    if rank_dir:
+        if not os.path.isdir(rank_dir):
+            raise ValueError(f"--rank-dir {rank_dir}: not a directory")
+        for label in sorted(os.listdir(rank_dir)):
+            sub = os.path.join(rank_dir, label)
+            if not os.path.isdir(sub):
+                continue
+            found = sorted(os.path.join(root, f) for root, _, files in os.walk(sub)
+                           for f in files if f == "run.json")
+            if found:
+                paths.setdefault(label, []).extend(found)
+    out = {}
+    for label, ps in paths.items():
+        out[label] = []
+        for p in ps:
+            with open(p) as f:
+                out[label].append(json.load(f))
+    return out
+
+
+def parse_pins(items) -> dict:
+    pins = {}
+    for item in items or []:
+        label, eq, sid = item.partition("=")
+        if not eq or not sid.isdigit():
+            raise ValueError(f"--pin {item!r}: want LABEL=ID")
+        if label in pins:
+            raise ValueError(f"--pin: {label} is pinned twice")
+        pins[label] = int(sid)
+    return pins
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", nargs="*", help="run.json from coproc_tool.py step; several of the same "
@@ -973,10 +1221,31 @@ def main(argv=None) -> int:
     ap.add_argument("--feetech-json", help="ftservo-bam's feetech_hd1910_7_4V/m6.json "
                     "(default: reconstructed from the replica's notes)")
     ap.add_argument("--json", help="also write the numbers as JSON here")
+    ap.add_argument("--rank", nargs="+", metavar="LABEL=RUN[,RUN...]",
+                    help="rank servos: each LABEL is one physical servo, its run.json files "
+                    "comma-separated (recorded under any IDs); prints a table and an assignment")
+    ap.add_argument("--rank-dir", metavar="DIR", help="like --rank, a label per immediate "
+                    "subdirectory of DIR, every run.json beneath it that servo's")
+    ap.add_argument("--pin", nargs="+", metavar="LABEL=ID", help="with --rank: fix a label to a "
+                    "joint ID before the rest are assigned")
     ap.add_argument("--selftest", action="store_true",
                     help="analyse a synthetic run of Feetech's set at kp/128 and say what it found")
     args = ap.parse_args(argv)
     luwu, feetech = luwu_set(args.luwu_json), feetech_set(args.feetech_json)
+    if args.rank or args.rank_dir:
+        if args.run or args.selftest or args.plot:
+            ap.error("--rank takes labels, not run.json paths, --selftest or --plot")
+        try:
+            out = rank(read_rank_args(args.rank, args.rank_dir), luwu, feetech, parse_pins(args.pin))
+        except (ValueError, OSError) as e:
+            ap.error(str(e))
+        print(rank_report(out))
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(out, f, indent=1, default=float)
+        return 0
+    if args.pin:
+        ap.error("--pin goes with --rank")
     if args.selftest:
         rec = synthesize(feetech, 1.0, noise=0.0005)
         labels = None

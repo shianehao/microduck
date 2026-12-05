@@ -45,6 +45,11 @@ it (R/踩坑记录.md:130-133). At 1 000 000 baud, one servo connected:
    mode 33, EPROM gains 21/22/23 (factory **P32 / D40 / I0**), max torque 16, angle limits 9/11,
    offset 31, phase 18 (selects the speed unit), voltage window 14/15.
 
+To choose which servo goes on which joint, step-test each one on the bench (one angle, kp 50 170 100
+200 142) under a label of your own and rank them with `step_analysis.py --rank-dir`:
+`coproc-firmware/README.md` ("Ranking a batch of servos") has the labelling convention and what the
+table and the suggested assignment mean. Renumber to the suggested IDs afterwards (§4).
+
 Do **not** zero yet: zeroing is done assembled (§3).
 
 ## 3. Zero, assembled
