@@ -57,6 +57,7 @@ tools/coproc_tool.py  a Python fake co-processor, a conformance checker, and ben
                         (`step`: bring-up step 5's torque-on step response)
 tools/step_analysis.py  `step`'s analysis: metrics, a simple model, BAM M6 hypotheses (numpy)
 tools/test_step.py    unittest for both, on synthetic runs and the fake (`python3 -m unittest`)
+tools/test_rank.py    unittest for `step_analysis.py --rank` (stubbed analyses, one short real one)
 tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits and
                         --define for the sketch's build switches
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
@@ -1123,6 +1124,24 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    coproc-firmware/tools/step_analysis.py step-joint12/run.json` re-runs it (about a minute); name several `run.json`s of the same servo
    and it pools their steps into one fit (each step keeps its recording's timeline and supply
    voltage; the report lists the recordings and marks each step's).
+
+   **Ranking a batch of servos** (`--rank`): the bench step test of every servo before assembly,
+   one angle each (kp 50 170 100 200 142), into `bench/<date>-classify/<label>/run.json` — the
+   **label is the servo's identity, not its ID**, because servos are stepped at temporary IDs and
+   renumbered afterwards (and one physical servo has already been recorded as 13 and as 34). Give
+   the label as a sticker on the servo and keep every recording of it, retests included, under that
+   label's folder. `step_analysis.py --rank-dir bench/<date>-classify` (or `--rank
+   LABEL=run.json[,run.json...] LABEL=...`) pools each label's recordings (across IDs: only here
+   is that allowed), fits each, and prints one row per label, best first — lowest static friction
+   (Feetech set), servos within 10 % of the lowest of a group by higher `s` — with the Luwu figures,
+   the P2 (kp 50) median moved and settling time, and the IDs it was recorded under. A friction over
+   twice the median is flagged "outlier: head/mouth only" (servo 13's 2.6–3.0 mN·m against 0.7–1.3).
+   Then it suggests a joint for each label, hardest load first (`LOAD_ORDER` in the script: knees,
+   hip pitch, ankles, hip roll, hip yaw, neck, head, mouth), a left/right pair getting two
+   consecutive ranks, and lists the renumbering (label: its last recorded ID → its new one) and any
+   unfilled IDs. `--pin LABEL=ID` fixes a label to an ID first; `--json out.json` writes the table
+   and the assignment. The ranking is a suggestion from one free-horn test; it does not replace the
+   owner's look at a servo that is unlike its neighbours.
    Both parameter sets predicted that the kp 50 steps would barely move (P 2 on 0.05 rad is a duty
    of 1.6 %, under their static friction); on the bench they moved 94 % (below).
 
