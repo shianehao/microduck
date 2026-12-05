@@ -1047,7 +1047,13 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    are absent and timing falls back to the loop's (0.12's receive path still counts in hardware: it
    needs the count to know where the DMA has written).
 4. **Read it by hand, still read-only** (done). `python3 coproc-firmware/tools/coproc_tool.py watch
-   --port $P --joint 3` listens and sends nothing. Turn the horn by hand:
+   --port $P --joint 3` listens: its one request is `stats`, which changes nothing (coproc.md
+   §3.1.4), to learn whether the board's session reads that joint. A session lasts until the next
+   `hello` (§3.1.1), so after a `step` it holds that step's joint alone; `watch` on another joint
+   then refuses rather than print the 0 the board reports for it. `--open-session` makes it send a
+   read-only `hello` for its own joint alone — only when the joint is outside the session, and not
+   while the board reports torque on, since a changed session turns torque off. `watch --imu` sends
+   nothing. Turn the horn by hand:
    - the angle should change smoothly, 0 at the commissioned zero, about ±1.57 at a quarter turn —
      **its sign is the direction to record** in `feetech_config.h` (the replica found −1 for every
      joint of its build). Seen: a turn clockwise, seen from the output-shaft end, makes the angle
@@ -1056,10 +1062,9 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
      about 0.03 — fifty times too small — the speed unit is 50 steps/s, not 1
      (`SPEED_STEPS_PER_LSB`, `feetech_regs.h`). **That is what an HD-1910 did**, and the constant
      has been 50 since this bring-up;
-   - `watch` does not print volts, temperature or `hw`, but the `state` stream carries them:
-     `slow.volts`, `slow.temps_c` and `hw`, about once a second (coproc.md §3.3.1), so read a few
-     seconds of frames and keep the last ones that have them. The current is unverified; at rest it
-     read 0 to 32 mA, in steps of 6.5.
+   - volts, temperature and `hw` ride the `state` stream about once a second (`slow.volts`,
+     `slow.temps_c`, `hw`; coproc.md §3.3.1), so `watch` shows them only after a few seconds.
+     The current is unverified; at rest it read 0 to 32 mA, in steps of 6.5.
    Report `stats`, a few `watch` lines, and the sign and speed observations.
 5. **Torque — only with the owner's approval at the bench: `coproc_tool.py step`.** One scripted
    run enables torque on one joint, steps it, records every frame, turns torque off and analyses
@@ -1101,6 +1106,14 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    `--amplitude`, `--hold`, `--window` change the rest within caps no flag lifts: kp ≤ 300, a step
    ≤ 0.3 rad, the window ≤ 0.5 rad around the start; `pwm` above 500 only with
    `--allow-pwm-above-500`.
+
+   **The start angle.** ±π is where the encoder wraps between 0 and 4095 (`radToSteps`, with
+   `JOINT_ZERO_STEPS` 0), and the core clamps targets there. `step` therefore refuses, before its
+   prompt, a start within `--window` + 0.1 rad of ±π — beyond ±2.69 rad at the default window — so
+   that the wrap lies outside every angle the run tolerates (each step's target is inside the
+   window; the 0.1 rad is for what the horn travels before an abort lands). It checks again just
+   before torque on, in case the horn was turned meanwhile. Turn the horn away, torque off (`watch
+   --joint N` shows the angle: the refused run left the session on that joint), and run it again.
 
    **Abort.** On every frame it checks: the joint within `--window` (0.35 rad) of the start, no
    `hw` bits, below 60 °C, the board's watchdog `ok` (a `limp`, or three `hold`s running), torque
@@ -1644,7 +1657,9 @@ between it happened, and why, is not established.
 encoder wraps between 0 and 4095, and `step` does not check for that. No step was run there: a
 scratch wrapper looped over the joints and held each run back until its horn had been turned by hand
 to under 2.5 rad and left still for 3 s, then ran `step`, whose own prompt the owner answered.
-What `step` would have done from such a start was not tried. [`runs.log`](bench/2026-12-05-classify/runs.log) has the
+What `step` would have done from such a start was not tried. (Fixed after this sitting: `step` now
+refuses such a start itself, [step 5](#bringing-up-one-servo-steps-14-done-on-the-bench).)
+[`runs.log`](bench/2026-12-05-classify/runs.log) has the
 times; the one exit 1 (ID 11) is a confirmation typed as `torque` alone, which `step` refused with
 nothing sent that moves, and the line run again.
 
@@ -1733,7 +1748,9 @@ typing `torque on`, only gear noise, no abort, torque off confirmed
   board still holds the step's one-joint session: `watch --joint 7` after `step --joint 2` read
   0.0000 rad, 0 mA, 0 °C. A read-only `hello` with all fifteen
   (`all15-after-watch-zeros` in [`read-only-around.txt`](bench/2026-12-05-classify/read-only-around.txt)) brought them
-  back; no timeouts were added, and nothing was wrong with the servo.
+  back; no timeouts were added, and nothing was wrong with the servo. (Fixed after this sitting:
+  `watch` now asks `stats` first and refuses a joint the session does not read,
+  [step 4](#bringing-up-one-servo-steps-14-done-on-the-bench).)
 - **After**, a full power cycle (battery and USB): counters from zero, 29850 answers to 1990 reads
   in 20 s, answers in by 4034–4086 µs, `check` 39 passed
   ([`check-after-rewire-powercycle.txt`](bench/2026-12-05-classify/check-after-rewire-powercycle.txt)), all fifteen `hw`

@@ -14,7 +14,9 @@
                                           the IMU's data-ready pacing and edges vs samples, 0.15;
                                           a COPROC_DIAG_FRAME_STAGES build's `diag`: where a paced
                                           frame's time goes, edge to queued)
-    coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench
+    coproc_tool.py watch --port PATH      listen only: one joint's readings, for a servo bench; asks
+                                          `stats` whether the session reads it (--open-session sends a
+                                          read-only hello when it does not)
     coproc_tool.py watch --imu --port PATH   listen only: the IMU's gyro, gravity, angles, ready
     coproc_tool.py step --port PATH --joint N --i-am-at-the-bench
                                           TORQUE ON: a guarded step response of one joint at a few kp,
@@ -35,7 +37,8 @@ come back: on a real robot, put it on a stand first.
 The session (protocol 6, firmware 0.22, coproc.md §3.1.1): every `hello` this tool sends opens one.
 It is read-only unless the subcommand is given `--write` (`check`), and `--present MASK` narrows the
 joints it reads and writes to a subset of the build's. `step` narrows to its own joint and asks to
-write by itself. The first line names the session the board answered with.
+write by itself; `watch` sends a `hello` only with `--open-session`. The first line names the
+session the board answered with.
 """
 
 from __future__ import annotations
@@ -1392,15 +1395,72 @@ def watch_imu(h: "Host", args) -> int:
     return 0
 
 
+def watch_session(h: Host, j: int, open_session: bool) -> bool:
+    """Whether joint `j`'s readings may be printed. A joint the board's session does not read is 0
+    in `state`, which is not a reading, and a session lasts until the next `hello` (coproc.md
+    §3.1.1): after a `step`, it is that step's joint alone. Asks `stats`, which changes nothing. A
+    `hello` is sent only with `--open-session` and only for a joint outside the session: read-only,
+    on that joint alone (a present joint that never answers means no `state` at all), and never
+    while the board reports torque on, since a changed session turns torque off."""
+    rid, _ = h.request("stats", {})
+    a = h.answer(rid, timeout=1.5)
+    result = (a or {}).get("result")
+    bus = result.get("bus") if isinstance(result, dict) else None
+    present = bus.get("present") if isinstance(bus, dict) else None
+    if not isinstance(present, int):
+        why = ("no answer to `stats`" if a is None else
+               "no `bus.present` in the answer to `stats`: a firmware before 0.16")
+        log(f"watch: cannot tell whether joint {j} is read ({why}); a joint the board does not "
+            "read shows 0 rad, 0 mA, 0 C")
+        return True
+    print(session_line(result), flush=True)
+    if present >> j & 1:
+        return True
+    if not isinstance(bus.get("writable"), bool):  # before 0.22: no sessions, `present` is the build's
+        log(f"watch: refused: this build does not read joint {j}; flash one whose "
+            "COPROC_FEETECH_PRESENT names it")
+        return False
+    if not open_session:
+        log(f"watch: refused: joint {j} is not in the board's session, so it is not read and the 0 "
+            "reported for it is not a reading. A session lasts until the next hello (a `step` leaves "
+            "one on its own joint). Add --open-session to open a read-only one on this joint; a "
+            "changed session turns torque off, so not while a host is driving")
+        return False
+    if (h.latest() or {}).get("torque") is True:
+        log("watch: refused: torque is on (a host is driving), and opening a session would turn it "
+            "off: stop that host first")
+        return False
+    h.present = 1 << j
+    rid, _ = h.hello()  # no `write`, no durations: read-only, and the watchdog's stay
+    a = h.answer(rid, timeout=1.5)
+    result = (a or {}).get("result")
+    if not isinstance(result, dict):
+        err = (a or {}).get("error")
+        log(f"watch: refused: the board would not open a session on joint {j}: "
+            f"{err.get('message') if isinstance(err, dict) else 'no hello answer within 1.5 s'}")
+        return False
+    with h.cv:
+        h.states.clear()  # frames from the session before read 0 for this joint
+    print(session_line(result, h), flush=True)
+    return True
+
+
 def run_watch(args) -> int:
-    """Listen only: print one joint's readings a few times a second, sending nothing. For a servo
-    bench where nothing may move — a co-processor with no `cmd` goes limp at its watchdog, and a
-    read-only build cannot do otherwise. Turn the horn by hand and watch the angle and speed.
-    With `--imu`, the IMU instead."""
+    """Listen only: print one joint's readings a few times a second, sending no `cmd` — only the
+    `stats` that says whether the joint is read (`watch_session`; `--open-session` adds a read-only
+    `hello`). For a servo bench where nothing may move — a co-processor with no `cmd` goes limp at
+    its watchdog, and a read-only build cannot do otherwise. Turn the horn by hand and watch the
+    angle and speed. With `--imu`, the IMU instead, sending nothing."""
+    j = args.joint
+    if not args.imu and not 0 <= j < NUM_JOINTS:
+        log(f"watch: refused: --joint {j} is not 0..{NUM_JOINTS - 1}")
+        return 2
     h = Host(Link(args.port, args.baud))
     if args.imu:
         return watch_imu(h, args)
-    j = args.joint
+    time.sleep(0.1)
+    if not watch_session(h, j, args.open_session):
+        return 1
     end = time.monotonic() + args.seconds
     slow = None
     last_seq = None
@@ -1658,6 +1718,10 @@ STEP_LIMP_MS = 500           # the board's own last resort, sent in hello (robot
 STEP_CONFIRM = "torque on"   # what the operator types
 STEP_VOLTS = (6.0, 8.6)      # a 2S supply; outside it the run is refused
 STEP_MAX_TEMP_C = 60.0
+# ±π is the encoder's 0/4095 boundary (`radToSteps`, core/feetech_bus.cpp, with JOINT_ZERO_STEPS 0),
+# and the core clamps targets there. A start keeps the whole abort window short of it (every target is
+# inside the window), and this much more for what the horn travels before an abort turns torque off.
+STEP_WRAP_GUARD = 0.1        # rad
 
 
 class StepAbort(Exception):
@@ -1672,6 +1736,17 @@ def step_plan(args) -> list[tuple[int, float]]:
         for a in amplitudes:
             plan += [(kp, a), (kp, 0.0), (kp, -a), (kp, 0.0)]
     return plan
+
+
+def step_start_problem(joint: int, q: float, window: float, when: str = "starts") -> str | None:
+    """Why `step` will not run from `q`, too close to ±π for its abort window, or None."""
+    limit = math.pi - window - STEP_WRAP_GUARD
+    if abs(q) <= limit:
+        return None
+    return (f"joint {joint} {when} at {q:+.4f} rad, too close to ±π, where the encoder wraps "
+            f"between 0 and 4095 (the {window:g} rad abort window and {STEP_WRAP_GUARD:g} rad more "
+            f"must stay short of it): with torque off, turn the horn to within ±{limit:.2f} rad "
+            f"(`watch --joint {joint}` shows it) and run step again")
 
 
 STEP_RECORDING_FILES = ("run.json", "frames.csv", "report.txt")  # what `step` writes into --out
@@ -1795,12 +1870,15 @@ def run_step(args) -> int:
         problems.append(f"joint {j} is at {temp} °C")
     if hw:
         problems.append(f"joint {j} reports hardware error bits {hw:#04x}")
+    latest = h.latest()
+    start = float(latest["positions"][j])
+    wrap = step_start_problem(j, start, args.window)
+    if wrap:
+        problems.append(wrap)
     if problems:
         for p in problems:
             log(f"step: refused: {p}")
         return 1
-    latest = h.latest()
-    start = float(latest["positions"][j])
     pose = [float(x) for x in latest["positions"]]
 
     print(f"step plan, joint {j} (servo {JOINT_IDS[j]}), start {start:+.4f} rad, supply {volts} V, "
@@ -1911,6 +1989,10 @@ def run_step(args) -> int:
         latest = h.latest()
         pose = [float(x) for x in latest["positions"]]
         hold_at = pose[j]
+        # The horn may have been turned since the check before the prompt.
+        wrap = step_start_problem(j, hold_at, args.window, "is now")
+        if wrap:
+            raise StepAbort(wrap)
         state["torque_on"] = True
         state["on_since"] = time.monotonic()
         print(f"step: torque on at {hold_at:+.4f} rad", flush=True)
@@ -2118,7 +2200,7 @@ def main() -> int:
                          "meanwhile, instead of only listening")
     w = sub.add_parser("watch", help="listen only: one joint's angle, speed, current, volts, "
                                      "temperature and hw (or with --imu the IMU), a few times a "
-                                     "second; sends nothing")
+                                     "second; sends no cmd")
     w.add_argument("--port", required=True)
     w.add_argument("--baud", type=int, default=1_000_000)
     w.add_argument("--joint", type=int, default=0, help="index in JOINT_NAMES order (0..14)")
@@ -2126,6 +2208,10 @@ def main() -> int:
     w.add_argument("--every", type=float, default=0.2, help="seconds between lines")
     w.add_argument("--imu", action="store_true",
                    help="the IMU instead of a joint: gyro, gravity, roll/pitch/yaw, imu_ready")
+    w.add_argument("--open-session", action="store_true",
+                   help="if the board's session does not read --joint (a `step` leaves one on its "
+                        "own joint), send a read-only hello for that joint alone; a changed session "
+                        "turns torque off, and it is refused while torque is on")
     ag = sub.add_parser("ages", help="the board's age_us over a run, and frame regularity (firmware 0.14)")
     ag.add_argument("--port", required=True)
     ag.add_argument("--baud", type=int, default=1_000_000)
