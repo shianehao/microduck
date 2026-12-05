@@ -14,8 +14,8 @@ servo ranking: 15 servos, best first (static friction of the Feetech set, fitted
   11 s30            3.41    2.56  0.88  0.70      0.81     0.63 s     20  30 (joint 5)  outlier: head/mouth only
   12 s34            3.22    2.41  0.88  0.70      0.84     0.56 s     20  34 (joint 9)
   13 s23            3.69    2.96  0.78  0.64      0.69     0.56 s     20  23 (joint 3)  outlier: head/mouth only
-  14 s32            5.73    4.69  0.77  0.63      0.60     0.60 s     20  32 (joint 7)  outlier: head/mouth only
-  15 s22           11.17    9.87  0.85  0.68      0.21     0.30 s     40  22 (joint 2)  outlier: head/mouth only
+  14 s32            5.04    4.09  0.76  0.62      0.65     0.62 s     40  32 (joint 7)  outlier: head/mouth only
+  15 s22           10.98    9.60  0.87  0.69      0.21     0.31 s     60  22 (joint 2)  outlier: head/mouth only
   P2 = kp 50, medians over the steps used; an outlier is a friction over 2× the median of all labels
 
 suggested assignment, hardest joint first (a pair gets two consecutive ranks, the better to the first ID):
@@ -30,7 +30,7 @@ suggested assignment, hardest joint first (a pair gets two consecutive ranks, th
   left_hip_roll    21  s10            1.70   0.86
   right_hip_yaw    10  s14            2.68   0.75
   left_hip_yaw     20  —                 —
-  neck_pitch       30  s32            5.73   0.77
+  neck_pitch       30  s32            5.04   0.76
   head_pitch       31  s23            3.69   0.78
   head_roll        33  s30            3.41   0.88
   head_yaw         32  s24            3.40   0.91

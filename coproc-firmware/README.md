@@ -1660,7 +1660,8 @@ python3 coproc-firmware/tools/step_analysis.py --rank-dir coproc-firmware/bench/
     --pin s34=34 --json coproc-firmware/bench/2026-12-05-classify/rank.json
 ```
 
-A label is the ID the servo carried that day. `s13` is **not** the servo that was ID 13 on
+The table and the rank files include the recordings taken after the rewiring below: three for
+`s22`, two for `s32`, one for each of the others. A label is the ID the servo carried that day. `s13` is **not** the servo that was ID 13 on
 2026-12-04; that one is `s34`.
 
 | rank | label | static friction F / L, mN·m | `s` F / L | P 2 moved | suggested joint (new ID) |
@@ -1678,17 +1679,17 @@ A label is the ID the servo carried that day. `s13` is **not** the servo that wa
 | 11 | s30 | 3.41 / 2.56 | .88 / .70 | .81 | head_roll (33), outlier |
 | 12 | s34 | 3.22 / 2.41 | .88 / .70 | .84 | mouth (34), pinned |
 | 13 | s23 | 3.69 / 2.96 | .78 / .64 | .69 | head_pitch (31), outlier |
-| 14 | s32 | 5.73 / 4.69 | .77 / .63 | .60 | neck_pitch (30), outlier |
-| 15 | s22 | 11.17 / 9.87 | .85 / .68 | .21 | **none**, outlier |
+| 14 | s32 | 5.04 / 4.09 | .76 / .62 | .65 | neck_pitch (30), outlier |
+| 15 | s22 | 10.98 / 9.60 | .87 / .69 | .21 | **none**, outlier |
 
 - **`left_hip_yaw` (ID 20) is left unfilled and `s22` has no slot.** An outlier (over twice the
   median friction, here 3.39 mN·m) is offered head or mouth joints only; five servos are outliers
   and, with the mouth pinned to `s34`, four such slots remain. `s24` and `s30` are over that line by
   under 1 %. What to do about it is the owner's choice and is not decided here.
 - **`s22` is high, repeatably.** Alone: 10.98 / 9.69 from −2.125 rad at 14:35, 11.36 / 10.05 from
-  −2.039 rad at 15:07 ([`s22/retestA/`](bench/2026-12-05-classify/s22/retestA/), after a full power cycle); the table
-  pools both. About 6.5 times the median, and at P 2 it covers about a fifth of a 0.05 rad step.
-  The two starts are 0.09 rad apart, so the whole travel and that region of it are not told apart.
+  −2.039 rad at 15:07 ([`s22/retestA/`](bench/2026-12-05-classify/s22/retestA/), after a full power cycle), 10.29 / 8.96
+  from +2.031 rad after the rewiring below; the table pools the three. About 6.5 times the median,
+  on both sides of zero, and at P 2 it covers about a fifth of a 0.05 rad step.
 - **`s34` with its 2026-12-04 recordings** (as ID 13 re-tested and rewired, and as ID 34; 140 steps)
   reads 3.08 / 2.30 and moves up to rank 10; the suggested assignment is the same
   ([`rank-with-s34-history.txt`](bench/2026-12-05-classify/rank-with-s34-history.txt)). Its first sitting as ID 13 (5.15)
@@ -1702,6 +1703,41 @@ A label is the ID the servo carried that day. `s13` is **not** the servo that wa
 **Power.** After the fifteen runs, and again after the repeat, the owner did the full power cycle of
 [the commissioning notes](../docs/ideas/hd1910-commissioning.md) §6 (battery and the board's USB);
 the reads after each are the ones above.
+
+**`s22` and `s32` moved to the board end.** They had been at the tail of the bus; the owner rewired
+them to be first. The bus leaves the board end in two branches, from there outwards, as reported
+after the move: `s22 s32 s31 s11 s14 s12 s34 s30 s13` and `s33 s20 s10 s23 s24 s21`. The battery
+was off for the rewiring but the board's USB stayed in, so by
+[the commissioning notes](../docs/ideas/hd1910-commissioning.md) §6 the servos may have been fed
+through the signal line meanwhile; the board's counters, not restarted, held 144085 timeouts and
+one bad frame afterwards, none of them growing over the next 20 s or through the two runs. `check`
+passed 39 ([`check-after-rewire.txt`](bench/2026-12-05-classify/check-after-rewire.txt)). One `step` each, the owner
+typing `torque on`, only gear noise, no abort, torque off confirmed
+([`s22/rewired/`](bench/2026-12-05-classify/s22/rewired/), [`s32/rewired/`](bench/2026-12-05-classify/s32/rewired/)).
+
+| | bus | start, rad | static friction F / L, mN·m | `s` F / L | fit RMSE (Feetech), mrad |
+|---|---|---|---|---|---|
+| s22 | tail | −2.125, −2.039 | 10.98 / 9.69, 11.36 / 10.05 | .83 / .66, .87 / .69 | 2.85, 3.74 |
+| s22 | board end | +2.031 | 10.29 / 8.96 | .87 / .70 | 2.10 |
+| s32 | tail | −1.753 | 5.73 / 4.69 | .77 / .63 | 4.10 |
+| s32 | board end | −1.775 | 4.28 / 3.43 | .74 / .61 | 1.67 |
+
+- **Being at the tail is not what made them high.** `s22` read 6–10 % lower, from the other side
+  of zero; `s32` about 25 % lower from the same angle, and both are still outliers (4.28 is 2.5
+  times the median). A fall of that size is within what one servo has read between sittings, so it
+  is not shown to be the wiring's.
+- **Both fits are tighter after the move** (the other thirteen servos' RMSE are 1.12–2.46 mrad).
+  Why is not shown.
+- **The suggested assignment did not change.**
+- **`watch` after a `step` shows zeros for every other joint.** `watch` sends no `hello`, so the
+  board still holds the step's one-joint session: `watch --joint 7` after `step --joint 2` read
+  0.0000 rad, 0 mA, 0 °C. A read-only `hello` with all fifteen
+  (`all15-after-watch-zeros` in [`read-only-around.txt`](bench/2026-12-05-classify/read-only-around.txt)) brought them
+  back; no timeouts were added, and nothing was wrong with the servo.
+- **After**, a full power cycle (battery and USB): counters from zero, 29850 answers to 1990 reads
+  in 20 s, answers in by 4034–4086 µs, `check` 39 passed
+  ([`check-after-rewire-powercycle.txt`](bench/2026-12-05-classify/check-after-rewire-powercycle.txt)), all fifteen `hw`
+  0, 33–35 °C, torque off.
 
 ### What happened on the bench (2026-12-02)
 
