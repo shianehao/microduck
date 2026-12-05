@@ -1,0 +1,220 @@
+===== stats-after-flash
+2026-12-05 14:25:31
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), writable
+idle for 20 s ...
+{"rx_bytes": 76, "lines": 2, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 2949, "out_overflow": 0, "rx_peak": 38, "rx_ring_peak": 38, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 2711, "drain_max_us": 207, "tick_max_us": 2664, "pump_max_us": 180, "gap_max_us": 84, "rx_isr_max_us": 62, "rx_size_fixed": 0, "connects": 1, "fast_cmds": 0, "frames_paced": 2903, "answer_us": 992, "answer_max_us": 992, "tx_frame_max_us": 2767}
+answers: the longest took 992 us of the loop (the last 992 us); a frame waited in the USB queue up to 2767 us
+bus over the run (counts as differences; masks, read-backs and maxima as at the end, maxima since boot) {"driver": "feetech", "cycles": 1990, "replies": 29850, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 0, "reboots": 0, "cycle_max_us": 5364, "poll_max_us": 388, "stale": 0, "present": 32767, "writable": true, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 5627, "first_us_min": 0, "first_us_max": 56, "first_us_hist": [1990, 0, 0, 0, 0, 0], "done_us_min": 4026, "done_us_max": 4086, "rx_bytes": 630631, "rx_overflow": 0, "uart_rx_bytes": 630631, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 199, "ctl_replies": 199, "ctl_known": 32767, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}
+bus present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order)
+bus answers: 29850 of 1990 reads (1500.0 %), timeouts 0, cut mid-answer 0, late bytes 0 (whole late answers 0, latest 0 us after the request)
+bus bad frames 0 = echo 0 + short 0 + long 0 + id 0 + len 0 + dup 0; junk bytes 0; bad checksum 0
+bus timing after the request: first byte 0..56 us [<100:1990 <200:0 <500:0 <1000:0 <2000:0 >=2000:0], all answers in 4026..4086 us, deadline 5627 us
+bus receive path: the UART received 630631 bytes, the port took 630631 (0 lost on the board: 0 with the DMA ring, firmware 0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), ring overflow 0; UART errors: overrun 0, framing 0, break 0
+bus points to: nothing conclusive
+imu {"driver": "bmi270", "state": "running", "last_error": "", "ready": true, "ready_ms": 1924, "init_ms": 470, "init_attempts": 1, "init_failures": 0, "restarts": 0, "reads": 5807, "samples": 5807, "duplicates": 0, "missed": 0, "i2c_errors": 0, "saturated": 0, "still_windows": 6, "read_max_us": 64, "step_max_us": 1887, "i2c": "twim", "xfer_max_us": 707, "twim_errors": 0, "twim_timeouts": 0, "twim_recoveries": 0, "chip_id": 36, "internal_status": 1, "cross_sense": 0, "bias": [0.003096, 0.001677, 0.002231], "drdy": "paced", "drdy_edges": 5806, "drdy_mismatch": 0, "drdy_skew_us_max": 687}
+imu drdy paced: 3980 edges over the run against 3980 samples the chip made (samples 3980 + missed 0; equal, give or take the start, when the pin is the data-ready), mismatch 0 samples, edge vs sensor time up to 687 us since boot
+imu drdy frames paced 1990 of 1990 sent over the run
+imu drdy means: frames start on every second data-ready edge: servos and IMU at one instant
+cpu over the run (clock dwt): busy 36.1 % (estimate: work above each stage's cheapest pass), spinning 63.9 %; 142678 passes, 6923 a second, mean 144.4 us
+cpu by stage, share of wall time: other 18.3 % (work 1.6 %, cheapest 24.11 us); drain 9.7 % (work 1.3 %, cheapest 12.27 us); bus 17.0 % (work 8.0 %, cheapest 13.05 us); imu 10.8 % (work 6.7 %, cheapest 5.89 us); tick 21.8 % (work 11.7 %, cheapest 14.66 us); pump 13.6 % (work 6.2 %, cheapest 10.61 us); gap 8.7 % (work 0.6 %, cheapest 11.78 us)
+cpu the meter saw 20.609 s of 20.200 s on the host's clock, 20.216 s of mbed's uptime; mbed's idle thread ran 0.0 ms (0.00 %: the loop blocked, time the cycle count does not see)
+cpu USB receive interrupt: 0.00 % over 1 interrupts (inside the stages above, not beside them)
+
+===== all15-before
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'cycles': 4690, 'replies': 70350, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 5788, 'done_us_min': 3478, 'done_us_max': 4086, 'deadline_us': 5627, 'stale': 0}
+{'loop_max_us': 9442, 'tick_max_us': 2664, 'frames': 4688, 'tx_dropped': 0}
+frames in 4 s 394 torque False watchdog limp bus volts 8.033333 torque_read [0, 0, 0, 0]
+slow keys ['temps_c', 'torque_read', 'volts']
+joint id  pos_rad   mA     temp  hw
+    0 20 -3.0373   26.0    34   0
+    1 21 -3.0511   26.0    34   0
+    2 22 -3.1339   19.5    34   0
+    3 23 -3.1186   32.5    34   0
+    4 24 -3.1186   32.5    35   0
+    5 30 +3.1217   26.0    33   0
+    6 31 -3.0250   19.5    33   0
+    7 32 -3.1155   26.0    33   0
+    8 33 -3.1140   26.0    34   0
+    9 34 +2.2734   26.0    33   0
+   10 10 -3.1186   32.5    35   0
+   11 11 -0.1641   26.0    34   0
+   12 12 +0.2638   19.5    33   0
+   13 13 -3.1094   26.0    35   0
+   14 14 -0.5446   26.0    33   0
+hw nonzero in any frame: []
+
+===== all15-after-turn
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'cycles': 17302, 'replies': 259530, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 5788, 'done_us_min': 3478, 'done_us_max': 4087, 'deadline_us': 5627, 'stale': 0}
+{'loop_max_us': 9442, 'tick_max_us': 2664, 'frames': 17300, 'tx_dropped': 0}
+frames in 4 s 394 torque False watchdog limp bus volts 8.033333 torque_read [0, 0, 0, 0]
+slow keys ['temps_c', 'torque_read', 'volts']
+joint id  pos_rad   mA     temp  hw
+    0 20 -3.0373   26.0    34   0
+    1 21 -3.0511   26.0    34   0
+    2 22 -3.1339   19.5    34   0
+    3 23 -3.1186   26.0    35   0
+    4 24 -3.1186   32.5    35   0
+    5 30 +3.1217   26.0    33   0
+    6 31 -3.0250   26.0    34   0
+    7 32 -3.1155   26.0    34   0
+    8 33 -3.1140   26.0    35   0
+    9 34 +2.2734   19.5    33   0
+   10 10 -3.1186   26.0    35   0
+   11 11 -0.1641   26.0    34   0
+   12 12 +0.2638   19.5    33   0
+   13 13 -3.1094   26.0    35   0
+   14 14 -0.5446   19.5    34   0
+hw nonzero in any frame: []
+
+===== all15-after
+2026-12-05 15:02:57
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 5, 'kd_read': 0, 'limit_read': 339, 'cycles': 222298, 'replies': 631910, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 5788, 'done_us_min': 0, 'done_us_max': 4087, 'deadline_us': 5627, 'stale': 0}
+{'loop_max_us': 9442, 'tick_max_us': 2664, 'frames': 222294, 'tx_dropped': 0}
+frames in 4 s 394 torque False watchdog limp bus volts 7.96 torque_read [0, 0, 0, 0]
+slow keys ['temps_c', 'torque_read', 'volts']
+joint id  pos_rad   mA     temp  hw
+    0 20 -1.0907   19.5    35   0
+    1 21 -0.6903   32.5    35   0
+    2 22 -2.6308   19.5    35   0
+    3 23 -2.4943   32.5    35   0
+    4 24 -2.4252   26.0    35   0
+    5 30 +1.2042   26.0    34   0
+    6 31 -1.7411   26.0    35   0
+    7 32 -2.1046   26.0    35   0
+    8 33 -2.0172   19.5    36   0
+    9 34 +2.3899   19.5    34   0
+   10 10 -1.5064   32.5    35   0
+   11 11 +0.8345   26.0    35   0
+   12 12 +1.3070   19.5    34   0
+   13 13 -1.3530   32.5    36   0
+   14 14 +0.9649   26.0    35   0
+hw nonzero in any frame: []
+
+===== stats-after-powercycle
+2026-12-05 15:03:53
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), writable
+idle for 20 s ...
+{"rx_bytes": 76, "lines": 2, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 2829, "out_overflow": 0, "rx_peak": 38, "rx_ring_peak": 38, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 2719, "drain_max_us": 224, "tick_max_us": 2671, "pump_max_us": 196, "gap_max_us": 170, "rx_isr_max_us": 61, "rx_size_fixed": 0, "connects": 1, "fast_cmds": 0, "frames_paced": 2783, "answer_us": 993, "answer_max_us": 993, "tx_frame_max_us": 2752}
+answers: the longest took 993 us of the loop (the last 993 us); a frame waited in the USB queue up to 2752 us
+bus over the run (counts as differences; masks, read-backs and maxima as at the end, maxima since boot) {"driver": "feetech", "cycles": 1990, "replies": 29850, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 0, "reboots": 0, "cycle_max_us": 5370, "poll_max_us": 387, "stale": 0, "present": 32767, "writable": true, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 5627, "first_us_min": 1, "first_us_max": 56, "first_us_hist": [1990, 0, 0, 0, 0, 0], "done_us_min": 4030, "done_us_max": 4086, "rx_bytes": 630631, "rx_overflow": 0, "uart_rx_bytes": 630631, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 199, "ctl_replies": 199, "ctl_known": 32767, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}
+bus present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order)
+bus answers: 29850 of 1990 reads (1500.0 %), timeouts 0, cut mid-answer 0, late bytes 0 (whole late answers 0, latest 0 us after the request)
+bus bad frames 0 = echo 0 + short 0 + long 0 + id 0 + len 0 + dup 0; junk bytes 0; bad checksum 0
+bus timing after the request: first byte 1..56 us [<100:1990 <200:0 <500:0 <1000:0 <2000:0 >=2000:0], all answers in 4030..4086 us, deadline 5627 us
+bus receive path: the UART received 630631 bytes, the port took 630631 (0 lost on the board: 0 with the DMA ring, firmware 0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), ring overflow 0; UART errors: overrun 0, framing 0, break 0
+bus points to: nothing conclusive
+imu {"driver": "bmi270", "state": "running", "last_error": "", "ready": true, "ready_ms": 1510, "init_ms": 470, "init_attempts": 1, "init_failures": 0, "restarts": 0, "reads": 5565, "samples": 5565, "duplicates": 0, "missed": 0, "i2c_errors": 0, "saturated": 0, "still_windows": 27, "read_max_us": 78, "step_max_us": 1868, "i2c": "twim", "xfer_max_us": 695, "twim_errors": 0, "twim_timeouts": 0, "twim_recoveries": 0, "chip_id": 36, "internal_status": 1, "cross_sense": 0, "bias": [0.004034, 0.001909, 0.001862], "drdy": "paced", "drdy_edges": 5564, "drdy_mismatch": 0, "drdy_skew_us_max": 676}
+imu drdy paced: 3980 edges over the run against 3980 samples the chip made (samples 3980 + missed 0; equal, give or take the start, when the pin is the data-ready), mismatch 0 samples, edge vs sensor time up to 676 us since boot
+imu drdy frames paced 1990 of 1990 sent over the run
+imu drdy means: frames start on every second data-ready edge: servos and IMU at one instant
+cpu over the run (clock dwt): busy 36.0 % (estimate: work above each stage's cheapest pass), spinning 64.0 %; 142811 passes, 6927 a second, mean 144.4 us
+cpu by stage, share of wall time: other 18.3 % (work 1.6 %, cheapest 24.11 us); drain 9.7 % (work 1.2 %, cheapest 12.27 us); bus 17.1 % (work 8.0 %, cheapest 13.05 us); imu 10.8 % (work 6.7 %, cheapest 5.89 us); tick 21.8 % (work 11.7 %, cheapest 14.66 us); pump 13.6 % (work 6.2 %, cheapest 10.61 us); gap 8.7 % (work 0.5 %, cheapest 11.78 us)
+cpu the meter saw 20.616 s of 20.200 s on the host's clock, 20.217 s of mbed's uptime; mbed's idle thread ran 0.0 ms (0.00 %: the loop blocked, time the cycle count does not see)
+cpu USB receive interrupt: 0.00 % over 1 interrupts (inside the stages above, not beside them)
+
+===== all15-after-powercycle
+2026-12-05 15:04:22
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'cycles': 3841, 'replies': 57615, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 5700, 'done_us_min': 3437, 'done_us_max': 4087, 'deadline_us': 5599, 'stale': 0}
+{'loop_max_us': 6303, 'tick_max_us': 2671, 'frames': 3840, 'tx_dropped': 0}
+frames in 4 s 394 torque False watchdog limp bus volts 7.960001 torque_read [0, 0, 0, 0]
+slow keys ['temps_c', 'torque_read', 'volts']
+joint id  pos_rad   mA     temp  hw
+    0 20 -1.0907   26.0    35   0
+    1 21 -0.6934   19.5    34   0
+    2 22 -2.6277   32.5    35   0
+    3 23 -2.4943   26.0    35   0
+    4 24 -2.4252   26.0    35   0
+    5 30 +1.2042   26.0    34   0
+    6 31 -1.7411   32.5    34   0
+    7 32 -2.1046   26.0    34   0
+    8 33 -2.0172   26.0    36   0
+    9 34 +2.3899   19.5    33   0
+   10 10 -1.5064   26.0    35   0
+   11 11 +0.8360   26.0    35   0
+   12 12 +1.3070   26.0    34   0
+   13 13 -1.3514   26.0    36   0
+   14 14 +0.9649   19.5    35   0
+hw nonzero in any frame: []
+
+===== all15-after-s22
+2026-12-05 15:08:53
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'cycles': 30523, 'replies': 317621, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 5700, 'done_us_min': 0, 'done_us_max': 4090, 'deadline_us': 5627, 'stale': 0}
+{'loop_max_us': 6303, 'tick_max_us': 2671, 'frames': 30522, 'tx_dropped': 0}
+frames in 4 s 394 torque False watchdog limp bus volts 7.940001 torque_read [0, 0, 0, 0]
+slow keys ['temps_c', 'torque_read', 'volts']
+joint id  pos_rad   mA     temp  hw
+    0 20 -1.0907   26.0    35   0
+    1 21 -0.6934   26.0    35   0
+    2 22 -2.0494   26.0    35   0
+    3 23 -2.4943   26.0    35   0
+    4 24 -2.4252   26.0    35   0
+    5 30 +1.2042   26.0    34   0
+    6 31 -1.7273   26.0    34   0
+    7 32 -2.1062   26.0    35   0
+    8 33 -2.0172   19.5    36   0
+    9 34 +2.3899   19.5    34   0
+   10 10 -1.5064   26.0    35   0
+   11 11 +0.8360   26.0    35   0
+   12 12 +1.3070   26.0    34   0
+   13 13 -1.3514   26.0    36   0
+   14 14 +0.9649   19.5    35   0
+hw nonzero in any frame: []
+
+===== stats-after-powercycle2
+2026-12-05 15:10:05
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), writable
+idle for 20 s ...
+{"rx_bytes": 76, "lines": 2, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 2818, "out_overflow": 0, "rx_peak": 38, "rx_ring_peak": 38, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 2719, "drain_max_us": 207, "tick_max_us": 2672, "pump_max_us": 203, "gap_max_us": 154, "rx_isr_max_us": 62, "rx_size_fixed": 0, "connects": 1, "fast_cmds": 0, "frames_paced": 2772, "answer_us": 985, "answer_max_us": 985, "tx_frame_max_us": 2760}
+answers: the longest took 985 us of the loop (the last 985 us); a frame waited in the USB queue up to 2760 us
+bus over the run (counts as differences; masks, read-backs and maxima as at the end, maxima since boot) {"driver": "feetech", "cycles": 1990, "replies": 29850, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 0, "reboots": 0, "cycle_max_us": 5362, "poll_max_us": 387, "stale": 0, "present": 32767, "writable": true, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 5627, "first_us_min": 1, "first_us_max": 56, "first_us_hist": [1990, 0, 0, 0, 0, 0], "done_us_min": 4027, "done_us_max": 4088, "rx_bytes": 630631, "rx_overflow": 0, "uart_rx_bytes": 630631, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 199, "ctl_replies": 199, "ctl_known": 32767, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}
+bus present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order)
+bus answers: 29850 of 1990 reads (1500.0 %), timeouts 0, cut mid-answer 0, late bytes 0 (whole late answers 0, latest 0 us after the request)
+bus bad frames 0 = echo 0 + short 0 + long 0 + id 0 + len 0 + dup 0; junk bytes 0; bad checksum 0
+bus timing after the request: first byte 1..56 us [<100:1990 <200:0 <500:0 <1000:0 <2000:0 >=2000:0], all answers in 4027..4088 us, deadline 5627 us
+bus receive path: the UART received 630631 bytes, the port took 630631 (0 lost on the board: 0 with the DMA ring, firmware 0.12; through mbed's driver, a `mbedrx` build, up to 32 may be in transit), ring overflow 0; UART errors: overrun 0, framing 0, break 0
+bus points to: nothing conclusive
+imu {"driver": "bmi270", "state": "running", "last_error": "", "ready": true, "ready_ms": 1769, "init_ms": 470, "init_attempts": 1, "init_failures": 0, "restarts": 0, "reads": 5543, "samples": 5543, "duplicates": 0, "missed": 0, "i2c_errors": 0, "saturated": 0, "still_windows": 26, "read_max_us": 79, "step_max_us": 1864, "i2c": "twim", "xfer_max_us": 708, "twim_errors": 0, "twim_timeouts": 0, "twim_recoveries": 0, "chip_id": 36, "internal_status": 1, "cross_sense": 0, "bias": [0.004272, 0.000649, 0.002943], "drdy": "paced", "drdy_edges": 5542, "drdy_mismatch": 0, "drdy_skew_us_max": 688}
+imu drdy paced: 3980 edges over the run against 3980 samples the chip made (samples 3980 + missed 0; equal, give or take the start, when the pin is the data-ready), mismatch 0 samples, edge vs sensor time up to 688 us since boot
+imu drdy frames paced 1990 of 1990 sent over the run
+imu drdy means: frames start on every second data-ready edge: servos and IMU at one instant
+cpu over the run (clock dwt): busy 36.0 % (estimate: work above each stage's cheapest pass), spinning 64.0 %; 142780 passes, 6926 a second, mean 144.4 us
+cpu by stage, share of wall time: other 18.3 % (work 1.6 %, cheapest 24.12 us); drain 9.7 % (work 1.3 %, cheapest 12.27 us); bus 17.0 % (work 8.0 %, cheapest 13.02 us); imu 10.8 % (work 6.7 %, cheapest 5.89 us); tick 21.9 % (work 11.7 %, cheapest 14.66 us); pump 13.6 % (work 6.2 %, cheapest 10.61 us); gap 8.7 % (work 0.5 %, cheapest 11.78 us)
+cpu the meter saw 20.617 s of 20.200 s on the host's clock, 20.217 s of mbed's uptime; mbed's idle thread ran 0.0 ms (0.00 %: the loop blocked, time the cycle count does not see)
+cpu USB receive interrupt: 0.00 % over 1 interrupts (inside the stages above, not beside them)
+
+===== all15-after-powercycle2
+2026-12-05 15:10:34
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 32, 'kd_read': 40, 'limit_read': 1000, 'cycles': 3831, 'replies': 57465, 'timeouts': 0, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 5811, 'done_us_min': 4027, 'done_us_max': 4088, 'deadline_us': 5627, 'stale': 0}
+{'loop_max_us': 11770, 'tick_max_us': 9994, 'frames': 3830, 'tx_dropped': 0}
+frames in 4 s 394 torque False watchdog limp bus volts 7.940001 torque_read [0, 0, 0, 0]
+slow keys ['temps_c', 'torque_read', 'volts']
+joint id  pos_rad   mA     temp  hw
+    0 20 -1.0907   19.5    35   0
+    1 21 -0.6934   26.0    35   0
+    2 22 -2.7949   26.0    35   0
+    3 23 -2.4943   19.5    35   0
+    4 24 -2.4252   32.5    35   0
+    5 30 +1.2042   32.5    34   0
+    6 31 -1.7273   26.0    34   0
+    7 32 -2.1062   32.5    34   0
+    8 33 -2.0172   26.0    35   0
+    9 34 +2.3899   19.5    33   0
+   10 10 -1.5064   32.5    35   0
+   11 11 +0.8360   26.0    35   0
+   12 12 +1.3070   26.0    34   0
+   13 13 -1.3514   26.0    36   0
+   14 14 +0.9649   26.0    35   0
+hw nonzero in any frame: []
+
