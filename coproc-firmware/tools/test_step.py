@@ -315,8 +315,30 @@ class NeverWritable(ct.Fake):
     def bus(self):
         return dict(super().bus(), writable=False)
 
-ct.Fake = {"bench-timing": BenchTiming, "never-on": NeverOn,
-           "never-writable": NeverWritable}[sys.argv[1]]
+def turn(fake, q):
+    """Every simulated horn at `q`, as if turned by hand."""
+    for j in fake.joints:
+        j.q = j.q_smooth = q
+    fake.positions = [q] * ct.NUM_JOINTS
+
+class NearPi(ct.Fake):
+    """Horns resting near the encoder's wrap, as eleven of fifteen did on the bench."""
+    def __init__(self, *a):
+        super().__init__(*a)
+        turn(self, -3.0)
+
+class TurnedAfterThePrompt(ct.Fake):
+    """A start `step` accepts, and a horn turned toward the wrap by the time cmds flow."""
+    def __init__(self, *a):
+        super().__init__(*a)
+        turn(self, 2.65)
+    def cmd(self, rid, p):
+        super().cmd(rid, p)
+        if self.cmds == 1:
+            turn(self, 2.75)
+
+ct.Fake = {"bench-timing": BenchTiming, "never-on": NeverOn, "never-writable": NeverWritable,
+           "near-pi": NearPi, "turned": TurnedAfterThePrompt}[sys.argv[1]]
 sys.argv = [ct.__file__, "fake", *sys.argv[3:]]
 sys.exit(ct.main())
 '''
@@ -554,6 +576,47 @@ class StepServoNeverReadsTorqueOn(FakeStep):
             meta = json.load(f)["meta"]
         self.assertEqual(meta["abort"], "the servo does not read torque on")
         self.assertTrue(meta["torque_off_confirmed"])
+
+
+class StepStartNearTheWrap(FakeStep):
+    """±π is the encoder's 0/4095: a start there is refused before the prompt."""
+
+    variant = "near-pi"
+
+    def test_refused_before_the_prompt(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("step: refused: joint 12 starts at -3.0000 rad", p.stderr)
+        self.assertIn("with torque off, turn the horn to within ±2.69 rad", p.stderr)
+        self.assertNotIn("Type 'torque on'", p.stdout)
+        self.assertNotIn("step: torque on at", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(out, "run.json")))
+
+
+class StepTurnedTowardTheWrap(FakeStep):
+    variant = "turned"
+
+    def test_checked_again_before_torque_comes_on(self):
+        p, out = self.step("--i-am-at-the-bench", "--allow-fake", "--no-analysis")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("step: ABORT: joint 12 is now at +2.7500 rad", p.stderr)
+        self.assertNotIn("step: torque on at", p.stdout)
+        with open(os.path.join(out, "run.json")) as f:
+            rec = json.load(f)
+        self.assertEqual(rec["segments"], [])
+        self.assertFalse(any(f["torque"] for f in rec["frames"]))
+
+
+class StartMargin(unittest.TestCase):
+    def test_the_window_and_the_guard_stay_inside_the_encoders_turn(self):
+        import coproc_tool as ct
+        for q in (0.0, 2.69, -2.69):
+            self.assertIsNone(ct.step_start_problem(0, q, 0.35), q)
+        for q in (2.70, -2.70, 3.1416, -3.1416, float("nan")):
+            self.assertIsNotNone(ct.step_start_problem(0, q, 0.35), q)
+        # A wider abort window needs more room.
+        self.assertIsNone(ct.step_start_problem(0, 2.54, ct.STEP_MAX_WINDOW))
+        self.assertIsNotNone(ct.step_start_problem(0, 2.55, ct.STEP_MAX_WINDOW))
 
 
 if __name__ == "__main__":

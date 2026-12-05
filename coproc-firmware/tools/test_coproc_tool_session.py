@@ -1,17 +1,23 @@
 """Tests for the session in `coproc_tool.py` (protocol 6, coproc.md §3.1.1): the fake co-processor's
-model of hello's `present` and `write`, the hellos the tool sends, and `check --present/--write`
-against the fake. `step`'s own narrowing is in test_step.py. Nothing here opens a real serial port.
+model of hello's `present` and `write`, the hellos the tool sends, `check --present/--write`
+against the fake, and `watch` on a joint outside the session. `step`'s own narrowing is in
+test_step.py. Nothing here opens a real serial port.
 
     python3 -m unittest coproc-firmware/tools/test_coproc_tool_session.py      (from the repository root)
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -155,6 +161,152 @@ class CheckSession(unittest.TestCase):
         self.assertIn("session: present 0x1000: joints 12 (JOINT_IDS order), writable", out)
         self.assertIn("PASS the session's present is hello's", out)
         self.assertIn("PASS torque true brings it back", out)
+
+
+class FakeLink:
+    """A `Fake` behind the tool's `Link`, in this process: it streams a `state` at every read, and
+    keeps every request the tool wrote."""
+
+    def __init__(self, f: ct.Fake):
+        self.fake, self.sent, self.closed = f, [], False
+        self.lock = threading.Lock()
+
+    def read(self):
+        time.sleep(0.01)
+        if self.closed:
+            raise OSError("closed")
+        with self.lock:
+            self.fake.state()
+            data = b"".join(self.fake.out)
+            self.fake.out.clear()
+        return data
+
+    def write(self, data):
+        with self.lock:
+            self.sent.append(json.loads(data))
+            self.fake.line(data)
+
+
+class NoWritable(ct.Fake):
+    """A firmware 0.16..0.21: `stats` and `bus.present`, no sessions."""
+
+    def bus(self):
+        bus = super().bus()
+        del bus["writable"]
+        return bus
+
+
+class NoStats(ct.Fake):
+    """A firmware before 0.16: `stats` is method-not-found."""
+
+    def stats(self, rid, p):
+        self.error(rid, -32601, "method not found")
+
+
+class Watch(unittest.TestCase):
+    """`watch` listens, whatever the session the last host left, and never prints the 0 of a joint
+    the board does not read."""
+
+    def narrowed(self, joint=2) -> ct.Fake:
+        """A board as `step --joint` leaves it: a writable session on that joint alone."""
+        f = fake()
+        say(f, "hello", 1, {"protocol": 6, "write": True, "present": 1 << joint})
+        f.out.clear()
+        f.positions = [0.5] * ct.NUM_JOINTS
+        return f
+
+    def watch(self, f: ct.Fake, *extra):
+        link = FakeLink(f)
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["coproc_tool.py", "watch", "--port", "unused", "--seconds", "0.2", "--every", "0.05",
+                *extra]
+        try:
+            with mock.patch.object(ct, "Link", lambda *a: link), mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = ct.main()
+        finally:
+            link.closed = True
+        return rc, out.getvalue(), err.getvalue(), link.sent
+
+    def methods(self, sent):
+        return [m["method"] for m in sent]
+
+    def test_a_joint_in_the_session_is_watched_without_a_hello(self):
+        f = self.narrowed()
+        for extra in ((), ("--open-session",)):  # nothing to open: no hello either way
+            rc, out, err, sent = self.watch(f, "--joint", "2", *extra)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("joint 2: +0.5000 rad", out)
+            self.assertEqual(self.methods(sent), ["stats"])
+            self.assertTrue(f.session_writable)
+
+    def test_a_joint_outside_the_session_is_refused_not_printed_as_zero(self):
+        f = self.narrowed()
+        rc, out, err, sent = self.watch(f, "--joint", "7")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("joint 7:", out)
+        self.assertIn("session: present 0x0004: joints 2", out)
+        self.assertIn("joint 7 is not in the board's session", err)
+        self.assertIn("--open-session", err)
+        self.assertEqual(self.methods(sent), ["stats"])
+        self.assertEqual((f.session_present, f.session_writable), (1 << 2, True))
+
+    def test_open_session_is_read_only_on_that_joint_alone(self):
+        f = self.narrowed()
+        rc, out, err, sent = self.watch(f, "--joint", "7", "--open-session")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.methods(sent), ["stats", "hello"])
+        # No write, and no watchdog durations: those stay as they were.
+        self.assertEqual(sent[1]["params"], {"protocol": ct.PROTOCOL, "present": 1 << 7})
+        self.assertEqual((f.session_present, f.session_writable), (1 << 7, False))
+        self.assertIs(f.torque, False)
+        self.assertIn("joint 7: +0.5000 rad", out)
+        self.assertNotIn("joint 7: +0.0000", out)  # no frame from the session before
+
+    def test_open_session_never_drops_a_torqued_robot(self):
+        f = self.narrowed()
+        f.torque = True
+        rc, out, err, sent = self.watch(f, "--joint", "7", "--open-session")
+        self.assertEqual(rc, 1)
+        self.assertIn("torque is on", err)
+        self.assertEqual(self.methods(sent), ["stats"])
+        self.assertIs(f.torque, True)
+
+    def test_open_session_on_a_joint_the_build_does_not_drive(self):
+        rc, out, err, sent = self.watch(fake(present=0x1000), "--joint", "7", "--open-session")
+        self.assertEqual(rc, 1)
+        self.assertIn("names joints this build does not drive", err)
+        self.assertNotIn("joint 7:", out)
+
+    def test_a_firmware_without_sessions_is_not_sent_a_hello(self):
+        rc, out, err, sent = self.watch(NoWritable(50.0, present=0x1000), "--joint", "7",
+                                        "--open-session")
+        self.assertEqual(rc, 1)
+        self.assertIn("this build does not read joint 7", err)
+        self.assertEqual(self.methods(sent), ["stats"])
+        rc, out, err, sent = self.watch(NoWritable(50.0, present=0x1000), "--joint", "12")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("joint 12:", out)
+
+    def test_a_firmware_without_stats_is_served(self):
+        rc, out, err, sent = self.watch(NoStats(50.0), "--joint", "7")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("cannot tell whether joint 7 is read", err)
+        self.assertIn("joint 7:", out)
+        self.assertEqual(self.methods(sent), ["stats"])
+
+    def test_imu_sends_nothing_whatever_the_session(self):
+        rc, out, err, sent = self.watch(self.narrowed(), "--imu")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("imu_ready True", out)
+        self.assertEqual(sent, [])
+
+    def test_a_joint_out_of_range(self):
+        for j in ("-1", "15"):
+            rc, _, err, sent = self.watch(fake(), "--joint", j)
+            self.assertEqual(rc, 2)
+            self.assertIn("is not 0..14", err)
+            self.assertEqual(sent, [])
 
 
 if __name__ == "__main__":
