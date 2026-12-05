@@ -1,0 +1,54 @@
+servo ranking: 15 servos, best first (static friction of the Feetech set, fitted, mN·m; servos within 10% of the lowest of their group by s)
+
+  #  label        fric F  fric L   s F   s L  P2 moved  P2 settle  steps  recorded as
+   1 s11            0.62    0.46  0.92  0.73      0.94     0.48 s     20  11
+   2 s12            0.65    0.48  0.87  0.69      0.94     0.52 s     20  12
+   3 s20            0.80    0.59  0.87  0.70      0.94     0.56 s     20  20 (joint 0)
+   4 s31            0.82    0.61  0.84  0.67      0.94     0.62 s     20  31 (joint 6)
+   5 s13            1.10    0.81  0.87  0.69      0.94     0.59 s     20  13
+   6 s33            1.03    0.73  0.86  0.68      0.93     0.56 s     20  33 (joint 8)
+   7 s21            1.23    0.88  0.99  0.78      0.93     0.46 s     20  21 (joint 1)
+   8 s10            1.70    1.28  0.86  0.69      0.88     0.58 s     20  10
+   9 s14            2.68    2.15  0.75  0.62      0.79     0.65 s     20  14
+  10 s24            3.40    2.54  0.91  0.71      0.81     0.54 s     20  24 (joint 4)  outlier: head/mouth only
+  11 s30            3.41    2.56  0.88  0.70      0.81     0.63 s     20  30 (joint 5)  outlier: head/mouth only
+  12 s34            3.22    2.41  0.88  0.70      0.84     0.56 s     20  34 (joint 9)
+  13 s23            3.69    2.96  0.78  0.64      0.69     0.56 s     20  23 (joint 3)  outlier: head/mouth only
+  14 s32            5.04    4.09  0.76  0.62      0.65     0.62 s     40  32 (joint 7)  outlier: head/mouth only
+  15 s22           10.98    9.60  0.87  0.69      0.21     0.31 s     60  22 (joint 2)  outlier: head/mouth only
+  P2 = kp 50, medians over the steps used; an outlier is a friction over 2× the median of all labels
+
+suggested assignment, hardest joint first (a pair gets two consecutive ranks, the better to the first ID):
+  joint            ID  label        fric F    s F
+  right_knee       13  s11            0.62   0.92
+  left_knee        23  s12            0.65   0.87
+  right_hip_pitch  12  s20            0.80   0.87
+  left_hip_pitch   22  s31            0.82   0.84
+  right_ankle      14  s13            1.10   0.87
+  left_ankle       24  s33            1.03   0.86
+  right_hip_roll   11  s21            1.23   0.99
+  left_hip_roll    21  s10            1.70   0.86
+  right_hip_yaw    10  s14            2.68   0.75
+  left_hip_yaw     20  —                 —
+  neck_pitch       30  s32            5.04   0.76
+  head_pitch       31  s23            3.69   0.78
+  head_roll        33  s30            3.41   0.88
+  head_yaw         32  s24            3.40   0.91
+  mouth            34  s34            3.22   0.88
+  unfilled: 20 (left_hip_yaw)
+  no slot for: s22
+
+renumbering (one servo on the bus at a time; a label's last recorded ID → its new one):
+  s11: 11 → 13
+  s12: 12 → 23
+  s20: 20 → 12
+  s31: 31 → 22
+  s13: 13 → 14
+  s33: 33 → 24
+  s21: 21 → 11
+  s10: 10 → 21
+  s14: 14 → 10
+  s32: 32 → 30
+  s23: 23 → 31
+  s30: 30 → 33
+  s24: 24 → 32

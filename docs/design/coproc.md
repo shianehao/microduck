@@ -1159,7 +1159,8 @@ cause unknown, and all five kept recordings pooled give 0.90 (0.71). `s` falls s
 Three more servos (IDs 11, 13, 14, the README's step 5) give the same kp/128 verdict with free
 scales of 0.92 / 0.82 / 0.79 (0.72 / 0.66 / 0.65) against this one's 0.90 (0.71), and one of them,
 13, shows 4–8 times the others' friction on the free horn (2.4–4.4 times when re-tested the same
-day).
+day). Fifteen servos ranked on 2026-12-05 keep that verdict, with free scales of 0.75–0.99
+(0.62–0.78) and static friction of 0.62–5.7 mN·m, one at 11 (the README's step 5).
 
 **Read-only builds and partial buses**, for the bench: `COPROC_FEETECH_READ_ONLY` (default 1 when the
 driver is built) refuses goals, torque on, gain and torque limit with a bus error and sends nothing
@@ -1175,7 +1176,7 @@ direction table; whether a missing servo in a sync read delays the ones after it
 board's own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit
 (step 5 stayed far below it); whether the gain follows the supply, and the servo's friction under
 load, which a free horn's small steps cannot show (above: the gain scale itself is answered, kp/128,
-on four servos).
+on fifteen servos).
 
 ### 6.6 The BMI270 and the fusion
 

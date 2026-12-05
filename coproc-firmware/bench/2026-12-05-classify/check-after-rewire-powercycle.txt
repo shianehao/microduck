@@ -1,0 +1,41 @@
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: the build's joints, read-only)
+PASS hello is answered with a result carrying protocol: {"id": 1, "result": {"protocol": 6, "firmware": "microduck-coproc/0.22 usbfix feetech", "link": {"rx_bytes": 185, "lines": 3, "garbled": 0, "overlong": 0, "partial": 0, "errors": 0, "frames": 2690, "out_overflow": 0, "rx_peak": 64, "rx_ring_peak": 109, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 2720, "drain_max_us": 207, "tick_max_us": 2672, "pump_max_us": 203, "gap_max_us": 163, "rx_isr_max_us": 73, "rx_size_fixed": 0, "connects": 2, "fast_cmds": 0, "frames_paced": 2644, "answer_us": 997, "answer_max_us": 997, "tx_frame_max_us": 2770}, "bus": {"driver": "feetech", "cycles": 2691, "replies": 40375, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 0, "reboots": 0, "cycle_max_us": 5409, "poll_max_us": 387, "stale": 0, "present": 32767, "writable": false, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 5627, "first_us_min": 2, "first_us_max": 56, "first_us_hist": [2692, 0, 0, 0, 0, 0], "done_us_min": 4034, "done_us_max": 4086, "rx_bytes": 853087, "rx_overflow": 0, "uart_rx_bytes": 853087, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 269, "ctl_replies": 269, "ctl_known": 32767, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}, "imu": {"driver": "bmi270", "state": "running", "last_error": "", "ready": true, "ready_ms": 1510, "init_ms": 470, "init_attempts": 1, "init_failures": 0, "restarts": 0, "reads": 5292, "samples": 5291, "duplicates": 1, "missed": 0, "i2c_errors": 0, "saturated": 0, "still_windows": 23, "read_max_us": 79, "step_max_us": 1866, "i2c": "twim", "xfer_max_us": 696, "twim_errors": 0, "twim_timeouts": 0, "twim_recoveries": 0, "chip_id": 36, "internal_status": 1, "cross_sense": 0, "bias": [0.004113, 0.001007, 0.002653], "drdy": "paced", "drdy_edges": 5290, "drdy_mismatch": 0, "drdy_skew_us_max": 675}, "cpu": {"clock": "dwt", "passes": 197207, "us": [5159463, 2717663, 4770514, 3229450, 6111035, 3422073, 2470199, 0], "min_ns": [24109, 12265, 13046, 5890, 14656, 10609, 11781, 0], "rx_isr_us": 260, "rx_isrs": 4, "os_uptime_us": 27352569, "os_idle_us": 9552}}}
+PASS the session is read-only (no --write): bus.writable False
+PASS state streams at >= 50 Hz: 98.9 Hz over 198 frames
+PASS every state has the shape the host parses: 198 frames
+PASS seq counts up by one per frame: 2691..2888
+PASS the gyro is not a frozen block (§3.3.1): 137 distinct readings
+PASS slow arrives about once a second: 2 in 2 s
+PASS imu_ready is reported: True
+PASS a ready IMU's gravity and quat are unit and agree (§6.6): 198 ready frames
+PASS every state reports torque (protocol 2): False
+PASS applied reaches the last cmd id sent, ids with gaps: last id 63, worst lag 2 cmds
+PASS applied never trails the host by more than ten cmds: worst 2
+PASS watchdog is ok while cmds flow: ['ok']
+PASS a smaller id (a new host) is applied, not ignored
+PASS an unknown method is answered -32601 with its id: {"id": 64, "error": {"code": -32601, "message": "method not found"}}
+PASS stats is answered with a result (or -32601 on a firmware before 0.16): {"id": 65, "result": {"link": {"rx_bytes": 11739, "lines": 56, "garbled": 0, "overlong": 0, "partial": 0, "errors": 1, "frames": 2990, "out_overflow": 0, "rx_peak": 64, "rx_ring_peak": 225, "rx_ring_full": 0, "tx_dropped": 0, "loop_max_us": 2720, "drain_max_us": 1588, "tick_max_us": 2672, "pump_max_us": 872, "gap_max_us": 674, "rx_isr_max_us": 76, "rx_size_fixed": 0, "connects": 2, "fast_cmds": 51, "frames_paced": 2944, "answer_us": 1077, "answer_max_us": 1077, "tx_frame_max_us": 9151}, "bus": {"driver": "feetech", "cycles": 2991, "replies": 44865, "timeouts": 0, "bad_checksum": 0, "bad_frames": 0, "echo_seen": 0, "queue_full": 0, "refused": 0, "reboots": 0, "cycle_max_us": 5409, "poll_max_us": 847, "stale": 0, "present": 32767, "writable": false, "bad_echo": 0, "bad_short": 0, "bad_long": 0, "bad_id": 0, "bad_len": 0, "bad_dup": 0, "junk_bytes": 0, "cut": 0, "late_bytes": 0, "late_packets": 0, "late_us_max": 0, "deadline_us": 5627, "first_us_min": 0, "first_us_max": 56, "first_us_hist": [2991, 0, 0, 0, 0, 0], "done_us_min": 3476, "done_us_max": 4086, "rx_bytes": 947827, "rx_overflow": 0, "uart_rx_bytes": 947827, "uart_overrun": 0, "uart_framing": 0, "uart_break": 0, "ctl_reads": 298, "ctl_replies": 298, "ctl_known": 32767, "torque_read": 0, "ctl_mismatch": 0, "kp_read": 32, "kd_read": 40, "limit_read": 1000}, "imu": {"driver": "bmi270", "state": "running", "last_error": "", "ready": true, "ready_ms": 1510, "init_ms": 470, "init_attempts": 1, "init_failures": 0, "restarts": 0, "reads": 5890, "samples": 5889, "duplicates": 1, "missed": 0, "i2c_errors": 0, "saturated": 0, "still_windows": 26, "read_max_us": 79, "step_max_us": 1866, "i2c": "twim", "xfer_max_us": 708, "twim_errors": 0, "twim_timeouts": 0, "twim_recoveries": 0, "chip_id": 36, "internal_status": 1, "cross_sense": 0, "bias": [0.00395, 0.000965, 0.002816], "drdy": "paced", "drdy_edges": 5888, "drdy_mismatch": 0, "drdy_skew_us_max": 693}, "cpu": {"clock": "dwt", "passes": 218187, "us": [5719278, 3037086, 5293476, 3561662, 6790396, 3840914, 2735616, 0], "min_ns": [24109, 12265, 13046, 5890, 14656, 10609, 11781, 0], "rx_isr_us": 14749, "rx_isrs": 210, "os_uptime_us": 30390777, "os_idle_us": 9552}}}
+PASS a stats result carries counter objects and no identity: {"link": {"rx_bytes": 11739, "lines": 56, "garbled": 0, "overlong": 0, "partial": 0, "errors": 1, "frames": 2990, "out_overflow": 0, "rx_peak": 64, "rx_ring_peak": 225, "rx_ring_full": 0, "tx_dropped"
+PASS bus.present is a bitmask of the joints: 32767
+PASS a cmd with 14 targets is answered -32602: {"id": 66, "error": {"code": -32602, "message": "targets has 14 entries, not 15 (215-byte line)"}}
+PASS a refused cmd is not applied: applied 3, before 3
+PASS a cmd with a non-integer kp is answered -32602
+PASS a hello whose present names a joint outside the build is answered -32602: {"id": 68, "error": {"code": -32602, "message": "present 0x8000 names joints this build does not drive (0x7fff)"}}
+PASS a hello whose write is not a bool is answered -32602: {"id": 69, "error": {"code": -32602, "message": "write must be a bool"}}
+PASS a reboot of an unknown servo is answered -32602: {"id": 70, "error": {"code": -32602, "message": "no servo 99"}}
+PASS a request without a method is answered -32600: {"id": 71, "error": {"code": -32600, "message": "no method"}}
+PASS a line that is not JSON is answered -32700: {"id": null, "error": {"code": -32700, "message": "parse error (9-byte line)"}}
+PASS an over-long line costs one line: the next is served
+PASS the stream carries on after bad lines
+PASS hold at the default 100 ms / 2 s after the last cmd: 106 ms (want 95..150)
+PASS limp at the default 100 ms / 2 s after the last cmd: 2006 ms (want 1995..2050)
+PASS a hello with other durations is accepted
+PASS hold at hello's 150 ms / 800 ms after the last cmd: 158 ms (want 145..200)
+PASS limp at hello's 150 ms / 800 ms after the last cmd: 808 ms (want 795..850)
+PASS after limp, state reports torque false: torque False
+PASS a cmd after limp returns the watchdog to ok: ok
+PASS after limp, a cmd with torque null leaves torque off: torque False
+PASS torque false keeps it off: torque False
+PASS read-only session: torque true is refused, torque stays off: torque False
+PASS read-only session: and the cmd is answered code 1, saying why: {"id": 157, "error": {"code": 1, "message": "read-only session: goals, torque on, gain and torque limit are refused (hello without \"write\":true, or a read-only build)"}}
+PASSED: 0 check(s) failed
