@@ -1141,7 +1141,9 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    twice the median is flagged "outlier: head/mouth only" (servo 13's 2.6–3.0 mN·m against 0.7–1.3).
    Then it suggests a joint for each label, hardest load first (`LOAD_ORDER` in the script: knees,
    hip pitch, ankles, hip roll, hip yaw, neck, head, mouth), a left/right pair getting two
-   consecutive ranks, and lists the renumbering (label: its last recorded ID → its new one) and any
+   consecutive ranks; the outliers take the head and mouth slots the others leave, heaviest load
+   first, so the worst goes to the mouth (an outlier with no head slot left goes on the lightest
+   leg joint free, with a note), and it lists the renumbering (label: its last recorded ID → its new one) and any
    unfilled IDs. `--pin LABEL=ID` fixes a label to an ID first; `--json out.json` writes the table
    and the assignment. The ranking is a suggestion from one free-horn test; it does not replace the
    owner's look at a servo that is unlike its neighbours.

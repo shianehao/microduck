@@ -66,8 +66,8 @@ says they are one servo, whatever ID it had then), then a table best first and a
 labels to joints. The label is the identity, not the ID: servos are stepped at temporary IDs and
 renumbered. Best first is lowest static friction (Feetech set, fitted); servos within 10 % of the
 lowest of their group are ordered by `s`, highest first. A friction over twice the median of all
-labels is an outlier (the bench's servo 13: 2.6-3.0 mN·m against 0.7-1.3) and is only ever assigned
-to the head or the mouth. The load order and the pairing rule are `LOAD_ORDER`'s comment.
+labels is an outlier (the bench's servo 13: 2.6-3.0 mN·m against 0.7-1.3) and is assigned to the
+head or the mouth, the worst to the mouth, unless those are full. The load order and the pairing rule are `LOAD_ORDER`'s comment.
 
 numpy only; matplotlib for `--plot` when installed.
 """
@@ -995,11 +995,15 @@ JOINT_IDS = (20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14)
 # IDs is a left/right pair (right ID first), which gets two consecutive-rank servos so the legs are
 # matched; the better of the two goes to the first ID. Knees carry the most (they hold the
 # weight through the longest lever), then hip pitch, ankles, hip roll and hip yaw; the neck and head
-# carry little, the mouth nothing. A servo that is an outlier on friction (see `OUTLIER_FACTOR`)
-# is only given a head or mouth slot, the last of this list, from the end: 34, 32, 33, 31, 30.
+# carry little, the mouth nothing. Servos that are not outliers on friction (see `OUTLIER_FACTOR`)
+# take this list in rank order, best first. Outliers take the head and mouth slots (the single
+# slots, the last of this list) that are left, in this order, heaviest first, so the worst outlier
+# gets the mouth: 30, 31, 33, 32, 34. Only an outlier with no head slot left goes on a leg joint,
+# lightest load first, and says so.
 LOAD_ORDER = ((13, 23), (12, 22), (14, 24), (11, 21), (10, 20), (30,), (31,), (33,), (32,), (34,))
-# Where an outlier may go, first choice first: LOAD_ORDER's single slots, lightest first.
-HEAD_SLOTS = tuple(g[0] for g in reversed(LOAD_ORDER) if len(g) == 1)
+# Where an outlier goes, first choice first: LOAD_ORDER's single slots in their listed order,
+# heaviest first (the best outlier takes the neck, the worst the mouth).
+HEAD_SLOTS = tuple(g[0] for g in LOAD_ORDER if len(g) == 1)
 assert sorted(i for g in LOAD_ORDER for i in g) == sorted(JOINT_IDS)
 
 TIE_FRACTION = 0.10     # frictions within this of their group's lowest are ordered by s instead
@@ -1055,15 +1059,21 @@ def assign(ranked: list, pins: dict | None = None) -> dict:
                          f"pinned to {pins[r['label']]} ({joint_name(pins[r['label']])}) as asked")
     outliers = [r["label"] for r in free if r["outlier"]]
     good = [r["label"] for r in free if not r["outlier"]]
-    for sid in HEAD_SLOTS:
-        if sid not in slots and outliers:
-            slots[sid] = outliers.pop(0)
-    unassigned = list(outliers)
+    # Non-outliers first, down the load order (spilling into the head slots when there are more
+    # than the legs take), then outliers into the head slots left, heaviest first.
     for group in LOAD_ORDER:
         for sid in group:
             if sid not in slots and good:
                 slots[sid] = good.pop(0)
-    unassigned += good
+    for sid in HEAD_SLOTS:
+        if sid not in slots and outliers:
+            slots[sid] = outliers.pop(0)
+    # Outliers still left: any free slot, lightest load first, with a note.
+    for sid in [i for g in reversed(LOAD_ORDER) for i in reversed(g)]:
+        if sid not in slots and outliers:
+            slots[sid] = outliers.pop(0)
+            notes.append(f"outlier on a leg joint: {slots[sid]} → {joint_name(sid)}")
+    unassigned = outliers + good
     unfilled = [sid for g in LOAD_ORDER for sid in g if sid not in slots]
     return {"slots": slots, "unfilled": unfilled, "unassigned": unassigned, "notes": notes}
 
@@ -1153,7 +1163,8 @@ def rank_report(out: dict) -> str:
     lines.append(f"  P2 = kp {RANK_KP}, medians over the steps used; an outlier is a friction over "
                  f"{OUTLIER_FACTOR:g}× the median of all labels")
     lines += ["", "suggested assignment, hardest joint first (a pair gets two consecutive ranks, the "
-              "better to the first ID):", "  joint            ID  label        fric F    s F"]
+              "better to the first ID; outliers take the head and mouth slots left, the worst "
+              "to the mouth):", "  joint            ID  label        fric F    s F"]
     for a in out["assignment"]:
         lines.append((f"  {a['joint']:<15} {a['id']:>3}  {a['label'] or '—':<12} "
                       f"{mn(a['friction']):>6} " + (f"{a['scale']:>6.2f}" if a["scale"] is not None else "")).rstrip())

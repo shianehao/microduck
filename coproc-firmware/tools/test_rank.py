@@ -86,9 +86,9 @@ class Constants(unittest.TestCase):
         flat = [i for g in sa.LOAD_ORDER for i in g]
         self.assertEqual(sorted(flat), sorted(sa.JOINT_IDS))
         self.assertEqual([sa.joint_name(i) for i in flat[:2]], ["right_knee", "left_knee"])
-        self.assertEqual(sa.HEAD_SLOTS, (34, 32, 33, 31, 30))
+        self.assertEqual(sa.HEAD_SLOTS, (30, 31, 33, 32, 34))
         self.assertEqual([sa.joint_name(i) for i in sa.HEAD_SLOTS],
-                         ["mouth", "head_yaw", "head_roll", "head_pitch", "neck_pitch"])
+                         ["neck_pitch", "head_pitch", "head_roll", "head_yaw", "mouth"])
 
 
 class Ordering(unittest.TestCase):
@@ -130,14 +130,51 @@ class Outliers(unittest.TestCase):
         # the rest take the load order in rank order, the best two to the knees
         self.assertEqual((slots(out)[13], slots(out)[23]), ("s00", "s01"))
 
-    def test_several_outliers_take_mouth_then_head_yaw_and_never_a_leg(self):
+    def test_several_outliers_take_the_head_heaviest_first_and_never_a_leg(self):
+        t = {f"g{i}": (1.0 + 0.05 * i, 0.9) for i in range(10)}
+        t.update({"o0": (3.0, 0.8), "o1": (3.5, 0.8), "o2": (4.0, 0.8)})
+        out = run_rank(t)
+        s = slots(out)
+        # best outlier to the heaviest head slot, the worst nearest the mouth
+        self.assertEqual((s[30], s[31], s[33]), ("o0", "o1", "o2"))
+        legs = {i for g in sa.LOAD_ORDER[:5] for i in g}
+        self.assertFalse({s[i] for i in legs} & {"o0", "o1", "o2"})
+        self.assertEqual(out["unfilled"], [32, 34])
+        self.assertEqual(out["notes"], [])
+
+    def test_extra_non_outliers_fill_head_slots_before_outliers_do(self):
         t = fleet(15)
         t["s13"], t["s14"] = (3.0, 0.8), (3.5, 0.8)
         out = run_rank(t)
         s = slots(out)
-        self.assertEqual((s[34], s[32]), ("s13", "s14"))
-        legs = {i for g in sa.LOAD_ORDER[:5] for i in g}
-        self.assertFalse({s[i] for i in legs} & {"s13", "s14"})
+        self.assertEqual([s[i] for i in (30, 31, 33)], ["s10", "s11", "s12"])
+        self.assertEqual((s[32], s[34]), ("s13", "s14"))
+
+    def test_the_real_bench_batch(self):
+        fr = [0.62, 0.65, 0.80, 0.82, 1.03, 1.10, 1.23, 1.70, 2.68, 3.22, 3.40, 3.41, 3.69, 5.73, 11.17]
+        t = {f"f{f:.2f}": (f, 0.9 - 0.01 * i) for i, f in enumerate(fr)}
+        out = run_rank(t)
+        s = slots(out)
+        order = [i for g in sa.LOAD_ORDER[:5] for i in g]
+        self.assertEqual([s[i] for i in order], [f"f{f:.2f}" for f in fr[:10]])
+        self.assertEqual(s[20], "f3.22")
+        self.assertEqual([s[i] for i in (30, 31, 33, 32, 34)],
+                         ["f3.40", "f3.41", "f3.69", "f5.73", "f11.17"])
+        self.assertEqual(out["unfilled"], [])
+        self.assertEqual(out["unassigned"], [])
+        self.assertNotIn("no slot for", sa.rank_report(out))
+
+    def test_outliers_beyond_the_head_go_on_the_lightest_free_leg_joint_with_a_note(self):
+        t = {f"g{i}": (1.0 + 0.05 * i, 0.9) for i in range(7)}
+        t.update({f"o{i}": (3.0 + 0.1 * i, 0.8) for i in range(6)})
+        out = run_rank(t)
+        s = slots(out)
+        self.assertEqual([s[i] for i in (30, 31, 33, 32, 34)], ["o0", "o1", "o2", "o3", "o4"])
+        self.assertEqual(s[20], "o5")
+        self.assertEqual(out["notes"], ["outlier on a leg joint: o5 → left_hip_yaw"])
+        self.assertEqual(out["unfilled"], [21, 10])
+        self.assertEqual(out["unassigned"], [])
+        self.assertIn("note: outlier on a leg joint: o5 → left_hip_yaw", sa.rank_report(out))
 
     def test_no_outlier_in_a_uniform_fleet(self):
         self.assertFalse(any(r["outlier"] for r in run_rank(fleet(15))["table"]))
@@ -147,6 +184,7 @@ class Outliers(unittest.TestCase):
         t.update({f"g{i}": (1.0, 0.9) for i in range(10)})
         out = run_rank(t)
         self.assertEqual(out["unassigned"], ["o5"])
+        self.assertEqual([slots(out)[i] for i in (30, 31, 33, 32, 34)], ["o0", "o1", "o2", "o3", "o4"])
         legs = {i for g in sa.LOAD_ORDER[:5] for i in g}
         self.assertTrue(all(not s.startswith("o") for i, s in slots(out).items() if i in legs))
 
