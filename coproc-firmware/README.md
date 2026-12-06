@@ -55,10 +55,12 @@ host/coproc_pty.cpp   the core on a fake body, speaking on a pseudo-terminal (`-
                         sim_bmi270.h; `--twim`: through the TWIM port on sim_twim.h)
 arduino/coproc/       the sketch: the core wired to USB CDC, millis(), fakes, the Feetech bus, the BMI270
 tools/coproc_tool.py  a Python fake co-processor, a conformance checker, and bench helpers
-                        (`step`: bring-up step 5's torque-on step response)
+                        (`step`: bring-up step 5's torque-on step response; `sweep`: breaking in
+                        loose servos on the same guards)
 tools/step_analysis.py  `step`'s analysis: metrics, a simple model, BAM M6 hypotheses (numpy)
 tools/test_step.py    unittest for both, on synthetic runs and the fake (`python3 -m unittest`)
 tools/test_rank.py    unittest for `step_analysis.py --rank` (stubbed analyses, one short real one)
+tools/test_sweep.py   unittest for `sweep`: its planning, and whole runs against the fake with faults
 tools/cross_compile.sh  the board build (step 4 below) as one check, with flash/RAM limits and
                         --define for the sketch's build switches
 third_party/ArduinoJson/  ArduinoJson 7.4.2, MIT
@@ -1068,7 +1070,8 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    Report `stats`, a few `watch` lines, and the sign and speed observations.
 5. **Torque — only with the owner's approval at the bench: `coproc_tool.py step`.** One scripted
    run enables torque on one joint, steps it, records every frame, turns torque off and analyses
-   what it recorded. Nothing else in this repository enables torque on the bench.
+   what it recorded. Besides it, only `coproc_tool.py sweep` ([breaking in a
+   servo](#breaking-in-a-servo), below), built on the same guards, enables torque on the bench.
 
    **Setup.** Bench supply at **7.4 V, current limit 1 A**, on the URT-2's `TTL` block. **Horn free,
    nothing attached**, nothing within reach of it. Board USB first, then servo power (step 2).
@@ -1176,6 +1179,72 @@ angles](#step-5-three-times-in-one-sitting-two-start-angles-2026-12-04-83-v-batt
    `{"id":1,"method":"reboot","params":{"servo":12}}` (answer `{}`), a second at once (code 2), and
    after about a second the servo should be back at the P it had and limp until a `cmd` asks for
    torque; `stats`' `kp_read` shows the P once the board has read it again.
+
+### Breaking in a servo
+
+`coproc_tool.py sweep` runs loose servos — **not on the robot, horns free, nothing attached** — back
+and forth together for minutes, so that their friction can be stepped again afterwards (step 5,
+`--rank`) and compared with the recording from before. It is `step`'s run with a different motion:
+the same writable session narrowed to its joints, the same checks before the prompt, the same
+`torque on` typed by the owner (no flag skips it), the same gain and cap read back before torque
+on, the same torque off confirmed by the servos at the end, on any stop, on Ctrl-C (exit 130) and
+on SIGTERM, and the same 500 ms limp time in `hello` should this process die. The setup is step 5's.
+
+The first run, servos 34, 32 and 13 (joints 9, 7, 13), 15 minutes, then a step of each to compare
+with [`bench/2026-12-05-classify/`](bench/2026-12-05-classify/):
+
+```sh
+python3 coproc-firmware/tools/coproc_tool.py sweep --port $P --joints 9,7,13 --i-am-at-the-bench \
+  --out coproc-firmware/bench/<date>-sweep
+```
+
+`--joints` are indices in `JOINT_IDS` order, as `step --joint`. Defaults, each a flag: a sinusoid
+of ±1.5 rad (`--amplitude`) about 0 (`--centre`) at 0.5 Hz (`--freq`), all joints in phase, for 15
+minutes (`--minutes`); kp 200 (P 7, step's highest default: at P 2 the simulated servo lags the
+sweep by about 0.9 rad, at P 7 by 0.3) and `pwm` 300 (torque limit 33.9 %), `step`'s caps on both.
+In order, after the prompt: gain and cap with torque off, read back; torque on where the horns are;
+**to the centre in a straight line, every joint together, at most 0.5 rad/s** (`--ramp-speed`, at
+most 1) and over at least 2 s; 0.5 s held there; the amplitude ramped in over 5 s
+(`--ramp-seconds`), swept, ramped out over the last 5 s; 0.5 s at the centre; torque off.
+
+**±π.** The encoder wraps there (step 5, "The start angle"). The path is centre ± amplitude, and
+the run stops when a joint strays `--window` (0.4 rad) beyond it, plus `step`'s 0.1 rad for what the
+horn travels before torque off lands: so `|centre| + amplitude` must be at most π − 0.4 − 0.1 =
+**2.64 rad**, refused before connecting otherwise. Each joint's start is refused, before the prompt
+and again just before torque on, beyond ±2.64 rad, or when the centre is more than π away from it
+(the short way there would cross the wrap; the straight line the tool drives never does, but it
+would go the long way round): turn the horn by hand, torque off, and run it again. The peak speed,
+amplitude × 2π × freq, is capped at 6 rad/s (4.7 at the defaults).
+
+**It stops**, torque off at once (no ramp-out), exit 1, and says why, on: a joint at or above
+`--max-temp` (60 °C, at most 70); the supply below `--min-volts` (6.6 V; refused at the start below
+it or above 8.6); any `hw` bit on a swept joint; a joint beyond `--window` of its path; a joint whose
+mean tracking error — against the target of the `cmd` its frame says was applied, so the link's lag
+is not counted — exceeds `--max-error` (0.5 rad) over `--error-window` (2 s, at least one period): a
+jammed servo; the board reporting torque off, or a servo reading torque off (`slow.torque_read`)
+after it had read on; the watchdog at `limp` or three `hold`s running; an unprompted `hello` (the
+board restarted); no `state` for 0.25 s; no `slow` for 5 s. A stop on the last two cannot be
+confirmed by the servos: the tool says so, and the board's 500 ms limp is what is left.
+
+**What it prints and writes.** Every 10 s (`--every`): the time, the amplitude, and per joint its
+temperature, mean current and largest tracking error, and the supply. `--out` gets `run.json`
+(format `microduck-sweep/1`: the parameters, the board, the start angles and temperatures, start
+and end time, `stop` — `completed` or why —, `torque_off_confirmed`, and a sample a second
+(`--sample`) with per joint the angle, temperature, mean current, and mean and largest tracking
+error); an `--out` that already holds one is refused. **Watch** the temperatures (they should
+level off well below 60 °C on a free horn), the tracking error (rising over the run is friction
+rising — or a servo going bad: stop it), and listen.
+
+The tracking figures and the 0.5 rad bound come from the simulated servo (`fake --servo-model
+feetech`); on a real HD-1910 they are not yet measured, and a servo slower than the model may stop
+the run as "does not follow" — lower `--freq` or `--amplitude` rather than raise the bound. A dry
+run, no hardware:
+
+```sh
+python3 coproc-firmware/tools/coproc_tool.py fake --rate 100 --servo-model feetech --link /tmp/coproc-pty &
+python3 coproc-firmware/tools/coproc_tool.py sweep --port /tmp/coproc-pty --joints 9,7,13 \
+  --i-am-at-the-bench --allow-fake --minutes 0.5
+```
 
 ### Step 5 seen on the bench, 2026-12-04, 8.3 V battery, no current limit
 
