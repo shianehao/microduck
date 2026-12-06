@@ -1,5 +1,6 @@
 """Ctrl-C on the listen-only subcommands ends quietly: one line on stderr, exit 130, no traceback.
-`step` has its own handling (torque off first), tested in test_step.py.
+`step` and `sweep` have their own handling (torque off first, then 130), tested in test_step.py
+and test_sweep.py.
 
     python3 -m unittest coproc-firmware/tools/test_coproc_tool_interrupt.py      (from the repository root)
 """

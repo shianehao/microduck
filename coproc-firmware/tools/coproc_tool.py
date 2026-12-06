@@ -22,6 +22,10 @@
                                           TORQUE ON: a guarded step response of one joint at a few kp,
                                           recorded and analysed by step_analysis.py (firmware 0.18,
                                           a writable Feetech build; README "Bringing up one servo" 5)
+    coproc_tool.py sweep --port PATH --joints 9,7,13 --i-am-at-the-bench
+                                          TORQUE ON: break in loose servos, a sinusoid on several
+                                          joints for minutes, step's guards throughout, a run record
+                                          (README "Breaking in a servo")
     coproc_tool.py ages --port PATH       the board's `age_us` over a run: how old servo and IMU readings
                                           are when a frame leaves, and the frames' regularity (firmware
                                           0.14; --stream sends robotd's cmds, torque null, and adds the
@@ -36,9 +40,9 @@ come back: on a real robot, put it on a stand first.
 
 The session (protocol 6, firmware 0.22, coproc.md §3.1.1): every `hello` this tool sends opens one.
 It is read-only unless the subcommand is given `--write` (`check`), and `--present MASK` narrows the
-joints it reads and writes to a subset of the build's. `step` narrows to its own joint and asks to
-write by itself; `watch` sends a `hello` only with `--open-session`. The first line names the
-session the board answered with.
+joints it reads and writes to a subset of the build's. `step` narrows to its own joint (`sweep` to
+its joints) and asks to write by itself; `watch` sends a `hello` only with `--open-session`. The
+first line names the session the board answered with.
 """
 
 from __future__ import annotations
@@ -1738,15 +1742,224 @@ def step_plan(args) -> list[tuple[int, float]]:
     return plan
 
 
-def step_start_problem(joint: int, q: float, window: float, when: str = "starts") -> str | None:
-    """Why `step` will not run from `q`, too close to ±π for its abort window, or None."""
-    limit = math.pi - window - STEP_WRAP_GUARD
+def wrap_limit(window: float) -> float:
+    """The largest |angle| a commanded path may reach when the joint may stray `window` rad beyond
+    it before an abort, and travel STEP_WRAP_GUARD more before the abort lands: short of ±π."""
+    return math.pi - window - STEP_WRAP_GUARD
+
+
+def step_start_problem(joint: int, q: float, window: float, when: str = "starts",
+                       tool: str = "step") -> str | None:
+    """Why `step` (or `sweep`) will not run from `q`, too close to ±π for its abort window, or None."""
+    limit = wrap_limit(window)
     if abs(q) <= limit:
         return None
     return (f"joint {joint} {when} at {q:+.4f} rad, too close to ±π, where the encoder wraps "
             f"between 0 and 4095 (the {window:g} rad abort window and {STEP_WRAP_GUARD:g} rad more "
             f"must stay short of it): with torque off, turn the horn to within ±{limit:.2f} rad "
-            f"(`watch --joint {joint}` shows it) and run step again")
+            f"(`watch --joint {joint}` shows it) and run {tool} again")
+
+
+# The bench tools that enable torque (`step`, `sweep`) share what follows: the session, the checks
+# before the prompt, the prompt, the read-back of gain and cap, and the confirmed torque off.
+
+STEP_FRAME_GAP_S = 0.25      # no `state` for this long is a dead link: abort
+
+
+def joints_text(joints) -> str:
+    return f"joint {joints[0]}" if len(joints) == 1 else f"joints {', '.join(str(j) for j in joints)}"
+
+
+def joints_mask(joints) -> int:
+    return sum(1 << j for j in joints)
+
+
+def stop_on_signals():
+    """SIGTERM and SIGHUP end a bench run as Ctrl-C does: torque off first."""
+    import signal
+
+    def term(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, term)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, term)
+
+
+def ignore_stop_signals():
+    """While torque is being turned off: a second Ctrl-C must not cut it short."""
+    import signal
+    for sig in (signal.SIGINT, signal.SIGTERM) + ((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ()):
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def recording_held(out: str, names) -> list[str]:
+    return [n for n in names if os.path.exists(os.path.join(out, n))]
+
+
+def open_bench_session(args, joints, tool: str):
+    """A writable session of `joints` alone (coproc.md §3.1.1), the board's limp time STEP_LIMP_MS:
+    the board turns torque off on whatever the last session drove, and no other servo on the bus
+    can get torque from this run. Returns (Host, what the board said) or None, having said why."""
+    mask = joints_mask(joints)
+    jt = joints_text(joints)
+    h = Host(Link(args.port, args.baud), present=mask, write=True)
+    time.sleep(0.2)
+    rid, _ = h.hello({"joints": NUM_JOINTS, "watchdog_hold_ms": DEFAULT_HOLD_MS,
+                      "watchdog_limp_ms": STEP_LIMP_MS})
+    a = h.answer(rid, timeout=1.5)
+    hello = (a or {}).get("result")
+    if isinstance((a or {}).get("error"), dict):
+        # A read-only build refuses `write`; a build without this joint refuses `present`.
+        log(f"{tool}: refused: the board would not open a writable session on {jt}: "
+            f"{a['error'].get('message')} (README step 5)")
+        return None
+    if not isinstance(hello, dict):
+        log(f"{tool}: refused: no hello answer ({json.dumps(a) if a else 'none within 1.5 s'})")
+        return None
+    firmware = str(hello.get("firmware", ""))
+    protocol = hello.get("protocol")
+    stats = counters_result(h, quiet=True) or {}
+    bus = stats.get("bus") or hello.get("bus") or {}
+    driver = bus.get("driver")
+    log(f"{tool}: firmware {firmware!r}, protocol {protocol}, bus driver {driver!r}")
+    log(f"{tool}: " + session_line({"bus": bus}, h))
+    if not isinstance(protocol, int) or protocol < 6:
+        log(f"{tool}: refused: this needs protocol 6 (firmware 0.22), whose hello narrows the "
+            f"session to the joints driven — on an older board every servo of a writable build "
+            f"could get torque. Flash 0.22 first")
+        return None
+    if bus.get("writable") is not True:
+        log(f"{tool}: refused: the session is not writable (bus.writable {bus.get('writable')!r}, "
+            f"driver {driver!r}): a read-only build? Flash one with --define "
+            "COPROC_FEETECH_READ_ONLY=0 (README step 5)")
+        return None
+    if driver == "fake":
+        if not args.allow_fake:
+            log(f"{tool}: refused: the bus is a fake (add --allow-fake for a dry run)")
+            return None
+        log(f"{tool}: DRY RUN against a fake bus")
+    elif driver != "feetech":
+        log(f"{tool}: refused: bus driver {driver!r} is not the writable Feetech driver")
+        return None
+    present = bus.get("present")
+    if present != mask:
+        log(f"{tool}: refused: the session is not {jt} alone ({present_line(present)})")
+        return None
+    return h, {"firmware": firmware, "protocol": protocol, "driver": driver, "present": present}
+
+
+def bench_preflight(h: Host, joints, volts_range, max_temp: float):
+    """The checks before the prompt that every torque-enabling bench run makes: a `slow` with
+    `torque_read` (up to 2.5 s), torque off as the board and the servos say, the supply inside
+    `volts_range`, each joint below `max_temp`, no `hw` bits, and a frame no older than
+    STEP_FRAME_GAP_S. Returns (problems, the `slow` state, the newest state)."""
+    mask = joints_mask(joints)
+    got = h.state_after(time.monotonic() - 0.05,
+                        lambda s: "slow" in s and "torque_read" in (s.get("slow") or {}), timeout=2.5)
+    if got is None:
+        return ["no `slow` with `torque_read` within 2.5 s"], None, None
+    st = got[1]
+    slow = st["slow"]
+    volts = slow.get("volts")
+    temps = slow.get("temps_c") or [0] * NUM_JOINTS
+    hw = st.get("hw") or [0] * NUM_JOINTS
+    problems = []
+    if st.get("torque") is True or slow.get("torque_read", 0) & mask:
+        problems.append("torque is already on (someone else is driving): stop it first")
+    if not isinstance(volts, (int, float)) or not volts_range[0] <= volts <= volts_range[1]:
+        problems.append(f"supply {volts} V is outside {volts_range[0]}..{volts_range[1]} V")
+    for j in joints:
+        if temps[j] >= max_temp:
+            problems.append(f"joint {j} is at {temps[j]} °C")
+        if hw[j]:
+            problems.append(f"joint {j} reports hardware error bits {hw[j]:#04x}")
+    with h.cv:
+        last_t, latest = h.states[-1] if h.states else (0.0, None)
+    if latest is None or time.monotonic() - last_t > STEP_FRAME_GAP_S:
+        problems.append(f"no `state` in the last {STEP_FRAME_GAP_S:g} s: the readings are stale")
+    return problems, st, latest
+
+
+def confirm_torque_on(tool: str) -> bool:
+    """The owner types STEP_CONFIRM at the prompt, or nothing that moves is sent. Never bypassable:
+    there is no flag for it."""
+    print(f"Horn free, nothing attached, supply current-limited? Type '{STEP_CONFIRM}' to start: ",
+          end="", flush=True)
+    try:
+        answer = sys.stdin.readline().strip()
+    except KeyboardInterrupt:
+        answer = ""
+    if answer != STEP_CONFIRM:
+        log(f"{tool}: not confirmed; nothing was sent that moves")
+        return False
+    return True
+
+
+def bench_readback(h: Host, mask: int, want_p: int, limit: int, stream, timeout=3.0) -> dict:
+    """Hold while the board reads the servos back until Kp, Kd 0 and the torque limit are what
+    was sent, on every joint of `mask` (`ctl_known` covers them, none in `ctl_mismatch`; `kp_read`
+    is the first known joint's). `stream(seconds)` keeps cmds flowing, checking every frame, while
+    the `stats` answer comes (protocol 5 has `stats`): with torque on, a wait without them is a
+    watchdog hold, and a lost answer would be a limp."""
+    end = time.monotonic() + timeout
+    seen = None
+    while time.monotonic() < end:
+        stream(0.4)
+        rid, _ = h.request("stats", {})
+        a = None
+        t_answer = time.monotonic() + 1.0
+        while a is None and time.monotonic() < t_answer:
+            stream(0.02)
+            a = h.answer(rid, timeout=0)
+        b = ((a or {}).get("result") or {}).get("bus") or {}
+        seen = {k: b.get(k) for k in ("kp_read", "kd_read", "limit_read", "ctl_mismatch")}
+        known = b.get("ctl_known")
+        if (b.get("kp_read") == want_p and b.get("kd_read") == 0
+                and b.get("limit_read") == limit and not (b.get("ctl_mismatch") or 0) & mask
+                and (known is None or known & mask == mask)):
+            return b
+    raise StepAbort(f"the servo does not hold P {want_p}, D 0, limit {limit}: read back {seen}")
+
+
+def reads_torque_on(h: Host, mask: int, since: float) -> bool:
+    """Whether any `slow` received after `since` reads torque on for every joint of `mask`. Only
+    `slow` carries it, about once a second, so every frame since counts, not only the newest."""
+    with h.cv:
+        return any(t > since and isinstance(s, dict)
+                   and (s.get("slow") or {}).get("torque_read", 0) & mask == mask
+                   for t, s in h.states)
+
+
+def bench_torque_off(h: Host, mask: int, pose, tool: str) -> bool:
+    """Torque off, holding where the joints are, until both the board (`torque`) and the servos
+    (`slow.torque_read`, which only a `slow` frame carries) say off, from frames received after the
+    first off: up to 3 s. False, having said what is left, if not confirmed."""
+    off = False
+    try:
+        here = h.latest() or {}
+        hold_pose = [float(x) for x in here.get("positions", pose)]
+        sent_off = time.monotonic()
+        deadline = sent_off + 3.0
+        while time.monotonic() < deadline:
+            h.cmd(targets=hold_pose, torque=False)
+            with h.cv:
+                after = [s for t, s in h.states if t > sent_off + 0.05 and isinstance(s, dict)]
+            said_off = any(s.get("torque") is False for s in after)
+            read_off = any("torque_read" in (s.get("slow") or {})
+                           and not s["slow"]["torque_read"] & mask for s in after)
+            if said_off and read_off:
+                off = True
+                break
+            time.sleep(0.05)
+    except Exception as e:  # the link is gone: the board's watchdog is what is left
+        log(f"{tool}: could not send torque off ({type(e).__name__}: {e})")
+    if off:
+        print(f"{tool}: torque off, read back from the servo", flush=True)
+    else:
+        log(f"{tool}: WARNING torque off NOT confirmed by the servo. This tool has stopped sending "
+            f"cmds: the board's watchdog turns torque off {STEP_LIMP_MS} ms after the last one. "
+            "Cut the servo supply if the horn is still stiff.")
+    return off
 
 
 STEP_RECORDING_FILES = ("run.json", "frames.csv", "report.txt")  # what `step` writes into --out
@@ -1778,8 +1991,6 @@ def run_step(args) -> int:
     passed and the operator typed the confirmation; it goes off at the end, on any error, on
     Ctrl-C or SIGTERM. If this process dies or the link drops, the board's watchdog turns torque
     off STEP_LIMP_MS after the last cmd — the limp time this tool sends in hello."""
-    import signal
-
     if not args.i_am_at_the_bench:
         log("step: refused. This enables torque on a servo. Run it at the bench, horn free and "
             "nothing attached, with the supply current-limited, and add --i-am-at-the-bench.")
@@ -1790,7 +2001,7 @@ def run_step(args) -> int:
         return 2
     # Before connecting, so a refused re-run touches neither the board nor the old recording.
     out = args.out or time.strftime("step-%Y%m%d-%H%M%S")
-    held = [n for n in STEP_RECORDING_FILES if os.path.exists(os.path.join(out, n))]
+    held = recording_held(out, STEP_RECORDING_FILES)
     if held:
         log(f"step: refused: {out} already holds a recording ({', '.join(held)}); give a new --out")
         return 2
@@ -1798,83 +2009,22 @@ def run_step(args) -> int:
     j = args.joint
     plan = step_plan(args)
     limit = sa.torque_limit_from_pwm(args.pwm)
+    stop_on_signals()
 
-    def term(signum, frame):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, term)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, term)
+    opened = open_bench_session(args, [j], "step")
+    if opened is None:
+        return 1
+    h, board = opened
+    firmware, protocol, driver, present = (board[k] for k in ("firmware", "protocol", "driver", "present"))
 
-    # The session is this joint alone, writable (coproc.md §3.1.1): the board turns torque off on
-    # whatever the last session drove, and no other servo on the bus can get torque from this run.
-    h = Host(Link(args.port, args.baud), present=1 << j, write=True)
-    time.sleep(0.2)
-    rid, _ = h.hello({"joints": NUM_JOINTS, "watchdog_hold_ms": DEFAULT_HOLD_MS,
-                      "watchdog_limp_ms": STEP_LIMP_MS})
-    a = h.answer(rid, timeout=1.5)
-    hello = (a or {}).get("result")
-    if isinstance((a or {}).get("error"), dict):
-        # A read-only build refuses `write`; a build without this joint refuses `present`.
-        log(f"step: refused: the board would not open a writable session on joint {j}: "
-            f"{a['error'].get('message')} (README step 5)")
-        return 1
-    if not isinstance(hello, dict):
-        log(f"step: refused: no hello answer ({json.dumps(a) if a else 'none within 1.5 s'})")
-        return 1
-    firmware = str(hello.get("firmware", ""))
-    protocol = hello.get("protocol")
-    stats = counters_result(h, quiet=True) or {}
-    bus = stats.get("bus") or hello.get("bus") or {}
-    driver = bus.get("driver")
-    log(f"step: firmware {firmware!r}, protocol {protocol}, bus driver {driver!r}")
-    log("step: " + session_line({"bus": bus}, h))
-    if not isinstance(protocol, int) or protocol < 6:
-        log("step: refused: this needs protocol 6 (firmware 0.22), whose hello narrows the session "
-            "to the one joint stepped — on an older board every servo of a writable build could "
-            "get torque. Flash 0.22 first")
-        return 1
-    if bus.get("writable") is not True:
-        log(f"step: refused: the session is not writable (bus.writable {bus.get('writable')!r}, "
-            f"driver {driver!r}): a read-only build? Flash one with --define "
-            "COPROC_FEETECH_READ_ONLY=0 (README step 5)")
-        return 1
-    if driver == "fake":
-        if not args.allow_fake:
-            log("step: refused: the bus is a fake (add --allow-fake for a dry run)")
-            return 1
-        log("step: DRY RUN against a fake bus")
-    elif driver != "feetech":
-        log(f"step: refused: bus driver {driver!r} is not the writable Feetech driver")
-        return 1
-    present = bus.get("present")
-    if present != 1 << j:
-        log(f"step: refused: the session is not joint {j} alone ({present_line(present)})")
-        return 1
-
-    # A state with `slow` (volts, temperatures, torque read back): up to 2.5 s.
-    got = h.state_after(time.monotonic() - 0.05,
-                        lambda s: "slow" in s and "torque_read" in (s.get("slow") or {}), timeout=2.5)
-    if got is None:
-        log("step: refused: no `slow` with `torque_read` within 2.5 s")
-        return 1
-    st = got[1]
-    slow = st["slow"]
-    volts, temp = slow.get("volts"), (slow.get("temps_c") or [0] * NUM_JOINTS)[j]
-    hw = (st.get("hw") or [0] * NUM_JOINTS)[j]
-    problems = []
-    if st.get("torque") is True or slow.get("torque_read", 0) >> j & 1:
-        problems.append("torque is already on (someone else is driving): stop it first")
-    if not isinstance(volts, (int, float)) or not STEP_VOLTS[0] <= volts <= STEP_VOLTS[1]:
-        problems.append(f"supply {volts} V is outside {STEP_VOLTS[0]}..{STEP_VOLTS[1]} V")
-    if temp >= STEP_MAX_TEMP_C:
-        problems.append(f"joint {j} is at {temp} °C")
-    if hw:
-        problems.append(f"joint {j} reports hardware error bits {hw:#04x}")
-    latest = h.latest()
-    start = float(latest["positions"][j])
-    wrap = step_start_problem(j, start, args.window)
-    if wrap:
-        problems.append(wrap)
+    problems, st, latest = bench_preflight(h, [j], STEP_VOLTS, STEP_MAX_TEMP_C)
+    if st is not None:
+        volts, temp = st["slow"].get("volts"), (st["slow"].get("temps_c") or [0] * NUM_JOINTS)[j]
+    if latest is not None:
+        start = float(latest["positions"][j])
+        wrap = step_start_problem(j, start, args.window)
+        if wrap:
+            problems.append(wrap)
     if problems:
         for p in problems:
             log(f"step: refused: {p}")
@@ -1889,17 +2039,10 @@ def run_step(args) -> int:
     print(f"  {len(plan)} steps of {args.hold:g} s: offsets "
           f"{sorted({round(o, 3) for _, o in plan})} rad; abort beyond ±{args.window} rad of the start, "
           f"on a hold that moves more than {args.still} rad, on hw bits, {STEP_MAX_TEMP_C:g} °C, a "
-          f"watchdog step, or 0.25 s without a frame")
+          f"watchdog step, or {STEP_FRAME_GAP_S:g} s without a frame")
     print(f"  torque off at the end, on any error and on Ctrl-C; if this process dies, the board "
           f"goes limp {STEP_LIMP_MS} ms after the last cmd")
-    print(f"Horn free, nothing attached, supply current-limited? Type '{STEP_CONFIRM}' to start: ",
-          end="", flush=True)
-    try:
-        answer = sys.stdin.readline().strip()
-    except KeyboardInterrupt:
-        answer = ""
-    if answer != STEP_CONFIRM:
-        log("step: not confirmed; nothing was sent that moves")
+    if not confirm_torque_on("step"):
         return 1
 
     segments = []
@@ -1913,8 +2056,8 @@ def run_step(args) -> int:
             raise StepAbort("the link closed")
         with h.cv:
             last_t = h.states[-1][0] if h.states else 0.0
-        if time.monotonic() - last_t > 0.25:
-            raise StepAbort("no frame for 0.25 s")
+        if time.monotonic() - last_t > STEP_FRAME_GAP_S:
+            raise StepAbort(f"no frame for {STEP_FRAME_GAP_S:g} s")
         q = float(s["positions"][j])
         if abs(q - start) > args.window:
             raise StepAbort(f"joint at {q:+.4f} rad, beyond ±{args.window} of the start ({phase})")
@@ -1948,34 +2091,9 @@ def run_step(args) -> int:
             time.sleep(max(0.0, nxt - time.monotonic()))
         return first
 
-    def readback(want_p, targets, torque, phase, timeout=3.0):
-        """Hold while the board reads the servo back until Kp, Kd 0 and the torque limit are what
-        was sent. cmds keep flowing while the `stats` answer comes (protocol 5 has `stats`): with
-        torque on, a wait without them is a watchdog hold, and a lost answer would be a limp."""
-        end = time.monotonic() + timeout
-        seen = None
-        while time.monotonic() < end:
-            stream(0.4, targets, torque, phase=phase)
-            rid, _ = h.request("stats", {})
-            a = None
-            t_answer = time.monotonic() + 1.0
-            while a is None and time.monotonic() < t_answer:
-                stream(0.02, targets, torque, phase=phase)
-                a = h.answer(rid, timeout=0)
-            b = ((a or {}).get("result") or {}).get("bus") or {}
-            seen = {k: b.get(k) for k in ("kp_read", "kd_read", "limit_read", "ctl_mismatch")}
-            if (b.get("kp_read") == want_p and b.get("kd_read") == 0
-                    and b.get("limit_read") == limit and not b.get("ctl_mismatch")):
-                return b
-        raise StepAbort(f"the servo does not hold P {want_p}, D 0, limit {limit}: read back {seen}")
-
-    def reads_torque_on(since):
-        """Whether any `slow` received after `since` reads the joint's torque on. Only `slow`
-        carries it, about once a second, so every frame since counts, not only the newest."""
-        with h.cv:
-            return any(t > since and isinstance(s, dict)
-                       and (s.get("slow") or {}).get("torque_read", 0) >> j & 1
-                       for t, s in h.states)
+    def readback(want_p, targets, torque, phase):
+        return bench_readback(h, 1 << j, want_p, limit,
+                              lambda seconds: stream(seconds, targets, torque, phase=phase))
 
     result_code = 0
     abort_reason = None
@@ -2000,7 +2118,7 @@ def run_step(args) -> int:
         # on reads it on. One that left before the cmd landed still says off: that is not an
         # answer, only the deadline is.
         t_end = time.monotonic() + 2.5
-        while not reads_torque_on(state["on_since"]):
+        while not reads_torque_on(h, 1 << j, state["on_since"]):
             if time.monotonic() >= t_end:
                 raise StepAbort("the servo does not read torque on")
             stream(0.1, pose, True, phase="torque on")
@@ -2042,36 +2160,9 @@ def run_step(args) -> int:
         log(f"step: ERROR: {abort_reason}")
         result_code = 1
     finally:
-        # A second Ctrl-C must not cut the torque-off short.
-        for sig in (signal.SIGINT, signal.SIGTERM) + ((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ()):
-            signal.signal(sig, signal.SIG_IGN)
-        off = False
-        try:
-            here = h.latest() or {}
-            hold_pose = [float(x) for x in here.get("positions", pose)]
-            # Off, as the board says (`torque`) and as the servo reads back (`slow.torque_read`,
-            # which only a `slow` frame carries): both from frames received after the first off.
-            sent_off = time.monotonic()
-            deadline = sent_off + 3.0
-            while time.monotonic() < deadline:
-                h.cmd(targets=hold_pose, torque=False)
-                with h.cv:
-                    after = [s for t, s in h.states if t > sent_off + 0.05 and isinstance(s, dict)]
-                said_off = any(s.get("torque") is False for s in after)
-                read_off = any("torque_read" in (s.get("slow") or {})
-                               and not s["slow"]["torque_read"] >> j & 1 for s in after)
-                if said_off and read_off:
-                    off = True
-                    break
-                time.sleep(0.05)
-        except Exception as e:  # the link is gone: the board's watchdog is what is left
-            log(f"step: could not send torque off ({type(e).__name__}: {e})")
-        if off:
-            print("step: torque off, read back from the servo", flush=True)
-        else:
-            log(f"step: WARNING torque off NOT confirmed by the servo. This tool has stopped sending "
-                f"cmds: the board's watchdog turns torque off {STEP_LIMP_MS} ms after the last one. "
-                "Cut the servo supply if the horn is still stiff.")
+        ignore_stop_signals()
+        off = bench_torque_off(h, 1 << j, pose, "step")
+        if not off:
             result_code = result_code or 1
 
     # The recording.
@@ -2125,6 +2216,466 @@ def run_step(args) -> int:
                 print(f"plot: {out}/steps.png")
         except Exception as e:
             log(f"step: the analysis failed ({type(e).__name__}: {e}); the recording is kept")
+    return result_code
+
+
+# --------------------------------------------------------------------------------------------
+# sweep: break in loose servos, torque on, for the bench (README "Breaking in a servo")
+
+SWEEP_RECORDING_FILES = ("run.json",)  # what `sweep` writes into --out
+SWEEP_MAX_SPEED = 6.0        # rad/s: the sinusoid's peak, amplitude × 2πf; no flag lifts it
+SWEEP_MAX_RAMP_SPEED = 1.0   # rad/s: the move to the centre, at most
+SWEEP_MIN_RAMP_S = 2.0       # the move to the centre takes at least this long
+SWEEP_SETTLE_S = 0.5         # held at the centre after the move there, and after the sweep
+SWEEP_SLOW_STALE_S = 5.0     # no `slow` (volts, temperatures) for this long: stop
+SWEEP_MAX_MINUTES = 240.0
+SWEEP_MAX_TEMP_C = 70.0      # --max-temp may lower the stop, not raise it past this
+SWEEP_TICK_S = 0.02          # a cmd every 20 ms, as robotd and `step`
+
+
+def sweep_joints(text: str) -> list[int]:
+    """`--joints 9,7,13`: joint indices in JOINT_IDS order, as `step --joint`."""
+    try:
+        joints = [int(x) for x in text.split(",") if x.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a comma-separated list of joint indices")
+    if not joints:
+        raise argparse.ArgumentTypeError("no joints")
+    if len(set(joints)) != len(joints):
+        raise argparse.ArgumentTypeError(f"{text!r} names a joint twice")
+    bad = [j for j in joints if not 0 <= j < NUM_JOINTS]
+    if bad:
+        raise argparse.ArgumentTypeError(f"joints {bad} are not 0..{NUM_JOINTS - 1}")
+    return joints
+
+
+def sweep_range_problem(centre: float, amplitude: float, window: float) -> str | None:
+    """Why the sweep's path, centre ± amplitude, comes too close to ±π, or None. The joint may
+    stray `window` beyond the path before the run stops, and travel STEP_WRAP_GUARD more before
+    torque off lands (as `step`'s start guard, `step_start_problem`): all of it short of the wrap."""
+    limit = wrap_limit(window)
+    if abs(centre) + amplitude <= limit:
+        return None
+    return (f"centre {centre:+g} ± amplitude {amplitude:g} reaches {abs(centre) + amplitude:.3f} rad, "
+            f"too close to ±π, where the encoder wraps between 0 and 4095: |centre| + amplitude "
+            f"must be at most π − window {window:g} − {STEP_WRAP_GUARD:g} = {limit:.3f} rad")
+
+
+def sweep_far_side_problem(joint: int, q: float, centre: float, when: str = "starts") -> str | None:
+    """Why the move from `q` to the centre is refused: the short way round crosses ±π. The move
+    itself is a straight line in angle and never crosses the wrap, but it would then go the long
+    way, more than half a turn, which is not what the owner expects to see."""
+    if abs(q - centre) <= math.pi:
+        return None
+    return (f"joint {joint} {when} at {q:+.4f} rad, on the far side of ±π from the centre "
+            f"{centre:+g}: the short way there crosses the encoder's wrap. With torque off, turn the "
+            f"horn by hand to the centre's side (`watch --joint {joint}` shows it) and run sweep again")
+
+
+def sweep_ramp_seconds(starts, centre: float, speed: float) -> float:
+    """How long the move to the centre takes: every joint together, none faster than `speed`."""
+    far = max((abs(centre - q) for q in starts), default=0.0)
+    return max(SWEEP_MIN_RAMP_S, far / speed)
+
+
+def sweep_ramp_target(q0: float, centre: float, t: float, seconds: float) -> float:
+    """The straight line from `q0` to the centre over `seconds`: constant speed, |centre − q0| /
+    seconds, at most --ramp-speed."""
+    f = min(1.0, max(0.0, t / seconds))
+    return q0 + (centre - q0) * f
+
+
+def sweep_envelope(t: float, seconds: float, ramp: float) -> float:
+    """The amplitude's share at `t` into a sweep of `seconds`: 0 → 1 over the first `ramp`,
+    1 → 0 over the last."""
+    return max(0.0, min(1.0, t / ramp, (seconds - t) / ramp))
+
+
+def sweep_target(t: float, args) -> float:
+    """The sweep's target at `t` s into it: centre + envelope × amplitude × sin(2πft). It starts
+    and ends at the centre, and never leaves centre ± amplitude."""
+    seconds = args.minutes * 60.0
+    env = sweep_envelope(t, seconds, args.ramp_seconds)
+    return args.centre + env * args.amplitude * math.sin(2 * math.pi * args.freq * min(t, seconds))
+
+
+def sweep_check_args(args) -> str | None:
+    """Why these arguments are refused, or None."""
+    if not 0 < args.amplitude:
+        return "--amplitude must be above 0"
+    if not 0 < args.freq:
+        return "--freq must be above 0"
+    peak = args.amplitude * 2 * math.pi * args.freq
+    if peak > SWEEP_MAX_SPEED:
+        return (f"amplitude {args.amplitude:g} rad at {args.freq:g} Hz peaks at {peak:.2f} rad/s, above "
+                f"{SWEEP_MAX_SPEED:g}")
+    if not 0.1 <= args.window <= STEP_MAX_WINDOW:
+        return f"--window must be 0.1..{STEP_MAX_WINDOW} rad"
+    why = sweep_range_problem(args.centre, args.amplitude, args.window)
+    if why:
+        return why
+    if not 0 < args.minutes <= SWEEP_MAX_MINUTES:
+        return f"--minutes must be above 0 and at most {SWEEP_MAX_MINUTES:g}"
+    if not 1.0 <= args.ramp_seconds or 2 * args.ramp_seconds > args.minutes * 60.0:
+        return "--ramp-seconds must be at least 1, and the ramp in and out fit in --minutes"
+    if not 0 < args.ramp_speed <= SWEEP_MAX_RAMP_SPEED:
+        return f"--ramp-speed must be above 0 and at most {SWEEP_MAX_RAMP_SPEED:g} rad/s"
+    if not 1 <= args.kp <= STEP_MAX_KP:
+        return f"--kp must be 1..{STEP_MAX_KP}"
+    if not 0 < args.pwm <= GOAL_PWM_MAX:
+        return f"--pwm must be 1..{GOAL_PWM_MAX}"
+    if args.pwm > STEP_PWM_SOFT_MAX and not args.allow_pwm_above_500:
+        return f"--pwm {args.pwm} is above {STEP_PWM_SOFT_MAX}: add --allow-pwm-above-500 to mean it"
+    if not args.max_error > 0:
+        return "--max-error must be above 0"
+    if args.error_window * args.freq < 1.0:
+        return "--error-window must cover at least one period, 1 / --freq"
+    if not 0 < args.max_temp <= SWEEP_MAX_TEMP_C:
+        return f"--max-temp must be above 0 and at most {SWEEP_MAX_TEMP_C:g} °C"
+    if not STEP_VOLTS[0] <= args.min_volts < STEP_VOLTS[1]:
+        return f"--min-volts must be {STEP_VOLTS[0]}..{STEP_VOLTS[1]} V"
+    if not args.every > 0 or not args.sample > 0:
+        return "--every and --sample must be above 0"
+    return None
+
+
+def run_sweep(args) -> int:
+    """Break in loose servos: several joints swept together, a sinusoid about a centre, for
+    minutes. `step`'s guards throughout (they share the session, the checks before the prompt,
+    the prompt, the read-back and the confirmed torque off); then, after torque on, a move to the
+    centre at a bounded speed, the amplitude ramped in, the sweep, the amplitude ramped out, torque
+    off. It stops, torque off first, on anything it can see going wrong. If this process dies or
+    the link drops, the board's watchdog turns torque off STEP_LIMP_MS after the last cmd."""
+    if not args.i_am_at_the_bench:
+        log("sweep: refused. This enables torque on servos. Run it at the bench, horns free and "
+            "nothing attached, with the supply current-limited, and add --i-am-at-the-bench.")
+        return 2
+    why = sweep_check_args(args)
+    if why:
+        log(f"sweep: refused: {why}")
+        return 2
+    out = args.out or time.strftime("sweep-%Y%m%d-%H%M%S")
+    held = recording_held(out, SWEEP_RECORDING_FILES)
+    if held:
+        log(f"sweep: refused: {out} already holds a recording ({', '.join(held)}); give a new --out")
+        return 2
+    import step_analysis as sa
+    joints = args.joints
+    mask = joints_mask(joints)
+    jt = joints_text(joints)
+    c, amp = args.centre, args.amplitude
+    seconds = args.minutes * 60.0
+    limit = sa.torque_limit_from_pwm(args.pwm)
+    p = sa.kp_from_xl330(args.kp)
+    stop_on_signals()
+
+    opened = open_bench_session(args, joints, "sweep")
+    if opened is None:
+        return 1
+    h, board = opened
+
+    problems, st, latest = bench_preflight(h, joints, (args.min_volts, STEP_VOLTS[1]), args.max_temp)
+    starts = {}
+    if latest is not None:
+        for j in joints:
+            q = float(latest["positions"][j])
+            starts[j] = q
+            why = (step_start_problem(j, q, args.window, tool="sweep")
+                   or sweep_far_side_problem(j, q, c))
+            if why:
+                problems.append(why)
+    if problems:
+        for msg in problems:
+            log(f"sweep: refused: {msg}")
+        return 1
+    slow = st["slow"]
+    volts = slow.get("volts")
+    temps = slow.get("temps_c") or [0] * NUM_JOINTS
+    pose = [float(x) for x in latest["positions"]]
+    ramp_s = sweep_ramp_seconds(starts.values(), c, args.ramp_speed)
+    peak = amp * 2 * math.pi * args.freq
+
+    print(f"sweep plan, {jt} (servos {', '.join(str(JOINT_IDS[j]) for j in joints)}), supply {volts} V:")
+    for j in joints:
+        print(f"  joint {j} (servo {JOINT_IDS[j]}): at {starts[j]:+.4f} rad, {temps[j]} °C")
+    print(f"  kp {args.kp} → P {p}; pwm {args.pwm} → torque limit {limit / 10:.1f} %; D 0")
+    print(f"  torque on where they are, {ramp_s:.1f} s to the centre {c:+g} rad (at most "
+          f"{args.ramp_speed:g} rad/s), then {args.minutes:g} min of ±{amp:g} rad at {args.freq:g} Hz "
+          f"(peak {peak:.2f} rad/s; path {c - amp:+.3f}..{c + amp:+.3f} rad), the amplitude ramped "
+          f"in and out over {args.ramp_seconds:g} s")
+    print(f"  stop beyond {args.window:g} rad of the path, on a mean tracking error above "
+          f"{args.max_error:g} rad over {args.error_window:g} s, hw bits, {args.max_temp:g} °C, supply "
+          f"below {args.min_volts:g} V, a watchdog step, torque off unasked, a restart, "
+          f"{STEP_FRAME_GAP_S:g} s without a frame or {SWEEP_SLOW_STALE_S:g} s without a `slow`")
+    print(f"  torque off at the end, on any stop and on Ctrl-C; if this process dies, the board "
+          f"goes limp {STEP_LIMP_MS} ms after the last cmd")
+    if not confirm_torque_on("sweep"):
+        return 1
+
+    begun = time.monotonic()
+    started_wall = time.strftime("%Y-%m-%d %H:%M:%S")
+    hellos_before = len(h.hellos)
+    lo = {j: min(starts[j], c - amp) for j in joints}
+    hi = {j: max(starts[j], c + amp) for j in joints}
+    mon = {
+        "torque_on": False, "on_since": 0.0, "read_on_at": None, "holds": 0,
+        "seen": len(h.states), "sent": {}, "last_slow_t": time.monotonic(),
+        "volts": volts, "temps": {j: temps[j] for j in joints},
+        "err": {j: [] for j in joints},            # (t, |error|) over the error window
+        "judge_from": None,                        # tracking is judged from here on
+        "bucket": {j: {"err": [], "cur": []} for j in joints},  # since the last sample
+        "report": {j: {"err": 0.0, "cur": []} for j in joints},  # since the last progress line
+        "q": dict(starts), "phase": "gain, torque off", "envelope": 0.0,
+    }
+    samples = []
+    readback = {}
+
+    def judge(t, s):
+        """One frame, every frame (a `slow` or an `hw` must not be skipped)."""
+        if not isinstance(s, dict) or "positions" not in s:
+            return
+        phase = mon["phase"]
+        for j in joints:
+            q = float(s["positions"][j])
+            mon["q"][j] = q
+            # Before torque on a horn turned by hand is checked once, just before (`is now`).
+            if mon["torque_on"] and not lo[j] - args.window <= q <= hi[j] + args.window:
+                raise StepAbort(f"joint {j} at {q:+.4f} rad, beyond {args.window:g} rad of its path "
+                                f"{lo[j]:+.3f}..{hi[j]:+.3f} ({phase})")
+        wd = s.get("watchdog")
+        mon["holds"] = mon["holds"] + 1 if mon["torque_on"] and wd == "hold" else 0
+        if mon["torque_on"] and (wd == "limp" or mon["holds"] >= 3):
+            raise StepAbort(f"board watchdog {wd} ({phase}): cmds are not reaching it")
+        hw = s.get("hw")
+        if hw:
+            bad = {j: hw[j] for j in joints if hw[j]}
+            if bad:
+                raise StepAbort("hardware error bits " + ", ".join(
+                    f"joint {j} {b:#04x}" for j, b in bad.items()) + f" ({phase})")
+        sl = s.get("slow")
+        if isinstance(sl, dict):
+            mon["last_slow_t"] = t
+            v = sl.get("volts")
+            if isinstance(v, (int, float)):
+                mon["volts"] = v
+                if v < args.min_volts:
+                    raise StepAbort(f"supply {v} V, below {args.min_volts:g} V ({phase})")
+            for j in joints:
+                temp = (sl.get("temps_c") or [0] * NUM_JOINTS)[j]
+                mon["temps"][j] = temp
+                if temp >= args.max_temp:
+                    raise StepAbort(f"joint {j} at {temp} °C, at or above {args.max_temp:g} ({phase})")
+            tr = sl.get("torque_read")
+            if mon["read_on_at"] is not None and t > mon["read_on_at"] and tr is not None \
+                    and tr & mask != mask:
+                off = [j for j in joints if not tr >> j & 1]
+                raise StepAbort(f"{joints_text(off)} read torque off from the servo, unasked "
+                                f"(a servo reset?) ({phase})")
+        # A frame that left before torque on reached the board still says off: judge only those
+        # received 0.1 s after the first torque-on cmd.
+        if mon["torque_on"] and t > mon["on_since"] + 0.1 and s.get("torque") is False:
+            raise StepAbort(f"the board reports torque off ({phase})")
+        cur = s.get("currents_ma")
+        for j in joints:
+            if cur is not None:
+                mon["bucket"][j]["cur"].append(abs(cur[j]))
+                mon["report"][j]["cur"].append(abs(cur[j]))
+        # Tracking: against the target of the cmd this frame says it applied, so the link's lag
+        # is not counted as the servo's.
+        sent = mon["sent"].get(s.get("applied"))
+        if sent is None or mon["judge_from"] is None:
+            return
+        for j in joints:
+            e = abs(mon["q"][j] - sent[j])
+            mon["bucket"][j]["err"].append(e)
+            mon["report"][j]["err"] = max(mon["report"][j]["err"], e)
+            errs = mon["err"][j]
+            errs.append((t, e))
+            while errs and errs[0][0] < t - args.error_window:
+                errs.pop(0)
+            if t - mon["judge_from"] >= args.error_window:
+                mean = sum(x for _, x in errs) / len(errs)
+                if mean > args.max_error:
+                    raise StepAbort(f"joint {j} does not follow: mean tracking error {mean:.3f} rad "
+                                    f"over {args.error_window:g} s, above {args.max_error:g} (jammed?) "
+                                    f"({phase})")
+
+    def check():
+        """Every frame received since the last call, and the link's health."""
+        if h.closed:
+            raise StepAbort("the link closed")
+        now = time.monotonic()
+        with h.cv:
+            fresh = h.states[mon["seen"]:]
+            last_t = h.states[-1][0] if h.states else 0.0
+            # A long run keeps only what the next call and torque off need.
+            if len(h.states) > 2000:
+                del h.states[:len(h.states) - 1000]
+            mon["seen"] = len(h.states)
+            restarted = len(h.hellos) > hellos_before
+        if now - last_t > STEP_FRAME_GAP_S:
+            raise StepAbort(f"no frame for {STEP_FRAME_GAP_S:g} s")
+        if restarted:
+            raise StepAbort("the co-processor restarted (an unprompted hello)")
+        for t, s in fresh:
+            judge(t, s)
+        if now - mon["last_slow_t"] > SWEEP_SLOW_STALE_S:
+            raise StepAbort(f"no `slow` for {SWEEP_SLOW_STALE_S:g} s: supply and temperatures unknown")
+
+    def targets_for(t_fn, t):
+        x = list(pose)
+        for j in joints:
+            x[j] = t_fn(j, t)
+        return x
+
+    def sample(now, elapsed_sweep):
+        rec = {"t": round(now - begun, 3), "phase": mon["phase"],
+               "amplitude": round(mon["envelope"] * amp, 4), "volts": mon["volts"], "joints": {}}
+        for j in joints:
+            b = mon["bucket"][j]
+            rec["joints"][str(j)] = {
+                "q": round(mon["q"][j], 4), "temp_c": mon["temps"][j],
+                "current_ma": round(sum(b["cur"]) / len(b["cur"]), 1) if b["cur"] else None,
+                "err_max": round(max(b["err"]), 4) if b["err"] else None,
+                "err_mean": round(sum(b["err"]) / len(b["err"]), 4) if b["err"] else None,
+            }
+            b["err"], b["cur"] = [], []
+        samples.append(rec)
+
+    def progress(elapsed):
+        parts = []
+        for j in joints:
+            r = mon["report"][j]
+            cur = f" {sum(r['cur']) / len(r['cur']):.0f} mA" if r["cur"] else ""
+            parts.append(f"j{j} {mon['temps'][j]} °C{cur} err≤{r['err']:.2f}")
+            mon["report"][j] = {"err": 0.0, "cur": []}
+        print(f"sweep: {elapsed:5.0f} s of {seconds:g}, ±{mon['envelope'] * amp:.2f} rad | "
+              + " | ".join(parts) + f" | {mon['volts']} V", flush=True)
+
+    clock = {"next_sample": begun + args.sample, "next_report": None}
+
+    def drive(duration, t_fn, torque, phase, kp=None, pwm=None, sweeping=False):
+        """cmds every 20 ms for `duration`, the targets t_fn(joint, t) at t s into it, checking
+        every frame; a sample every --sample s, and while sweeping a line every --every s."""
+        mon["phase"] = phase
+        t0 = time.monotonic()
+        nxt = t0
+        while True:
+            now = time.monotonic()
+            t = now - t0
+            if t >= duration:
+                break
+            targets = targets_for(t_fn, t)
+            rid, _ = h.cmd(targets=targets, kp=kp, torque=torque, pwm=pwm)
+            kp = pwm = None  # sent once; null after is "leave it"
+            mon["sent"][rid] = {j: targets[j] for j in joints}
+            mon["sent"].pop(rid - 200, None)
+            if sweeping:
+                mon["envelope"] = sweep_envelope(t, seconds, args.ramp_seconds)
+            check()
+            if now >= clock["next_sample"]:
+                clock["next_sample"] += args.sample
+                sample(now, t)
+            if sweeping:
+                if clock["next_report"] is None:
+                    clock["next_report"] = now + args.every
+                elif now >= clock["next_report"]:
+                    clock["next_report"] += args.every
+                    progress(t)
+            nxt += SWEEP_TICK_S
+            time.sleep(max(0.0, nxt - time.monotonic()))
+
+    hold = lambda j, t: pose[j]  # noqa: E731
+
+    result_code = 0
+    stop = None
+    completed = False
+    swept = 0.0
+    try:
+        # 1. Gain and cap, torque still off: nothing moves, and they are read back first.
+        drive(0.5, hold, False, "gain, torque off", kp=args.kp, pwm=args.pwm)
+        readback = bench_readback(h, mask, p, limit,
+                                  lambda s: drive(s, hold, False, "gain, torque off"))
+        # 2. Torque on, holding where they are; the horns may have been turned since the prompt.
+        latest = h.latest()
+        pose = [float(x) for x in latest["positions"]]
+        for j in joints:
+            why = (step_start_problem(j, pose[j], args.window, "is now", tool="sweep")
+                   or sweep_far_side_problem(j, pose[j], c, "is now"))
+            if why:
+                raise StepAbort(why)
+            starts[j] = pose[j]
+            lo[j], hi[j] = min(pose[j], c - amp), max(pose[j], c + amp)
+        ramp_s = sweep_ramp_seconds(starts.values(), c, args.ramp_speed)
+        mon["torque_on"] = True
+        mon["on_since"] = time.monotonic()
+        print("sweep: torque on, holding " + ", ".join(f"joint {j} at {pose[j]:+.4f}" for j in joints),
+              flush=True)
+        t_end = time.monotonic() + 2.5
+        while not reads_torque_on(h, mask, mon["on_since"]):
+            if time.monotonic() >= t_end:
+                raise StepAbort("the servos do not read torque on")
+            drive(0.1, hold, True, "torque on")
+        with h.cv:
+            mon["read_on_at"] = max((t for t, s in h.states if isinstance(s, dict)
+                                     and (s.get("slow") or {}).get("torque_read", 0) & mask == mask),
+                                    default=time.monotonic())
+        mon["judge_from"] = time.monotonic()
+        # 3. To the centre, every joint together, none faster than --ramp-speed; settle there.
+        print(f"sweep: to the centre {c:+g} rad over {ramp_s:.1f} s", flush=True)
+        drive(ramp_s, lambda j, t: sweep_ramp_target(starts[j], c, t, ramp_s), True, "to the centre")
+        drive(SWEEP_SETTLE_S, lambda j, t: c, True, "at the centre")
+        # 4. The sweep: the amplitude in, held, out.
+        print(f"sweep: sweeping ±{amp:g} rad at {args.freq:g} Hz for {args.minutes:g} min", flush=True)
+        sweep_t0 = time.monotonic()
+        try:
+            drive(seconds, lambda j, t: sweep_target(t, args), True, "sweep", sweeping=True)
+        finally:
+            swept = time.monotonic() - sweep_t0
+        mon["envelope"] = 0.0
+        drive(SWEEP_SETTLE_S, lambda j, t: c, True, "at the centre, after")
+        completed = True
+        stop = "completed"
+    except StepAbort as e:
+        stop = str(e)
+        log(f"sweep: STOP: {e}")
+        result_code = 1
+    except KeyboardInterrupt:
+        stop = "interrupted"
+        log("sweep: interrupted")
+        result_code = 130
+    except Exception as e:  # anything: torque off first, then the traceback
+        stop = f"{type(e).__name__}: {e}"
+        log(f"sweep: ERROR: {stop}")
+        result_code = 1
+    finally:
+        ignore_stop_signals()
+        off = bench_torque_off(h, mask, pose, "sweep")
+        if not off:
+            result_code = result_code or 1
+
+    rec = {"format": "microduck-sweep/1",
+           "meta": {"joints": joints, "servo_ids": [JOINT_IDS[j] for j in joints],
+                    "firmware": board["firmware"], "protocol": board["protocol"],
+                    "bus_driver": board["driver"],
+                    "session": {"present": board["present"], "writable": True},
+                    "start": {str(j): starts[j] for j in joints},
+                    "temp_c": {str(j): temps[j] for j in joints}, "volts": volts,
+                    "centre": c, "amplitude": amp, "freq": args.freq, "minutes": args.minutes,
+                    "ramp_seconds": args.ramp_seconds, "ramp_speed": args.ramp_speed,
+                    "to_centre_seconds": ramp_s, "kp": args.kp, "p": p, "pwm": args.pwm,
+                    "torque_limit": limit, "readback": readback, "window": args.window,
+                    "max_error": args.max_error, "error_window": args.error_window,
+                    "max_temp": args.max_temp, "min_volts": args.min_volts,
+                    "sample_seconds": args.sample, "watchdog_limp_ms": STEP_LIMP_MS,
+                    "started": started_wall, "ended": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "swept_seconds": round(swept, 1), "stop": stop, "completed": completed,
+                    "torque_off_confirmed": off},
+           "samples": samples}
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "run.json"), "w") as f:
+        json.dump(rec, f, indent=1)
+    print(f"sweep: {stop}; {swept:.0f} s swept, {len(samples)} samples → {out}/run.json", flush=True)
     return result_code
 
 
@@ -2259,10 +2810,59 @@ def main() -> int:
     sp.add_argument("--no-analysis", action="store_true", help="record only")
     sp.add_argument("--allow-fake", action="store_true",
                     help="dry run against a fake bus (`fake --servo-model`)")
+    sw = sub.add_parser("sweep", help="TORQUE ON: break in loose servos, a sinusoid on several joints "
+                                      "for minutes (README \"Breaking in a servo\"; needs "
+                                      "--i-am-at-the-bench)")
+    sw.add_argument("--port", required=True)
+    sw.add_argument("--baud", type=int, default=1_000_000)
+    sw.add_argument("--joints", type=sweep_joints, required=True,
+                    help="indices in JOINT_NAMES order, comma-separated (e.g. 9,7,13: servos 34, 32, 13)")
+    sw.add_argument("--i-am-at-the-bench", action="store_true",
+                    help="required: you are at the servos, horns free, supply current-limited")
+    sw.add_argument("--centre", "--center", type=float, default=0.0,
+                    help="rad the sinusoid is about (default 0)")
+    sw.add_argument("--amplitude", type=float, default=1.5,
+                    help="rad either side of the centre (default 1.5); |centre| + amplitude at most "
+                         "π − --window − 0.1")
+    sw.add_argument("--freq", type=float, default=0.5,
+                    help=f"Hz (default 0.5); amplitude × 2π × freq at most {SWEEP_MAX_SPEED:g} rad/s")
+    sw.add_argument("--minutes", type=float, default=15.0,
+                    help="of sweeping, the ramps included (default 15)")
+    sw.add_argument("--ramp-seconds", type=float, default=5.0,
+                    help="the amplitude ramps in and out over this many s (default 5)")
+    sw.add_argument("--ramp-speed", type=float, default=0.5,
+                    help=f"rad/s of the move to the centre after torque on, at most "
+                         f"{SWEEP_MAX_RAMP_SPEED:g} (default 0.5; it takes at least {SWEEP_MIN_RAMP_S:g} s)")
+    sw.add_argument("--kp", type=int, default=200,
+                    help=f"robotd's XL330-unit gain, 1..{STEP_MAX_KP} (default 200: P 7, step's highest)")
+    sw.add_argument("--pwm", type=int, default=300,
+                    help=f"duty cap out of 885 (default 300: torque limit 33.9 %%); above "
+                         f"{STEP_PWM_SOFT_MAX} only with --allow-pwm-above-500")
+    sw.add_argument("--allow-pwm-above-500", action="store_true")
+    sw.add_argument("--window", type=float, default=0.4,
+                    help=f"stop when a joint is this many rad beyond its path (0.1..{STEP_MAX_WINDOW}, "
+                         "default 0.4)")
+    sw.add_argument("--max-error", type=float, default=0.5,
+                    help="stop when a joint's mean tracking error over --error-window exceeds this, "
+                         "rad (default 0.5: a jammed servo)")
+    sw.add_argument("--error-window", type=float, default=2.0,
+                    help="s the tracking error is averaged over, at least one period (default 2)")
+    sw.add_argument("--max-temp", type=float, default=60.0,
+                    help=f"stop when a joint reaches this, °C (default 60, at most {SWEEP_MAX_TEMP_C:g})")
+    sw.add_argument("--min-volts", type=float, default=6.6,
+                    help="stop when the supply drops below this, V (default 6.6)")
+    sw.add_argument("--every", type=float, default=10.0, help="s between progress lines (default 10)")
+    sw.add_argument("--sample", type=float, default=1.0,
+                    help="s between the run record's samples (default 1)")
+    sw.add_argument("--out", help="directory for run.json (default sweep-DATE)")
+    sw.add_argument("--allow-fake", action="store_true",
+                    help="dry run against a fake bus (`fake --servo-model`)")
     args = ap.parse_args()
 
     if args.mode == "step":
         return run_step(args)  # handles Ctrl-C itself: torque off first, then exit 130
+    if args.mode == "sweep":
+        return run_sweep(args)  # the same
     quiet = {"bench": run_bench, "stats": run_stats, "watch": run_watch, "ages": run_ages,
              "stress": run_stress}
     if args.mode in quiet:
