@@ -1,0 +1,271 @@
+{
+ "table": [
+  {
+   "label": "s11-after",
+   "friction": 0.0006603381983368584,
+   "scale": 0.9735880260002652,
+   "friction_luwu": 0.000459478478587759,
+   "scale_luwu": 0.7635340413187469,
+   "p2_moved": 0.9411268347919352,
+   "p2_settle": 0.48754219650027153,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 13,
+     "joint": 13
+    }
+   ],
+   "last_id": 13,
+   "outlier": false,
+   "rank": 1
+  },
+  {
+   "label": "s11-before",
+   "friction": 0.0006181104263511723,
+   "scale": 0.9183522796369251,
+   "friction_luwu": 0.00045710237969331415,
+   "scale_luwu": 0.7287990956598082,
+   "p2_moved": 0.9374439060253361,
+   "p2_settle": 0.481045928999265,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 11,
+     "joint": 11
+    }
+   ],
+   "last_id": 11,
+   "outlier": false,
+   "rank": 2
+  },
+  {
+   "label": "s32-after",
+   "friction": 0.002021258181662962,
+   "scale": 0.9103628788415861,
+   "friction_luwu": 0.0014797608568633352,
+   "scale_luwu": 0.7190285885797854,
+   "p2_moved": 0.9242634069660782,
+   "p2_settle": 0.4839193692500885,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 32,
+     "joint": 7
+    }
+   ],
+   "last_id": 32,
+   "outlier": false,
+   "rank": 3
+  },
+  {
+   "label": "s22-after",
+   "friction": 0.0024410710214448736,
+   "scale": 0.857897094873668,
+   "friction_luwu": 0.0018043658673771732,
+   "scale_luwu": 0.6788399634609513,
+   "p2_moved": 0.798794109973255,
+   "p2_settle": 0.5332758032500351,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 34,
+     "joint": 9
+    }
+   ],
+   "last_id": 34,
+   "outlier": false,
+   "rank": 4
+  },
+  {
+   "label": "s32-before",
+   "friction": 0.005042865071928398,
+   "scale": 0.7629138953243646,
+   "friction_luwu": 0.004087044589627593,
+   "scale_luwu": 0.6246107783155771,
+   "p2_moved": 0.6545484477419456,
+   "p2_settle": 0.6167417002502589,
+   "steps": 40,
+   "recordings": 2,
+   "recorded_as": [
+    {
+     "id": 32,
+     "joint": 7
+    }
+   ],
+   "last_id": 32,
+   "outlier": true,
+   "rank": 5
+  },
+  {
+   "label": "s22-before",
+   "friction": 0.010980162522874535,
+   "scale": 0.8654727678174232,
+   "friction_luwu": 0.009597074087536158,
+   "scale_luwu": 0.6859172319808808,
+   "p2_moved": 0.21211635023893288,
+   "p2_settle": 0.3092589394996139,
+   "steps": 60,
+   "recordings": 3,
+   "recorded_as": [
+    {
+     "id": 22,
+     "joint": 2
+    }
+   ],
+   "last_id": 22,
+   "outlier": true,
+   "rank": 6
+  }
+ ],
+ "assignment": [
+  {
+   "joint": "right_knee",
+   "id": 13,
+   "label": "s11-after",
+   "friction": 0.0006603381983368584,
+   "scale": 0.9735880260002652
+  },
+  {
+   "joint": "left_knee",
+   "id": 23,
+   "label": "s11-before",
+   "friction": 0.0006181104263511723,
+   "scale": 0.9183522796369251
+  },
+  {
+   "joint": "right_hip_pitch",
+   "id": 12,
+   "label": "s32-after",
+   "friction": 0.002021258181662962,
+   "scale": 0.9103628788415861
+  },
+  {
+   "joint": "left_hip_pitch",
+   "id": 22,
+   "label": "s22-after",
+   "friction": 0.0024410710214448736,
+   "scale": 0.857897094873668
+  },
+  {
+   "joint": "right_ankle",
+   "id": 14,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "left_ankle",
+   "id": 24,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "right_hip_roll",
+   "id": 11,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "left_hip_roll",
+   "id": 21,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "right_hip_yaw",
+   "id": 10,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "left_hip_yaw",
+   "id": 20,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "neck_pitch",
+   "id": 30,
+   "label": "s32-before",
+   "friction": 0.005042865071928398,
+   "scale": 0.7629138953243646
+  },
+  {
+   "joint": "head_pitch",
+   "id": 31,
+   "label": "s22-before",
+   "friction": 0.010980162522874535,
+   "scale": 0.8654727678174232
+  },
+  {
+   "joint": "head_roll",
+   "id": 33,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "head_yaw",
+   "id": 32,
+   "label": null,
+   "friction": null,
+   "scale": null
+  },
+  {
+   "joint": "mouth",
+   "id": 34,
+   "label": null,
+   "friction": null,
+   "scale": null
+  }
+ ],
+ "unfilled": [
+  14,
+  24,
+  11,
+  21,
+  10,
+  20,
+  33,
+  32,
+  34
+ ],
+ "unassigned": [],
+ "renumber": [
+  {
+   "label": "s11-before",
+   "from": 11,
+   "to": 23
+  },
+  {
+   "label": "s32-after",
+   "from": 32,
+   "to": 12
+  },
+  {
+   "label": "s22-after",
+   "from": 34,
+   "to": 22
+  },
+  {
+   "label": "s32-before",
+   "from": 32,
+   "to": 30
+  },
+  {
+   "label": "s22-before",
+   "from": 22,
+   "to": 31
+  }
+ ],
+ "notes": []
+}

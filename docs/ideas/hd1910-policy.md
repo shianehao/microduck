@@ -166,7 +166,8 @@ Re-tested later that day, ID 13's friction had eased to 2.4–4.4 times the othe
 scale read 0.68, which is P 7 again (README "Step 5 on servo 13 again"). Fifteen servos, one
 recording each (2026-12-05), spread to 0.62–0.78 of that duty per P (0.75–0.99 with Feetech's set)
 and 0.62–5.7 mN·m of static friction with one at 11 (Feetech's set; README "Step 5 on fifteen
-servos").
+servos"). After 15 minutes of `sweep`, the two worst of them, re-stepped, read 2.4 and 2.0 mN·m
+(README "Breaking in three servos").
 
 ## 5. Open
 
