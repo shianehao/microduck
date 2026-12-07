@@ -1236,7 +1236,7 @@ level off well below 60 °C on a free horn), the tracking error (rising over the
 rising — or a servo going bad: stop it), and listen.
 
 The tracking figures and the 0.5 rad bound come from the simulated servo (`fake --servo-model
-feetech`); on a real HD-1910 they are not yet measured, and a servo slower than the model may stop
+feetech`); on a real HD-1910 they were first measured on 2026-12-07 ([below](#breaking-in-three-servos-before-and-after-2026-12-07-8-v-battery-no-current-limit)), and a servo slower than the model may stop
 the run as "does not follow" — lower `--freq` or `--amplitude` rather than raise the bound. A dry
 run, no hardware:
 
@@ -1826,6 +1826,61 @@ typing `torque on`, only gear noise, no abort, torque off confirmed
   in 20 s, answers in by 4034–4086 µs, `check` 39 passed
   ([`check-after-rewire-powercycle.txt`](bench/2026-12-05-classify/check-after-rewire-powercycle.txt)), all fifteen `hw`
   0, 33–35 °C, torque off.
+
+### Breaking in three servos: before and after, 2026-12-07, 8 V battery, no current limit
+
+**The first hardware run of `sweep`** ([Breaking in a servo](#breaking-in-a-servo)), then `step` again.
+Servos 34, 32 and 13 (joints 9, 7, 13; labels `s22`, `s32`, `s11`, after the IDs they carried on
+2026-12-05, [`bench/2026-12-05-classify/`](bench/2026-12-05-classify/)), loose on the 2S Li battery
+with no current limit (7.5–7.9 V), horns free, firmware 0.22 writable, no reflash: `main` had no
+firmware change since the 2026-12-05 flash, and the sweep narrows the session to its joints.
+The folder is named `2026-12-06-sweep` as the task gave it; the runs are on 2026-12-07.
+
+| step | when | result |
+|---|---|---|
+| read-only, before | 09:2x | all three answered; 29–30 °C, 7.9 V, hw 0, torque off; `check --present 0x2280` passed ([`check-ro-before.txt`](bench/2026-12-06-sweep/check-ro-before.txt)); over 20 s every read answered, none late, all answers in by 811 µs of 1911 µs. (The first read, minutes earlier, had no reply from any of the fifteen: the servos were not yet powered.) |
+| `sweep --joints 9,7,13`, defaults | 09:33–09:48 | 15 min of ±1.5 rad at 0.5 Hz, kp 200, pwm 300; `completed`, torque off confirmed, no stop; the owner typed `torque on`; only gear noise ([`run.json`](bench/2026-12-06-sweep/run.json)) |
+| cooling | 09:48–09:59 | 10 min, torque off, board and servos powered |
+| `step --kp 50 170 100 200 142`, joints 9, 7, 13 | 10:05–10:12 | the same arguments as 2026-12-05, one each, start angles as before to within 0.02 rad (s22 +2.042, s32 −1.767, s11 +0.839), 35–36 °C; no abort, torque off confirmed; gear noise only ([`s22/`](bench/2026-12-06-sweep/s22/), [`s32/`](bench/2026-12-06-sweep/s32/), [`s11/`](bench/2026-12-06-sweep/s11/)) |
+| read-only, after | 10:13 | 34–35 °C, hw 0, torque off, no timeouts through the whole sitting; `check` passed ([`check-ro-after.txt`](bench/2026-12-06-sweep/check-ro-after.txt)); [`read-only-around.txt`](bench/2026-12-06-sweep/read-only-around.txt) |
+
+**The sweep.** Temperatures 31–32 → 48–49 °C, levelling off; mean current 255–290 mA (a little lower over
+the last five minutes than the first); supply 7.53–7.9 V, lowest under load. Tracking error
+against the target of the `cmd` the board had applied: about 0.26 rad averaged over a second, the
+largest single sample 0.53–0.56 rad, so the 0.5 rad bound on its 2 s mean (`--max-error`) was
+not reached. At the centre afterwards the largest error was 0.03–0.04 rad.
+
+**Friction before and after** (`step_analysis.py --rank`, [`rank.txt`](bench/2026-12-06-sweep/rank.txt),
+[`rank.json`](bench/2026-12-06-sweep/rank.json)):
+
+```bash
+step_analysis.py --rank s22-before=<classify s22, retestA, rewired> s22-after=<s22> \
+    s32-before=<classify s32, rewired> s32-after=<s32> s11-before=<classify s11> s11-after=<s11> \
+    --json coproc-firmware/bench/2026-12-06-sweep/rank.json
+```
+
+| servo | recordings before | static friction F / L, mN·m, before | after | `s` F / L, before → after | P 2 moved, before → after |
+|---|---|---|---|---|---|
+| s22 (34) | 3 (60 steps) | 10.98 / 9.60 | **2.44 / 1.80** | .87 / .69 → .86 / .68 | .21 → .80 |
+| s32 (32) | 2 (40 steps) | 5.04 / 4.09 | **2.02 / 1.48** | .76 / .62 → .91 / .72 | .65 → .92 |
+| s11 (13) | 1 | 0.62 / 0.46 | 0.66 / 0.46 | .92 / .73 → .97 / .76 | .94 → .94 |
+
+- **The two high-friction servos fell to 22 % and 40 % of their old friction; the loose one did not
+  move.** Before, `s22` and `s32` were friction outliers; at 2.44 and 2.02 they sit under twice
+  the median of the fifteen (3.39) and level with the middle of the 2026-12-05 ranking (`s14` 2.68,
+  `s34` 3.22). Their P 2 steps now move 80 % and 92 % of the way (fit RMSE 1.57 and 2.35 mrad,
+  against 2.10–3.74 and 1.67–4.10 before).
+- **What is shown, and what is not.** `s22`'s fall to 22 % is outside anything seen between
+  sittings of one servo: it had read 10.98, 11.36 and 10.29 in three earlier ones, so repeated steps
+  alone did not do it. `s32`'s fall to 40 % is weaker evidence: the servo that was ID 13 on
+  2026-12-04 read 5.15 and then 2.61 between sittings with no sweep. No servo was left idle as a
+  control, so the 15 minutes of sweeping, the torque-on time and a change of supply or wiring are not
+  separated, and whether the friction stays down is untested. `s22` is on a different ID and joint than
+  in its earlier recordings; its place on the bus was not recorded.
+- **The ranking's own outlier flags and assignment are not meaningful here** (six labels, one
+  median); the suggested assignment in `rank.txt` is from those six alone.
+- **Nothing was power-cycled** after the steps; the servos still held `step`'s P, D and torque
+  limit (read back 5 / 0 / 339) until the next power cycle.
 
 ### What happened on the bench (2026-12-02)
 

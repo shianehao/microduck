@@ -1,0 +1,36 @@
+servo ranking: 6 servos, best first (static friction of the Feetech set, fitted, mN·m; servos within 10% of the lowest of their group by s)
+
+  #  label        fric F  fric L   s F   s L  P2 moved  P2 settle  steps  recorded as
+   1 s11-after      0.66    0.46  0.97  0.76      0.94     0.49 s     20  13
+   2 s11-before     0.62    0.46  0.92  0.73      0.94     0.48 s     20  11
+   3 s32-after      2.02    1.48  0.91  0.72      0.92     0.48 s     20  32 (joint 7)
+   4 s22-after      2.44    1.80  0.86  0.68      0.80     0.53 s     20  34 (joint 9)
+   5 s32-before     5.04    4.09  0.76  0.62      0.65     0.62 s     40  32 (joint 7)  outlier: head/mouth only
+   6 s22-before    10.98    9.60  0.87  0.69      0.21     0.31 s     60  22 (joint 2)  outlier: head/mouth only
+  P2 = kp 50, medians over the steps used; an outlier is a friction over 2× the median of all labels
+
+suggested assignment, hardest joint first (a pair gets two consecutive ranks, the better to the first ID; outliers take the head and mouth slots left, the worst to the mouth):
+  joint            ID  label        fric F    s F
+  right_knee       13  s11-after      0.66   0.97
+  left_knee        23  s11-before     0.62   0.92
+  right_hip_pitch  12  s32-after      2.02   0.91
+  left_hip_pitch   22  s22-after      2.44   0.86
+  right_ankle      14  —                 —
+  left_ankle       24  —                 —
+  right_hip_roll   11  —                 —
+  left_hip_roll    21  —                 —
+  right_hip_yaw    10  —                 —
+  left_hip_yaw     20  —                 —
+  neck_pitch       30  s32-before     5.04   0.76
+  head_pitch       31  s22-before    10.98   0.87
+  head_roll        33  —                 —
+  head_yaw         32  —                 —
+  mouth            34  —                 —
+  unfilled: 14 (right_ankle), 24 (left_ankle), 11 (right_hip_roll), 21 (left_hip_roll), 10 (right_hip_yaw), 20 (left_hip_yaw), 33 (head_roll), 32 (head_yaw), 34 (mouth)
+
+renumbering (one servo on the bus at a time; a label's last recorded ID → its new one):
+  s11-before: 11 → 23
+  s32-after: 32 → 12
+  s22-after: 34 → 22
+  s32-before: 32 → 30
+  s22-before: 22 → 31

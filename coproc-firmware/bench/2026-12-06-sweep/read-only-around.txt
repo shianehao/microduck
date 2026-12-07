@@ -1,0 +1,13 @@
+===== read-only read of the three servos after the cooling wait (09:59)
+joint 7 id 32 temp 36 C, joint 9 id 34 temp 37 C, joint 13 id 13 temp 36 C; 7.8 V; hw 0; torque off (typed from the terminal)
+
+===== read-only read after the three steps
+2026-12-07 10:13:15
+microduck-coproc/0.22 usbfix feetech
+session: present 0x2280: joints 7, 9, 13 (JOINT_IDS order), read-only (asked: present 0x2280, read-only)
+{'present': 8832, 'writable': False, 'ctl_known': 8832, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 5, 'kd_read': 0, 'limit_read': 339, 'cycles': 265226, 'replies': 635678, 'timeouts': 175818, 'bad_frames': 0, 'bad_checksum': 0, 'cycle_max_us': 7184, 'done_us_min': 0, 'done_us_max': 816, 'deadline_us': 1911}
+torque False watchdog limp
+volts 7.8 torque_read 0
+joint  7 id 32 pos -1.7702 mA 26 temp 34 hw 0
+joint  9 id 34 pos +2.0402 mA 26 temp 35 hw 0
+joint 13 id 13 pos +0.8376 mA 32.5 temp 35 hw 0
