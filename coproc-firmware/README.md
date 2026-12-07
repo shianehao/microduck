@@ -1989,6 +1989,17 @@ The tool's outliers (over twice the median of all labels) are now K, B and O.
   no live angle, so each was set with `watch` while torque was off, and the angles above are the ones the `step`
   banner printed).
 
+- **Supply voltage does not explain the changes, as far as these data go.** Each run's `volts` is the supply
+  read at its start; the afternoon's steps ran at 7.2 → 7.0 V (6.9 V for the second runs), against 8.0 V
+  on 2026-12-05 and 7.8 V that morning. Within the afternoon the voltage barely moved, yet A, F and L fell by three
+  quarters or more while B, C and H rose by 45–160 %; the correlation of voltage with after ÷ before over the fifteen is
+  0.21. The three second runs were all at 6.9 V, 0.1–0.2 V under their first runs, and went two down (A, B) and one up
+  (L). **D is the closest thing to a check:** it did not change between the break-ins (0.62, 0.66, 0.60), and
+  those three recordings are at 8.0, 7.8 and 7.1 V, 0.9 V apart. The fit uses the supply read at the start of the
+  run, and the current at a step is small, so the sag under load is small; but the fit's handling of voltage was
+  not tested on a servo at two supplies in the same sitting, so a common offset between 2026-12-05 and today is
+  not excluded, only a difference between servos in the same sitting.
+
 **Whether the first break-in held** (the three from earlier today; F / L, mN·m):
 
 | letter (was) | before | after the first break-in, 2026-12-07 morning | stepped again, this afternoon |
