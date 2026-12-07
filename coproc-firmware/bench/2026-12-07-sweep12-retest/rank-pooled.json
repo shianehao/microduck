@@ -1,0 +1,486 @@
+{
+ "table": [
+  {
+   "label": "I",
+   "friction": 0.0004188944648183257,
+   "scale": 0.8414943361565337,
+   "friction_luwu": 0.000316470486784199,
+   "scale_luwu": 0.6730146346958603,
+   "p2_moved": 0.9374441620086942,
+   "p2_settle": 0.6163176495001608,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 23,
+     "joint": 3
+    }
+   ],
+   "last_id": 23,
+   "outlier": false,
+   "rank": 1
+  },
+  {
+   "label": "A",
+   "friction": 0.0004823695653984612,
+   "scale": 0.8657668960799381,
+   "friction_luwu": 0.0003586032958696752,
+   "scale_luwu": 0.6914916212105624,
+   "p2_moved": 0.9364980709711432,
+   "p2_settle": 0.5562727275005273,
+   "steps": 40,
+   "recordings": 2,
+   "recorded_as": [
+    {
+     "id": 10,
+     "joint": 10
+    }
+   ],
+   "last_id": 10,
+   "outlier": false,
+   "rank": 2
+  },
+  {
+   "label": "J",
+   "friction": 0.0006085065028246224,
+   "scale": 0.9549479655702049,
+   "friction_luwu": 0.00042533743639987443,
+   "scale_luwu": 0.7533057704056917,
+   "p2_moved": 0.9354825142474389,
+   "p2_settle": 0.5816907329999594,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 24,
+     "joint": 4
+    }
+   ],
+   "last_id": 24,
+   "outlier": false,
+   "rank": 3
+  },
+  {
+   "label": "D",
+   "friction": 0.0006026599014464958,
+   "scale": 0.900262258536544,
+   "friction_luwu": 0.00044972419117007877,
+   "scale_luwu": 0.7183651828724859,
+   "p2_moved": 0.9374463408118661,
+   "p2_settle": 0.5904227399996671,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 13,
+     "joint": 13
+    }
+   ],
+   "last_id": 13,
+   "outlier": false,
+   "rank": 4
+  },
+  {
+   "label": "F",
+   "friction": 0.0007763971704131386,
+   "scale": 0.938572133760574,
+   "friction_luwu": 0.0005528954864167346,
+   "scale_luwu": 0.740824155563736,
+   "p2_moved": 0.9364905915665618,
+   "p2_settle": 0.5922825755014856,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 20,
+     "joint": 0
+    }
+   ],
+   "last_id": 20,
+   "outlier": false,
+   "rank": 5
+  },
+  {
+   "label": "E",
+   "friction": 0.000987575164693889,
+   "scale": 0.9878779941508267,
+   "friction_luwu": 0.0006834862125511281,
+   "scale_luwu": 0.7764941044162215,
+   "p2_moved": 0.9279621522251513,
+   "p2_settle": 0.5332183020009325,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 14,
+     "joint": 14
+    }
+   ],
+   "last_id": 14,
+   "outlier": false,
+   "rank": 6
+  },
+  {
+   "label": "L",
+   "friction": 0.0010093610148466296,
+   "scale": 0.8936297599234304,
+   "friction_luwu": 0.0007484086596102679,
+   "scale_luwu": 0.7130426991301221,
+   "p2_moved": 0.9056473929943549,
+   "p2_settle": 0.6601613994998843,
+   "steps": 40,
+   "recordings": 2,
+   "recorded_as": [
+    {
+     "id": 31,
+     "joint": 6
+    }
+   ],
+   "last_id": 31,
+   "outlier": false,
+   "rank": 7
+  },
+  {
+   "label": "N",
+   "friction": 0.0010914844350770159,
+   "scale": 0.8726380753339608,
+   "friction_luwu": 0.0007984609256070539,
+   "scale_luwu": 0.6949310567474367,
+   "p2_moved": 0.9158966533351511,
+   "p2_settle": 0.5561598999993294,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 33,
+     "joint": 8
+    }
+   ],
+   "last_id": 33,
+   "outlier": false,
+   "rank": 8
+  },
+  {
+   "label": "H",
+   "friction": 0.0011861539530597788,
+   "scale": 0.8495228652499197,
+   "friction_luwu": 0.0008780579602760712,
+   "scale_luwu": 0.6779146765260039,
+   "p2_moved": 0.8982746298774611,
+   "p2_settle": 0.6799823970013676,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 22,
+     "joint": 2
+    }
+   ],
+   "last_id": 22,
+   "outlier": false,
+   "rank": 9
+  },
+  {
+   "label": "G",
+   "friction": 0.0013953546571919457,
+   "scale": 0.9035429966753973,
+   "friction_luwu": 0.0010243829910592313,
+   "scale_luwu": 0.7188391935302617,
+   "p2_moved": 0.8893952248456043,
+   "p2_settle": 0.5741123447496648,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 21,
+     "joint": 1
+    }
+   ],
+   "last_id": 21,
+   "outlier": false,
+   "rank": 10
+  },
+  {
+   "label": "C",
+   "friction": 0.0015057998209718404,
+   "scale": 0.8835013714299678,
+   "friction_luwu": 0.0011074955258456238,
+   "scale_luwu": 0.7026994155380314,
+   "p2_moved": 0.8559212147660509,
+   "p2_settle": 0.5569169019991023,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 12,
+     "joint": 12
+    }
+   ],
+   "last_id": 12,
+   "outlier": false,
+   "rank": 11
+  },
+  {
+   "label": "K",
+   "friction": 0.002227496063422034,
+   "scale": 0.8729000987419284,
+   "friction_luwu": 0.0016442374120297716,
+   "scale_luwu": 0.6934170216784799,
+   "p2_moved": 0.7587937641141991,
+   "p2_settle": 0.45943391699893255,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 30,
+     "joint": 5
+    }
+   ],
+   "last_id": 30,
+   "outlier": true,
+   "rank": 12
+  },
+  {
+   "label": "M",
+   "friction": 0.0021129070362984137,
+   "scale": 0.8050847350003811,
+   "friction_luwu": 0.0017475873189578253,
+   "scale_luwu": 0.675646783681853,
+   "p2_moved": 0.8584989372424989,
+   "p2_settle": 0.6625940665007874,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 32,
+     "joint": 7
+    }
+   ],
+   "last_id": 32,
+   "outlier": false,
+   "rank": 13
+  },
+  {
+   "label": "B",
+   "friction": 0.002577316137230768,
+   "scale": 0.9665718123842149,
+   "friction_luwu": 0.001900557861102257,
+   "scale_luwu": 0.764089230338673,
+   "p2_moved": 0.8070733187153727,
+   "p2_settle": 0.51938651349883,
+   "steps": 40,
+   "recordings": 2,
+   "recorded_as": [
+    {
+     "id": 11,
+     "joint": 11
+    }
+   ],
+   "last_id": 11,
+   "outlier": true,
+   "rank": 14
+  },
+  {
+   "label": "O",
+   "friction": 0.003681666102154471,
+   "scale": 0.8762300447549887,
+   "friction_luwu": 0.0028184389530770283,
+   "scale_luwu": 0.6994944205444243,
+   "p2_moved": 0.6984894352348716,
+   "p2_settle": 0.5655290265003714,
+   "steps": 20,
+   "recordings": 1,
+   "recorded_as": [
+    {
+     "id": 34,
+     "joint": 9
+    }
+   ],
+   "last_id": 34,
+   "outlier": true,
+   "rank": 15
+  }
+ ],
+ "assignment": [
+  {
+   "joint": "right_knee",
+   "id": 13,
+   "label": "I",
+   "friction": 0.0004188944648183257,
+   "scale": 0.8414943361565337
+  },
+  {
+   "joint": "left_knee",
+   "id": 23,
+   "label": "A",
+   "friction": 0.0004823695653984612,
+   "scale": 0.8657668960799381
+  },
+  {
+   "joint": "right_hip_pitch",
+   "id": 12,
+   "label": "J",
+   "friction": 0.0006085065028246224,
+   "scale": 0.9549479655702049
+  },
+  {
+   "joint": "left_hip_pitch",
+   "id": 22,
+   "label": "D",
+   "friction": 0.0006026599014464958,
+   "scale": 0.900262258536544
+  },
+  {
+   "joint": "right_ankle",
+   "id": 14,
+   "label": "F",
+   "friction": 0.0007763971704131386,
+   "scale": 0.938572133760574
+  },
+  {
+   "joint": "left_ankle",
+   "id": 24,
+   "label": "E",
+   "friction": 0.000987575164693889,
+   "scale": 0.9878779941508267
+  },
+  {
+   "joint": "right_hip_roll",
+   "id": 11,
+   "label": "L",
+   "friction": 0.0010093610148466296,
+   "scale": 0.8936297599234304
+  },
+  {
+   "joint": "left_hip_roll",
+   "id": 21,
+   "label": "N",
+   "friction": 0.0010914844350770159,
+   "scale": 0.8726380753339608
+  },
+  {
+   "joint": "right_hip_yaw",
+   "id": 10,
+   "label": "H",
+   "friction": 0.0011861539530597788,
+   "scale": 0.8495228652499197
+  },
+  {
+   "joint": "left_hip_yaw",
+   "id": 20,
+   "label": "G",
+   "friction": 0.0013953546571919457,
+   "scale": 0.9035429966753973
+  },
+  {
+   "joint": "neck_pitch",
+   "id": 30,
+   "label": "C",
+   "friction": 0.0015057998209718404,
+   "scale": 0.8835013714299678
+  },
+  {
+   "joint": "head_pitch",
+   "id": 31,
+   "label": "M",
+   "friction": 0.0021129070362984137,
+   "scale": 0.8050847350003811
+  },
+  {
+   "joint": "head_roll",
+   "id": 33,
+   "label": "K",
+   "friction": 0.002227496063422034,
+   "scale": 0.8729000987419284
+  },
+  {
+   "joint": "head_yaw",
+   "id": 32,
+   "label": "B",
+   "friction": 0.002577316137230768,
+   "scale": 0.9665718123842149
+  },
+  {
+   "joint": "mouth",
+   "id": 34,
+   "label": "O",
+   "friction": 0.003681666102154471,
+   "scale": 0.8762300447549887
+  }
+ ],
+ "unfilled": [],
+ "unassigned": [],
+ "renumber": [
+  {
+   "label": "I",
+   "from": 23,
+   "to": 13
+  },
+  {
+   "label": "A",
+   "from": 10,
+   "to": 23
+  },
+  {
+   "label": "J",
+   "from": 24,
+   "to": 12
+  },
+  {
+   "label": "D",
+   "from": 13,
+   "to": 22
+  },
+  {
+   "label": "F",
+   "from": 20,
+   "to": 14
+  },
+  {
+   "label": "E",
+   "from": 14,
+   "to": 24
+  },
+  {
+   "label": "L",
+   "from": 31,
+   "to": 11
+  },
+  {
+   "label": "N",
+   "from": 33,
+   "to": 21
+  },
+  {
+   "label": "H",
+   "from": 22,
+   "to": 10
+  },
+  {
+   "label": "G",
+   "from": 21,
+   "to": 20
+  },
+  {
+   "label": "C",
+   "from": 12,
+   "to": 30
+  },
+  {
+   "label": "M",
+   "from": 32,
+   "to": 31
+  },
+  {
+   "label": "K",
+   "from": 30,
+   "to": 33
+  },
+  {
+   "label": "B",
+   "from": 11,
+   "to": 32
+  }
+ ],
+ "notes": []
+}

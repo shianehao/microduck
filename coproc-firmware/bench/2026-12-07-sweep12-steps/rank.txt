@@ -1,0 +1,53 @@
+servo ranking: 15 servos, best first (static friction of the Feetech set, fitted, mN·m; servos within 10% of the lowest of their group by s)
+
+  #  label        fric F  fric L   s F   s L  P2 moved  P2 settle  steps  recorded as
+   1 I              0.42    0.32  0.84  0.67      0.94     0.62 s     20  23 (joint 3)
+   2 J              0.61    0.43  0.95  0.75      0.94     0.58 s     20  24 (joint 4)
+   3 D              0.60    0.45  0.90  0.72      0.94     0.59 s     20  13
+   4 A              0.57    0.42  0.86  0.69      0.94     0.56 s     20  10
+   5 F              0.78    0.55  0.94  0.74      0.94     0.59 s     20  20 (joint 0)
+   6 L              0.86    0.61  0.94  0.74      0.94     0.64 s     20  31 (joint 6)
+   7 E              0.99    0.68  0.99  0.78      0.93     0.53 s     20  14
+   8 N              1.09    0.80  0.87  0.69      0.92     0.56 s     20  33 (joint 8)
+   9 H              1.19    0.88  0.85  0.68      0.90     0.68 s     20  22 (joint 2)
+  10 G              1.40    1.02  0.90  0.72      0.89     0.57 s     20  21 (joint 1)
+  11 C              1.51    1.11  0.88  0.70      0.86     0.56 s     20  12
+  12 K              2.23    1.64  0.87  0.69      0.76     0.46 s     20  30 (joint 5)  outlier: head/mouth only
+  13 M              2.11    1.75  0.81  0.68      0.86     0.66 s     20  32 (joint 7)
+  14 B              3.15    2.35  1.00  0.79      0.77     0.48 s     20  11  outlier: head/mouth only
+  15 O              3.68    2.82  0.88  0.70      0.70     0.57 s     20  34 (joint 9)  outlier: head/mouth only
+  P2 = kp 50, medians over the steps used; an outlier is a friction over 2× the median of all labels
+
+suggested assignment, hardest joint first (a pair gets two consecutive ranks, the better to the first ID; outliers take the head and mouth slots left, the worst to the mouth):
+  joint            ID  label        fric F    s F
+  right_knee       13  I              0.42   0.84
+  left_knee        23  J              0.61   0.95
+  right_hip_pitch  12  D              0.60   0.90
+  left_hip_pitch   22  A              0.57   0.86
+  right_ankle      14  F              0.78   0.94
+  left_ankle       24  L              0.86   0.94
+  right_hip_roll   11  E              0.99   0.99
+  left_hip_roll    21  N              1.09   0.87
+  right_hip_yaw    10  H              1.19   0.85
+  left_hip_yaw     20  G              1.40   0.90
+  neck_pitch       30  C              1.51   0.88
+  head_pitch       31  M              2.11   0.81
+  head_roll        33  K              2.23   0.87
+  head_yaw         32  B              3.15   1.00
+  mouth            34  O              3.68   0.88
+
+renumbering (one servo on the bus at a time; a label's last recorded ID → its new one):
+  I: 23 → 13
+  J: 24 → 23
+  D: 13 → 12
+  A: 10 → 22
+  F: 20 → 14
+  L: 31 → 24
+  E: 14 → 11
+  N: 33 → 21
+  H: 22 → 10
+  G: 21 → 20
+  C: 12 → 30
+  M: 32 → 31
+  K: 30 → 33
+  B: 11 → 32
