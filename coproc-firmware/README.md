@@ -1939,13 +1939,14 @@ then cooled at least 10 minutes (35–40 °C at the read-only check before the f
 **Friction before and after.** `step_analysis.py --rank-dir bench/2026-12-07-sweep12-steps`, which holds only
 after-break-in recordings, one run per letter
 ([`rank.txt`](bench/2026-12-07-sweep12-steps/rank.txt), [`rank.json`](bench/2026-12-07-sweep12-steps/rank.json));
-letter B stepped twice, see below. "Before" is the 2026-12-05 recording (the first one for each).
+letters A, B and L were stepped a second time afterwards, and the table and the assignment use both runs of each
+([`rank-pooled.txt`](bench/2026-12-07-sweep12-retest/rank-pooled.txt)); see below. "Before" is the 2026-12-05 recording (the first one for each).
 Static friction F / L is the Feetech and Luwu set, mN·m, from the fit.
 
 | letter (was) | before F / L | after F / L | change in F | start angle, before → after, rad |
 |---|---|---|---|---|
-| A (`s14`) | 2.68 / 2.15 | **0.57 / 0.42** | −79 % | +0.968 → −0.422 |
-| B (`s21`) | 1.23 / 0.88 | 2.58 / 1.90 | **+110 %** | −1.155 → −1.112, −1.164 |
+| A (`s14`) | 2.68 / 2.15 | **0.48 / 0.36** (two runs: 0.57, 0.40) | −82 % | +0.968 → −0.422, +0.968 |
+| B (`s21`) | 1.23 / 0.88 | 2.58 / 1.90 (two runs: 3.15, 2.06) | **+110 %** | −1.155 → −1.112, −1.164 |
 | C (`s20`) | 0.80 / 0.59 | 1.51 / 1.11 | **+89 %** | −1.382 → −1.390 |
 | D (`s11`) | 0.62 / 0.46 | 0.60 / 0.45 | −3 % | +0.836 → +0.844 |
 | E (`s13`) | 1.10 / 0.81 | 0.99 / 0.68 | −10 % | −1.350 → −1.322 |
@@ -1955,31 +1956,38 @@ Static friction F / L is the Feetech and Luwu set, mN·m, from the fit.
 | I (`s12`) | 0.65 / 0.48 | 0.42 / 0.32 | −35 % | +1.310 → +1.316 |
 | J (`s33`) | 1.03 / 0.73 | 0.61 / 0.43 | −41 % | −1.434 → −1.439 |
 | K (`s24`) | 3.40 / 2.54 | 2.23 / 1.64 | −34 % | −2.441 → −2.433 |
-| L (`s30`) | 3.41 / 2.56 | 0.86 / 0.61 | −75 % | +1.644 → +1.048 |
+| L (`s30`) | 3.41 / 2.56 | 1.01 / 0.75 (two runs: 0.86, 1.16) | −70 % | +1.644 → +1.048, +1.642 |
 | M (`s32`) | 5.04 / 4.09 | 2.11 / 1.75 | −58 % | −1.753 → −1.769 |
 | N (`s23`) | 3.69 / 2.96 | 1.09 / 0.80 | −70 % | −2.473 → −2.468 |
 | O (`s22`) | 10.98 / 9.60 | 3.68 / 2.82 | −66 % | +2.03 → +2.040 |
 
-Median of the fifteen 1.70 → 1.09, mean 2.69 → 1.37, heaviest over lightest 17.7× → 8.8×.
+Median of the fifteen 1.70 → 1.09, mean 2.69 → 1.38, heaviest over lightest 17.7× → 8.8×.
 The tool's outliers (over twice the median of all labels) are now K, B and O.
 
 - **The servos that were heavy all fell; the light ones went both ways.** Every servo that
   started at 2.68 or more fell, by a third to four fifths (A, F, K, L, M, N, O). Of the eight that started
   under 1.8, five fell (D, E, G, I, J: −3 to −41 %) and three rose by 45–110 % (B, C, H). Part of that may be the
-  ordinary spread between sittings of one servo (35 % between the two runs of B, 10 % across the three of D) and
-  a low first reading drifting back up. It does not explain B and C by themselves, and it was not tested: no
+  ordinary spread between sittings of one servo (35 % between the two runs of B, 35 % between those of L, 30 %
+  between those of A, 10 % across the three of D) and a low first reading drifting back up. It does not explain B and C by themselves, and it was not tested: no
   servo was left idle as a control.
-- **B was stepped again** at 13:09, start −1.164 rad, supply 6.9 V
-  ([`bench/2026-12-07-sweep12-retest/B/`](bench/2026-12-07-sweep12-retest/B/)): F 2.06 / L 1.51, against
-  3.15 / 2.35 the first time. B is still heavier than before the break-in (1.23), by 1.7× rather than 2.6×. The
-  table and the ranking use both runs of B together (40 steps,
-  [`rank-pooled.txt`](bench/2026-12-07-sweep12-retest/rank-pooled.txt)); on the first run alone B reads 3.15
-  and ranks 14th, as pooled; the assignment is the same either way.
-- **Start angles.** All but two are within 0.05 rad of the 2026-12-05 angle (`step` shows no live angle,
-  so each was set with `watch` while torque was off, and the angles above are the ones the `step` banner
-  printed). A (−0.422 instead of +0.968) and L (+1.048 instead of +1.644) started at other angles. Both fell
-  by about three quarters, far more than an angle would be expected to account for, so neither was repeated;
-  whether friction depends on the start angle was not tested.
+- **A, B and L were stepped a second time** (13:09 onward, supply 6.9 V,
+  [`bench/2026-12-07-sweep12-retest/`](bench/2026-12-07-sweep12-retest/)), B because its first reading was
+  the one that went up, A and L because they had started at the wrong angle:
+
+  | letter | first run F / L | second run F / L | second start angle |
+  |---|---|---|---|
+  | A | 0.57 / 0.42 (−0.422 rad) | 0.40 / 0.28 | +0.968, as on 2026-12-05 |
+  | B | 3.15 / 2.35 (−1.112 rad) | 2.06 / 1.51 | −1.164 |
+  | L | 0.86 / 0.61 (+1.048 rad) | 1.16 / 0.86 | +1.642, as on 2026-12-05 |
+
+  B is still heavier than before the break-in (1.23), by 1.7× rather than 2.6×. **A fell on both angles, so its
+  fall does not come from the start angle.** L rose by a third at the 2026-12-05 angle, in the direction of its old
+  3.41 but still at under a third of it; one pair of runs cannot say whether that is the angle or the spread. The
+  tables and the assignment use both runs of each (40 steps per letter,
+  [`rank-pooled.txt`](bench/2026-12-07-sweep12-retest/rank-pooled.txt), [`rank-pooled.json`](bench/2026-12-07-sweep12-retest/rank-pooled.json)).
+- **Start angles.** In the first runs, all but A and L are within 0.05 rad of the 2026-12-05 angle (`step` shows
+  no live angle, so each was set with `watch` while torque was off, and the angles above are the ones the `step`
+  banner printed).
 
 **Whether the first break-in held** (the three from earlier today; F / L, mN·m):
 
@@ -1996,18 +2004,19 @@ The tool's outliers (over twice the median of all labels) are now K, B and O.
 - These three are not a control for the sweep: they were swept that morning. They show that a break-in was
   not undone within an afternoon, and say nothing about days.
 
-**The new assignment** (hardest joint to the lightest servo, `rank.txt`; the tool's rule is that outliers
+**The new assignment** (hardest joint to the lightest servo, from the pooled ranking
+[`rank-pooled.txt`](bench/2026-12-07-sweep12-retest/rank-pooled.txt); the tool's rule is that outliers
 take the head slots, the worst to the mouth). No ID was changed. "Now → new":
 
 | joint | letter | ID now → new | F, mN·m |
 |---|---|---|---|
 | right_knee | I | 23 → 13 | 0.42 |
-| left_knee | J | 24 → 23 | 0.61 |
-| right_hip_pitch | D | 13 → 12 | 0.60 |
-| left_hip_pitch | A | 10 → 22 | 0.57 |
+| left_knee | A | 10 → 23 | 0.48 |
+| right_hip_pitch | J | 24 → 12 | 0.61 |
+| left_hip_pitch | D | 13 → 22 | 0.60 |
 | right_ankle | F | 20 → 14 | 0.78 |
-| left_ankle | L | 31 → 24 | 0.86 |
-| right_hip_roll | E | 14 → 11 | 0.99 |
+| left_ankle | E | 14 → 24 | 0.99 |
+| right_hip_roll | L | 31 → 11 | 1.01 |
 | left_hip_roll | N | 33 → 21 | 1.09 |
 | right_hip_yaw | H | 22 → 10 | 1.19 |
 | left_hip_yaw | G | 21 → 20 | 1.40 |
@@ -2021,8 +2030,9 @@ take the head slots, the worst to the mouth). No ID was changed. "Now → new":
 before anyone does them:
 
 - **What the data support, and what it does not.** Within the first eleven (0.42 to 1.51), the order is
-  not resolved: two runs of one servo differed by 35 %, so the gaps between ranks 1–5 (0.42, 0.57, 0.60, 0.61,
-  0.78) are inside that. What does hold is the split: K, B and O are 2.2–3.7, over twice
+  not resolved: two runs of one servo differed by 30–35 %, so the gaps between ranks 1–5 (0.42, 0.48, 0.60, 0.61,
+  0.78) are inside that, and the second runs of A and L alone moved five servos to other joints (on the first
+  runs alone: J, D, A, L, E were on other slots). What does hold is the split: K, B and O are 2.2–3.7, over twice
   the median, and M is at 2.11, a hair under the line.
 - **A smaller change (my reading, not the tool's).** Of the heavy servos, K is already on the neck (ID 30),
   M on head_yaw (ID 32) and O on the mouth (ID 34); only B (2.58) sits on a leg joint, right_hip_roll
@@ -2032,8 +2042,9 @@ before anyone does them:
 **Limits, plainly.** No idle control, so the sweep, torque-on time and the afternoon's supply (7.2 → 6.9 V
 during the steps, against 7.5–7.9 on 2026-12-05) are not separated. Supply and contacts: the twelve were swept in three
 pieces, each stopped by the supply, so the break-in is not the 15 minutes of the earlier run and the three runs
-differ in length and in supply. Starting angles: A and L differ from 2026-12-05 (above). Single recordings
-for all but B and the three repeated; the repeat spread is 4–35 %. Nothing was power-cycled after the steps;
+differ in length and in supply. Starting angles: A and L started the first runs at other angles than on
+2026-12-05 and were repeated at the right ones (above). Single recordings for all but A, B and L, and the three
+stepped again from the morning; the repeat spread is 4–35 %. Nothing was power-cycled after the steps;
 the servos hold `step`'s P 5, D 0, torque limit 339 (read back,
 [`read-only-after.txt`](bench/2026-12-07-sweep12-steps/read-only-after.txt): 15 answer, 34–35 °C, `hw` 0, torque
 off, no new timeouts).

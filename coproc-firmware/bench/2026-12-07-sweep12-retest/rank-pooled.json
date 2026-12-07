@@ -21,6 +21,26 @@
    "rank": 1
   },
   {
+   "label": "A",
+   "friction": 0.0004823695653984612,
+   "scale": 0.8657668960799381,
+   "friction_luwu": 0.0003586032958696752,
+   "scale_luwu": 0.6914916212105624,
+   "p2_moved": 0.9364980709711432,
+   "p2_settle": 0.5562727275005273,
+   "steps": 40,
+   "recordings": 2,
+   "recorded_as": [
+    {
+     "id": 10,
+     "joint": 10
+    }
+   ],
+   "last_id": 10,
+   "outlier": false,
+   "rank": 2
+  },
+  {
    "label": "J",
    "friction": 0.0006085065028246224,
    "scale": 0.9549479655702049,
@@ -38,7 +58,7 @@
    ],
    "last_id": 24,
    "outlier": false,
-   "rank": 2
+   "rank": 3
   },
   {
    "label": "D",
@@ -57,26 +77,6 @@
     }
    ],
    "last_id": 13,
-   "outlier": false,
-   "rank": 3
-  },
-  {
-   "label": "A",
-   "friction": 0.0005705161942061775,
-   "scale": 0.8645644782263675,
-   "friction_luwu": 0.0004243933814809177,
-   "scale_luwu": 0.6901331096828829,
-   "p2_moved": 0.9364980709711432,
-   "p2_settle": 0.5628260710000177,
-   "steps": 20,
-   "recordings": 1,
-   "recorded_as": [
-    {
-     "id": 10,
-     "joint": 10
-    }
-   ],
-   "last_id": 10,
    "outlier": false,
    "rank": 4
   },
@@ -101,26 +101,6 @@
    "rank": 5
   },
   {
-   "label": "L",
-   "friction": 0.0008552532871137494,
-   "scale": 0.9354477982295475,
-   "friction_luwu": 0.000614308739458038,
-   "scale_luwu": 0.739161902950397,
-   "p2_moved": 0.9374372401552613,
-   "p2_settle": 0.6401601669995216,
-   "steps": 20,
-   "recordings": 1,
-   "recorded_as": [
-    {
-     "id": 31,
-     "joint": 6
-    }
-   ],
-   "last_id": 31,
-   "outlier": false,
-   "rank": 6
-  },
-  {
    "label": "E",
    "friction": 0.000987575164693889,
    "scale": 0.9878779941508267,
@@ -137,6 +117,26 @@
     }
    ],
    "last_id": 14,
+   "outlier": false,
+   "rank": 6
+  },
+  {
+   "label": "L",
+   "friction": 0.0010093610148466296,
+   "scale": 0.8936297599234304,
+   "friction_luwu": 0.0007484086596102679,
+   "scale_luwu": 0.7130426991301221,
+   "p2_moved": 0.9056473929943549,
+   "p2_settle": 0.6601613994998843,
+   "steps": 40,
+   "recordings": 2,
+   "recorded_as": [
+    {
+     "id": 31,
+     "joint": 6
+    }
+   ],
+   "last_id": 31,
    "outlier": false,
    "rank": 7
   },
@@ -312,23 +312,23 @@
   {
    "joint": "left_knee",
    "id": 23,
+   "label": "A",
+   "friction": 0.0004823695653984612,
+   "scale": 0.8657668960799381
+  },
+  {
+   "joint": "right_hip_pitch",
+   "id": 12,
    "label": "J",
    "friction": 0.0006085065028246224,
    "scale": 0.9549479655702049
   },
   {
-   "joint": "right_hip_pitch",
-   "id": 12,
+   "joint": "left_hip_pitch",
+   "id": 22,
    "label": "D",
    "friction": 0.0006026599014464958,
    "scale": 0.900262258536544
-  },
-  {
-   "joint": "left_hip_pitch",
-   "id": 22,
-   "label": "A",
-   "friction": 0.0005705161942061775,
-   "scale": 0.8645644782263675
   },
   {
    "joint": "right_ankle",
@@ -340,16 +340,16 @@
   {
    "joint": "left_ankle",
    "id": 24,
-   "label": "L",
-   "friction": 0.0008552532871137494,
-   "scale": 0.9354477982295475
+   "label": "E",
+   "friction": 0.000987575164693889,
+   "scale": 0.9878779941508267
   },
   {
    "joint": "right_hip_roll",
    "id": 11,
-   "label": "E",
-   "friction": 0.000987575164693889,
-   "scale": 0.9878779941508267
+   "label": "L",
+   "friction": 0.0010093610148466296,
+   "scale": 0.8936297599234304
   },
   {
    "joint": "left_hip_roll",
@@ -417,18 +417,18 @@
    "to": 13
   },
   {
+   "label": "A",
+   "from": 10,
+   "to": 23
+  },
+  {
    "label": "J",
    "from": 24,
-   "to": 23
+   "to": 12
   },
   {
    "label": "D",
    "from": 13,
-   "to": 12
-  },
-  {
-   "label": "A",
-   "from": 10,
    "to": 22
   },
   {
@@ -437,13 +437,13 @@
    "to": 14
   },
   {
-   "label": "L",
-   "from": 31,
+   "label": "E",
+   "from": 14,
    "to": 24
   },
   {
-   "label": "E",
-   "from": 14,
+   "label": "L",
+   "from": 31,
    "to": 11
   },
   {
