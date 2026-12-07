@@ -1882,6 +1882,162 @@ step_analysis.py --rank s22-before=<classify s22, retestA, rewired> s22-after=<s
 - **Nothing was power-cycled** after the steps; the servos still held `step`'s P, D and torque
   limit (read back 5 / 0 / 339) until the next power cycle.
 
+### Breaking in twelve more servos and ranking all fifteen again, 2026-12-07, 7.6 V battery, no current limit
+
+**Every servo has now been swept, then stepped.** The twelve not yet broken in ran `sweep`
+(joints 0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 14, defaults, one `torque on` typed by the owner per run),
+cooled, and all fifteen were stepped with the same arguments as 2026-12-05
+(`step --kp 50 170 100 200 142`), each servo started at its 2026-12-05 start angle. The three that
+[were broken in earlier today](#breaking-in-three-servos-before-and-after-2026-12-07-8-v-battery-no-current-limit)
+(`s22`, `s32`, `s11`) were not swept again; they were stepped again to see whether the effect
+held. No ID was changed.
+
+**Labels are now letters.** A servo's name no longer follows its ID: each carries a letter
+on its case, and a letter does not change when its ID does. The letters follow the IDs as they stand
+today, which are the 2026-12-05 final assignment:
+
+| letter | 2026-12-05 label | ID now | joint (index) |
+|---|---|---|---|
+| A | `s14` | 10 | right_hip_yaw (10) |
+| B | `s21` | 11 | right_hip_roll (11) |
+| C | `s20` | 12 | right_hip_pitch (12) |
+| D | `s11` | 13 | right_knee (13) |
+| E | `s13` | 14 | right_ankle (14) |
+| F | `s34` | 20 | left_hip_yaw (0) |
+| G | `s10` | 21 | left_hip_roll (1) |
+| H | `s31` | 22 | left_hip_pitch (2) |
+| I | `s12` | 23 | left_knee (3) |
+| J | `s33` | 24 | left_ankle (4) |
+| K | `s24` | 30 | neck_pitch (5) |
+| L | `s30` | 31 | head_pitch (6) |
+| M | `s32` | 32 | head_yaw (7) |
+| N | `s23` | 33 | head_roll (8) |
+| O | `s22` | 34 | mouth (9) |
+
+The older records ([`2026-12-05-classify/`](bench/2026-12-05-classify/),
+[`2026-12-06-sweep/`](bench/2026-12-06-sweep/)) keep their `s…` names; this table is how to read across.
+
+**The sweep took three runs, not one.** Twelve servos on one pack draw about 3 A, and the supply
+sagged to the 6.6 V stop (`--min-volts`) every time. The owner measured 7.60 V at the pack and 7.56 V at the
+terminal block with the servos idle, and judged the wiring resistance high.
+
+| run | when | swept | stopped by | records |
+|---|---|---|---|---|
+| 1 | 10:44–10:55 | 595 s | `no frame for 0.25 s` (supply 6.63 V at its lowest) | [`2026-12-07-sweep12-partial/`](bench/2026-12-07-sweep12-partial/) |
+| 2 | 11:12–11:17 | 261 s | supply 6.5917 V, below 6.6 V | [`2026-12-07-sweep12-partial2/`](bench/2026-12-07-sweep12-partial2/) |
+| 3, `--min-volts 6.4` | 11:17–11:30 | 768 s | supply 6.3917 V, below 6.4 V | [`2026-12-07-sweep12/`](bench/2026-12-07-sweep12/) |
+
+Each ended with torque off confirmed. Between runs 1 and 2 nothing answered for a while (about 830 000
+timeouts on the board) until the owner touched the terminal block, which points at a contact, not the
+board: nothing restarted (`reboots` 0), and no `hw` bit was ever set. **So each of the twelve was swept for
+1 624 s (27 min), against 900 s for the three earlier**, in three pieces: 17 minutes between runs 1 and 2, none
+between 2 and 3 (the servos were at 42–45 °C when run 3 started and 49–53 °C when it ended). Mean current stayed at
+250–310 mA, the largest tracking error was 0.62–0.80 rad (the 0.5 rad bound is on a 2 s mean, never reached),
+and temperatures never passed 53 °C. The stops are the battery and the wiring, not the servos. The servos
+then cooled at least 10 minutes (35–40 °C at the read-only check before the first step).
+
+**Friction before and after.** `step_analysis.py --rank-dir bench/2026-12-07-sweep12-steps`, which holds only
+after-break-in recordings, one run per letter
+([`rank.txt`](bench/2026-12-07-sweep12-steps/rank.txt), [`rank.json`](bench/2026-12-07-sweep12-steps/rank.json));
+letter B stepped twice, see below. "Before" is the 2026-12-05 recording (the first one for each).
+Static friction F / L is the Feetech and Luwu set, mN·m, from the fit.
+
+| letter (was) | before F / L | after F / L | change in F | start angle, before → after, rad |
+|---|---|---|---|---|
+| A (`s14`) | 2.68 / 2.15 | **0.57 / 0.42** | −79 % | +0.968 → −0.422 |
+| B (`s21`) | 1.23 / 0.88 | 2.58 / 1.90 | **+110 %** | −1.155 → −1.112, −1.164 |
+| C (`s20`) | 0.80 / 0.59 | 1.51 / 1.11 | **+89 %** | −1.382 → −1.390 |
+| D (`s11`) | 0.62 / 0.46 | 0.60 / 0.45 | −3 % | +0.836 → +0.844 |
+| E (`s13`) | 1.10 / 0.81 | 0.99 / 0.68 | −10 % | −1.350 → −1.322 |
+| F (`s34`) | 3.22 / 2.41 | 0.78 / 0.55 | −76 % | +2.391 → +2.407 |
+| G (`s10`) | 1.70 / 1.28 | 1.40 / 1.02 | −18 % | −1.503 → −1.493 |
+| H (`s31`) | 0.82 / 0.61 | 1.19 / 0.88 | **+45 %** | −1.740 → −1.736 |
+| I (`s12`) | 0.65 / 0.48 | 0.42 / 0.32 | −35 % | +1.310 → +1.316 |
+| J (`s33`) | 1.03 / 0.73 | 0.61 / 0.43 | −41 % | −1.434 → −1.439 |
+| K (`s24`) | 3.40 / 2.54 | 2.23 / 1.64 | −34 % | −2.441 → −2.433 |
+| L (`s30`) | 3.41 / 2.56 | 0.86 / 0.61 | −75 % | +1.644 → +1.048 |
+| M (`s32`) | 5.04 / 4.09 | 2.11 / 1.75 | −58 % | −1.753 → −1.769 |
+| N (`s23`) | 3.69 / 2.96 | 1.09 / 0.80 | −70 % | −2.473 → −2.468 |
+| O (`s22`) | 10.98 / 9.60 | 3.68 / 2.82 | −66 % | +2.03 → +2.040 |
+
+Median of the fifteen 1.70 → 1.09, mean 2.69 → 1.37, heaviest over lightest 17.7× → 8.8×.
+The tool's outliers (over twice the median of all labels) are now K, B and O.
+
+- **The servos that were heavy all fell; the light ones went both ways.** Every servo that
+  started at 2.68 or more fell, by a third to four fifths (A, F, K, L, M, N, O). Of the eight that started
+  under 1.8, five fell (D, E, G, I, J: −3 to −41 %) and three rose by 45–110 % (B, C, H). Part of that may be the
+  ordinary spread between sittings of one servo (35 % between the two runs of B, 10 % across the three of D) and
+  a low first reading drifting back up. It does not explain B and C by themselves, and it was not tested: no
+  servo was left idle as a control.
+- **B was stepped again** at 13:09, start −1.164 rad, supply 6.9 V
+  ([`bench/2026-12-07-sweep12-retest/B/`](bench/2026-12-07-sweep12-retest/B/)): F 2.06 / L 1.51, against
+  3.15 / 2.35 the first time. B is still heavier than before the break-in (1.23), by 1.7× rather than 2.6×. The
+  table and the ranking use both runs of B together (40 steps,
+  [`rank-pooled.txt`](bench/2026-12-07-sweep12-retest/rank-pooled.txt)); on the first run alone B reads 3.15
+  and ranks 14th, as pooled; the assignment is the same either way.
+- **Start angles.** All but two are within 0.05 rad of the 2026-12-05 angle (`step` shows no live angle,
+  so each was set with `watch` while torque was off, and the angles above are the ones the `step` banner
+  printed). A (−0.422 instead of +0.968) and L (+1.048 instead of +1.644) started at other angles. Both fell
+  by about three quarters, far more than an angle would be expected to account for, so neither was repeated;
+  whether friction depends on the start angle was not tested.
+
+**Whether the first break-in held** (the three from earlier today; F / L, mN·m):
+
+| letter (was) | before | after the first break-in, 2026-12-07 morning | stepped again, this afternoon |
+|---|---|---|---|
+| O (`s22`) | 10.98 / 9.60 | 2.44 / 1.80 | 3.68 / 2.82 |
+| M (`s32`) | 5.04 / 4.09 | 2.02 / 1.48 | 2.11 / 1.75 |
+| D (`s11`) | 0.62 / 0.46 | 0.66 / 0.46 | 0.60 / 0.45 |
+
+- **D and M held; O came back up by half.** M moved 4 % and D 9 % between the two post-break-in sittings,
+  inside the spread above. O went from 2.44 to 3.68 (+51 %): still a third of its old 10.98, but not as low as the
+  first time. It is the mouth servo, and was on a different ID and joint than in its earlier recordings.
+  O was not swept again, and one recording of each cannot tell a rise from the spread between sittings.
+- These three are not a control for the sweep: they were swept that morning. They show that a break-in was
+  not undone within an afternoon, and say nothing about days.
+
+**The new assignment** (hardest joint to the lightest servo, `rank.txt`; the tool's rule is that outliers
+take the head slots, the worst to the mouth). No ID was changed. "Now → new":
+
+| joint | letter | ID now → new | F, mN·m |
+|---|---|---|---|
+| right_knee | I | 23 → 13 | 0.42 |
+| left_knee | J | 24 → 23 | 0.61 |
+| right_hip_pitch | D | 13 → 12 | 0.60 |
+| left_hip_pitch | A | 10 → 22 | 0.57 |
+| right_ankle | F | 20 → 14 | 0.78 |
+| left_ankle | L | 31 → 24 | 0.86 |
+| right_hip_roll | E | 14 → 11 | 0.99 |
+| left_hip_roll | N | 33 → 21 | 1.09 |
+| right_hip_yaw | H | 22 → 10 | 1.19 |
+| left_hip_yaw | G | 21 → 20 | 1.40 |
+| neck_pitch | C | 12 → 30 | 1.51 |
+| head_pitch | M | 32 → 31 | 2.11 |
+| head_roll | K | 30 → 33 | 2.23 |
+| head_yaw | B | 11 → 32 | 2.58 |
+| mouth | O | 34 → 34 | 3.68 |
+
+(`servo-debug`, one servo on the bus at a time, as on 2026-12-05.) **That is fourteen renumberings.** Two things
+before anyone does them:
+
+- **What the data support, and what it does not.** Within the first eleven (0.42 to 1.51), the order is
+  not resolved: two runs of one servo differed by 35 %, so the gaps between ranks 1–5 (0.42, 0.57, 0.60, 0.61,
+  0.78) are inside that. What does hold is the split: K, B and O are 2.2–3.7, over twice
+  the median, and M is at 2.11, a hair under the line.
+- **A smaller change (my reading, not the tool's).** Of the heavy servos, K is already on the neck (ID 30),
+  M on head_yaw (ID 32) and O on the mouth (ID 34); only B (2.58) sits on a leg joint, right_hip_roll
+  (ID 11). Swapping B with N (ID 33, head_roll, 1.09, not an outlier) puts the heavy servo on a head joint and a
+  lighter one on the hip: two renumberings instead of fourteen, and nothing else moves.
+
+**Limits, plainly.** No idle control, so the sweep, torque-on time and the afternoon's supply (7.2 → 6.9 V
+during the steps, against 7.5–7.9 on 2026-12-05) are not separated. Supply and contacts: the twelve were swept in three
+pieces, each stopped by the supply, so the break-in is not the 15 minutes of the earlier run and the three runs
+differ in length and in supply. Starting angles: A and L differ from 2026-12-05 (above). Single recordings
+for all but B and the three repeated; the repeat spread is 4–35 %. Nothing was power-cycled after the steps;
+the servos hold `step`'s P 5, D 0, torque limit 339 (read back,
+[`read-only-after.txt`](bench/2026-12-07-sweep12-steps/read-only-after.txt): 15 answer, 34–35 °C, `hw` 0, torque
+off, no new timeouts).
+
 ### What happened on the bench (2026-12-02)
 
 One HD-1910, ID 12 — joint 12, `right_hip_pitch` in `JOINT_IDS`, so `COPROC_FEETECH_PRESENT=0x1000`

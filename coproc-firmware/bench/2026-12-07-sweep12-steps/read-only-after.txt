@@ -1,0 +1,20 @@
+microduck-coproc/0.22 usbfix feetech
+session: present 0x7fff: joints 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 (JOINT_IDS order), read-only (asked: present 0x7fff, read-only)
+{'present': 32767, 'writable': False, 'ctl_known': 32767, 'torque_read': 0, 'ctl_mismatch': 0, 'kp_read': 5, 'kd_read': 0, 'limit_read': 339, 'cycles': 1384771, 'replies': 6055169, 'timeouts': 880158, 'bad_frames': 0, 'bad_checksum': 1, 'cycle_max_us': 7184, 'done_us_min': 0, 'done_us_max': 4106, 'deadline_us': 5627}
+torque False watchdog limp
+volts 6.853334 torque_read 0
+joint  0 id 20 pos +2.4053 mA 26 temp 35 hw 0
+joint  1 id 21 pos -1.4941 mA 26 temp 35 hw 0
+joint  2 id 22 pos -1.7319 mA 26 temp 34 hw 0
+joint  3 id 23 pos +1.3146 mA 32.5 temp 34 hw 0
+joint  4 id 24 pos -1.4404 mA 26 temp 34 hw 0
+joint  5 id 30 pos -2.4344 mA 32.5 temp 35 hw 0
+joint  6 id 31 pos +1.0462 mA 26 temp 34 hw 0
+joint  7 id 32 pos -1.7702 mA 26 temp 34 hw 0
+joint  8 id 33 pos -2.4697 mA 32.5 temp 35 hw 0
+joint  9 id 34 pos +2.0371 mA 26 temp 35 hw 0
+joint 10 id 10 pos -0.4234 mA 26 temp 35 hw 0
+joint 11 id 11 pos -1.1674 mA 32.5 temp 34 hw 0
+joint 12 id 12 pos -1.3913 mA 32.5 temp 35 hw 0
+joint 13 id 13 pos +0.8422 mA 32.5 temp 35 hw 0
+joint 14 id 14 pos -1.3238 mA 26 temp 34 hw 0
