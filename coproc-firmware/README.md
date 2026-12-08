@@ -2060,6 +2060,23 @@ the servos hold `step`'s P 5, D 0, torque limit 339 (read back,
 [`read-only-after.txt`](bench/2026-12-07-sweep12-steps/read-only-after.txt): 15 answer, 34–35 °C, `hw` 0, torque
 off, no new timeouts).
 
+**Adopted and renumbered, 2026-12-08.** The owner chose the full assignment above (fourteen renumberings,
+not the two-servo swap) and renumbered with `servo-debug`, one servo at a time; the letters stay on the
+cases, the ID stickers changed. It supersedes the assignment in
+[`bench/2026-12-05-classify/README.md`](bench/2026-12-05-classify/README.md). microduck-maker's
+`audit.py --ids 1-34` on the URT-2, battery at 8.0–8.3 V:
+
+- The first audit, after renumbering without a true power cycle, had status bit 3 (current) set on ID 23
+  (A) and ID 30 (C), reading about 10.9 A and 13.2 A at rest with torque off: the back-feed signature of
+  [`docs/ideas/hd1910-commissioning.md`](../docs/ideas/hd1910-commissioning.md) §6. A true power cycle
+  (pack and the adapter's USB both out, 10 s, pack first) cleared both.
+- After it, **all fifteen pass** at their new IDs: model 7946, firmware 3.46, mode 4, unload 13, voltage
+  window 100/40, P32 D40 I0, status 0, 31–34 °C, 13–32 mA at rest; the consistency comparison finds all 25
+  compared configuration items equal across the fifteen.
+- **The renumbering moved the right servos:** the two servos with a recognisable offset turned up where the
+  table puts them — 1970 on ID 13 (I, right_knee) and −1 on ID 14 (F, right_ankle). Both offsets are
+  rewritten when the assembled robot is zeroed.
+
 ### What happened on the bench (2026-12-02)
 
 One HD-1910, ID 12 — joint 12, `right_hip_pitch` in `JOINT_IDS`, so `COPROC_FEETECH_PRESENT=0x1000`
