@@ -168,6 +168,36 @@ recording each (2026-12-05), spread to 0.62–0.78 of that duty per P (0.75–0.
 and 0.62–5.7 mN·m of static friction with one at 11 (Feetech's set; README "Step 5 on fifteen
 servos"). After 15 minutes of `sweep`, the two worst of them, re-stepped, read 2.4 and 2.0 mN·m
 (README "Breaking in three servos").
+Since the other twelve were swept too (2026-12-07), the fifteen read 0.67–0.78 of LuwuDynamics' duty
+per P and 0.32–2.82 mN·m of static friction on its set (0.42–3.68 on Feetech's; README "Breaking in
+twelve more servos").
+
+### 4.2 The training task, ready to run
+
+Item 4's retrain has its simulation side written (2026-12-24): tasks
+`Mjlab-Velocity-Flat-MicroDuck-HD1910-Bench` and `…-Rough-…`, a patch on `R/software/training`, not yet
+in any repository. Geometry, observations, rewards and curriculum are the replica's HD-1910 task's;
+the actuator and what is randomised are ours:
+
+| what | value | sampled | from |
+|---|---|---|---|
+| gain | P 7 × 0.71 = `kp_fw` 4.97, × 0.87–1.10 | per joint | measured (0.62–0.78) |
+| friction at no load | × 0.01–0.5 of the model's 25.4 mN·m, log-uniform | per joint | measured to × 0.11; the rest is margin |
+| friction under load | × 0.5–1.1 of the model's | per joint | **assumed**, never measured |
+| supply | 7.0–8.4 V, floor 6.4 V, sag up to 0.55 V per N·m of total motor torque | per robot | the pack; the twelve-servo sweep's sag |
+| delay | 5–30 ms, all on the command | every 5 ms step | §4 item 4 |
+| whole-robot mass | × 0.95–1.15 of 737 g; ± 5 % once weighed | per robot | **assumed** until weighed (commissioning §8 step 9) |
+
+- **Checked, on a CPU only:** the task steps, trains two iterations, exports ONNX and leaves the other
+  48 tasks' configurations unchanged. **Nothing has learned to walk**; that needs a GPU.
+- **It is trained at gain 200, and the robot must then run at 200.** In simulation, holding the home
+  pose with no policy for 3 s, 1 robot of 32 fell at P 7 and 23 of 32 at P 5 (gain 142, today's preset).
+  That argues for 200, as §4.1 does, but only under the assumed load friction.
+- **The weak spot is friction under load.** The bench fit scaled every friction term by one factor, so
+  its 0.71 goes with a load friction of 1–11 % of the model's, not the 0.5–1.1 above. If the servo
+  really has that much, 0.71 is too low. A step test with a known mass on an arm (§4.1) settles both.
+- **Not in it yet:** backlash (the community policy that walked trained with it), the runtime's
+  low-pass filters and `action_scale` (the task trains at 1.0, unfiltered), and our own mass distribution.
 
 ## 5. Open
 
