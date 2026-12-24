@@ -899,8 +899,9 @@ torque limit and P/D/I, reported as `slow.torque_read` and `bus`' `kp_read`, `kd
 `limit_read`, `ctl_mismatch` (coproc.md §6.5); `coproc_tool.py step` is step 5's tool and
 `tools/step_analysis.py` its analysis, both tested against a simulated servo
 (`tools/test_step.py`). **One servo was first read on the bench**
-(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), and **four have
-had torque, one at a time, in runs of step 5**, all on 2026-12-04.
+(read-only, 2026-12-02, [below](#bringing-up-one-servo-steps-14-done-on-the-bench)), four had torque in
+runs of step 5 on 2026-12-04, and by 2026-12-07 **all fifteen had been read on one bus, stepped one
+at a time and swept in groups**, loose, horns free.
 
 **The build switch.** Off by default. In the sketch, or without editing it:
 
@@ -2060,6 +2061,23 @@ the servos hold `step`'s P 5, D 0, torque limit 339 (read back,
 [`read-only-after.txt`](bench/2026-12-07-sweep12-steps/read-only-after.txt): 15 answer, 34–35 °C, `hw` 0, torque
 off, no new timeouts).
 
+**Adopted and renumbered, 2026-12-08.** The owner chose the full assignment above (fourteen renumberings,
+not the two-servo swap) and renumbered with `servo-debug`, one servo at a time; the letters stay on the
+cases, the ID stickers changed. It supersedes the assignment in
+[`bench/2026-12-05-classify/README.md`](bench/2026-12-05-classify/README.md). microduck-maker's
+`audit.py --ids 1-34` on the URT-2, battery at 8.0–8.3 V:
+
+- The first audit, after renumbering without a true power cycle, had status bit 3 (current) set on ID 23
+  (A) and ID 30 (C), reading about 10.9 A and 13.2 A at rest with torque off: the back-feed signature of
+  [`docs/ideas/hd1910-commissioning.md`](../docs/ideas/hd1910-commissioning.md) §6. A true power cycle
+  (pack and the adapter's USB both out, 10 s, pack first) cleared both.
+- After it, **all fifteen pass** at their new IDs: model 7946, firmware 3.46, mode 4, unload 13, voltage
+  window 100/40, P32 D40 I0, status 0, 31–34 °C, 13–32 mA at rest; the consistency comparison finds all 25
+  compared configuration items equal across the fifteen.
+- **The renumbering moved the right servos:** the two servos with a recognisable offset turned up where the
+  table puts them — 1970 on ID 13 (I, right_knee) and −1 on ID 14 (F, right_ankle). Both offsets are
+  rewritten when the assembled robot is zeroed.
+
 ### What happened on the bench (2026-12-02)
 
 One HD-1910, ID 12 — joint 12, `right_hip_pitch` in `JOINT_IDS`, so `COPROC_FEETECH_PRESENT=0x1000`
@@ -2699,21 +2717,21 @@ the signs of step 5, and the time of step 6.
 
 ## Still to do
 
-- **The HD-1910 driver on a servo**: the bench plan above, then fifteen. Open until then: whether
-  the URT-2 can sit between the board's UART and the bus, echo, the speed and current units, the
-  direction table, the receive interrupt's cost at 1 Mbps, whether a missing servo in a sync read
-  delays the ones after it, whether mode 4 honours the torque limit, the gain scale (coproc.md
-  §6.5), and the real joint limits (the core clamps to ±π until then). The gain scale and the
-  parameter set are what step 5's `coproc_tool.py step` run answers; whether register 40 reads 1
-  while torque is on, and the control read-back, are host-tested on `sim_feetech` only (0.18).
-- **The BMI270 under load**: benched on a bare board (see above), and the default since 0.8. Still
-  open: whether the rest thresholds suit a board whose servos hold (a buzzing robot may never look
+- **The HD-1910 driver on the assembled robot.** Fifteen loose servos are done: read together, stepped
+  one by one, swept, ranked and renumbered (2026-12-05 to 12-08). What the bench answered — the
+  URT-2 between the board and the bus, no echo, the speed unit, the receive path, the gain scale, the
+  control read-back on real servos — is in the sections above and `coproc.md` §6.5. Still open: the
+  direction table and the zeros (`docs/ideas/hd1910-commissioning.md` §8 is the checklist), the
+  real joint limits (the core clamps to ±π until then), friction and gain under load, the current unit,
+  whether a missing servo in a sync read delays the ones after it, and whether mode 4 honours the
+  torque limit.
+- **The BMI270 under load**: benched on the board, alone and beside the servos, and the default since
+  0.8. Still open: whether the rest thresholds suit a board whose servos hold (a buzzing robot may never look
   still — coproc.md §6.6), and `missed` while the loop also carries the servo bus. 0.8 ran on a
   bare board in PR #14 and showed the same `imu` as 0.7's bmi270 build.
-- **Live counters in `robotctl health`** (0.16): host-tested and run against `coproc_pty`, not yet
-  on the board; the bench check is in "What a pass looks like" above.
-- **A `stats` answer that costs no frame** (0.17): host-tested, cross-compiled, run against
-  `coproc_pty` and `robotd`; not yet on the board. The bench check is [below](#a-stats-answer-costs-no-frame-017).
+- **Live counters in `robotctl health`** (0.16): `robotd` has polled the board's `stats` every 5 s on
+  the bench (2026-12-03, `coproc.md` §4.3). The check in "What a pass looks like" above, `health` twice
+  with the counts moving, has no recorded run.
 - **The BMI270 off the loop** (0.19): checked on the board on 2026-12-03
   ([what it showed](#seen-on-the-board-2026-12-03)). Not yet seen: a robot's load. Why
   `age_us.imu` did not fall as expected is the frame's formatting (coproc.md §6.6).
@@ -2733,6 +2751,5 @@ the signs of step 5, and the time of step 6.
 - The age measurement `coproc.md` §4 asks for is built (0.14, `robotctl health`'s `ages`); the
   one-servo bench run (above, "How old the readings are") is in `coproc.md` §4.3 (2026-12-03: p99
   18 ms at use); on a robot it is to be taken again walking, with fifteen servos.
-- **Pacing by the data-ready (0.15)**: host-tested and built, not yet run on the board. The bench
-  recipe is [Pacing by the IMU's data-ready](#pacing-by-the-imus-data-ready-015); its result goes in
-  `coproc.md` §4.3.
+- **Benched, nothing left on a bare bench:** a `stats` answer that costs no frame (0.17) and pacing by
+  the data-ready (0.15), both 2026-12-03, results in `coproc.md` §4.3.
