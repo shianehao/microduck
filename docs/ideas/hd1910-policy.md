@@ -175,7 +175,7 @@ twelve more servos").
 ### 4.2 The training task, ready to run
 
 Item 4's retrain has its simulation side written (2026-12-24): tasks
-`Mjlab-Velocity-Flat-MicroDuck-HD1910-Bench` and `…-Rough-…`, proposed in
+`Mjlab-Velocity-Flat-MicroDuck-HD1910-Bench` and `…-Rough-…`, merged in
 [shianehao/microduck-replica#1](https://github.com/shianehao/microduck-replica/pull/1). Geometry, observations, rewards and curriculum are the replica's HD-1910 task's;
 the actuator and what is randomised are ours:
 
