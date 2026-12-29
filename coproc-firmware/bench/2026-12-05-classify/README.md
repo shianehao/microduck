@@ -9,6 +9,10 @@ the bus: the friction stayed (s22 ≈ 11 mN·m, s32 ≈ 4.3–5.7), so it is the
 
 ## Final assignment
 
+**Superseded on 2026-12-08:** after all fifteen were broken in and ranked again, the servos were
+renumbered once more; the adopted table is in `coproc-firmware/README.md`, "Breaking in twelve more
+servos and ranking all fifteen again". The servos are now named by letters A–O on their cases.
+
 Renumbered with microduck-maker's `servo-debug`, one servo at a time, then relabelled with the joint.
 
 | label | friction F (mN·m) | temporary → final ID | joint |

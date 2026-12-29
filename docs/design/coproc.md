@@ -917,8 +917,8 @@ the ring now, so firmware 0.5 doubles the ring to 8 KB as margin; the drain's pe
 The driver is `coproc-firmware/core/feetech_bus.h` (a `coproc::Bus`), over
 `feetech_protocol.h` (packets) and `feetech_regs.h` (every register, with its source); the
 per-robot table is `feetech_config.h`. It is host-tested on fifteen simulated servos under the real
-core (`test/test_feetech_bus.cpp`); **one servo has been read on the bench, and four driven in step runs** (step 5,
-2026-12-04, on a 2S battery at 8.3 V with no current limit). The sketch selects it with
+core (`test/test_feetech_bus.cpp`); **all fifteen have been read on one bus and each driven in step runs, loose on the bench** (step 5,
+2026-12-04 to 12-07, on a 2S battery with no current limit). The sketch selects it with
 `COPROC_BUS_FEETECH=1`, off by default.
 
 **Sources.** The register map was checked against the replica repository
@@ -1170,11 +1170,13 @@ but reads and torque off; `COPROC_FEETECH_PRESENT` names the joints on the bus, 
 each joint's bench step in turn, and the read-only build stays the hard guard for a first contact
 with a new servo.
 
-**Not yet known, for the bench** (the README's bench plan walks them): whether the URT-2 can sit
-between the board's UART and the bus and whether it echoes; the speed and current units; the
-direction table; whether a missing servo in a sync read delays the ones after it; whether the
-board's own receive path (0.12, above) reads every answer; whether mode 4 honours the torque limit
-(step 5 stayed far below it); whether the gain follows the supply, and the servo's friction under
+**Answered on the bench:** the URT-2 does sit between the board's UART and the bus, and does not echo
+(`echo_seen` 0); the speed unit is 50 steps/s; the board's own receive path (0.12, above) reads every
+answer, one servo or fifteen.
+
+**Not yet known** (the README's bench plan walks them): the current unit; the direction table;
+whether a missing servo in a sync read delays the ones after it; whether mode 4 honours the torque
+limit (step 5 stayed far below it); whether the gain follows the supply, and the servo's friction under
 load, which a free horn's small steps cannot show (above: the gain scale itself is answered, kp/128,
 on fifteen servos).
 
@@ -1542,10 +1544,15 @@ as spinning, not work. The answer read before the run is inside the run (a hello
 ## 7. Not covered yet
 
 - `servo_identity` and the impact guard are `None` from this backend; neither is needed to walk.
-- The firmware's hardware drivers: the HD-1910 driver (§6.5) is host-tested and has not run on a
-  servo; the BMI270 driver and fusion (§6.6) have run on a bare board and are the default since
-  firmware 0.8, not yet under a robot's servo load. The default build runs on a bare board with
-  fake servos and the board's own BMI270. `coproc-firmware/README.md` tracks them.
+- The hardware drivers **on a robot**. The HD-1910 driver (§6.5) has read all fifteen servos on one
+  bus at 100 Hz and driven each of them, loose on the bench with free horns (2026-12-05 to 12-07);
+  the BMI270 driver and fusion (§6.6) have run on the board, alone and with those servos on the bus.
+  Neither has seen an assembled robot: joints under load, the walking loop, the supply sagging.
+  The default build is still for a bare board: fake servos and the board's own BMI270.
+  `coproc-firmware/README.md` tracks them.
+- The per-robot tables: `JOINT_DIRECTION` is all +1 until this body's joints are checked one by one,
+  and the core clamps targets at ±π, not at the joints' real limits
+  (`docs/ideas/hd1910-commissioning.md` §8 is the checklist).
 - Where the board sits in the trunk: `IMU_BOARD_TO_TRUNK` is identity until it is mounted (§6.6).
 - The BMI270's read on the TWIM (firmware 0.19, §6.6) is checked on the board (2026-12-03). Not yet:
   under a robot's load. Why `age_us.imu` did not fall by the ~0.7 ms the shorter read suggested is
@@ -1579,4 +1586,5 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   read-back agrees. A frame without a read-back, an agreeing one, a stale one, a limp latch and a
   Dynamixel bus never count; and nothing counts while a sit, rest or power-off is under way, whose
   control writes (torque, gain) also forget every read-back until each joint is read again (§6.5).
-  Not yet run against a real servo.
+  The read-back itself has run on all fifteen servos (`coproc_tool.py step` waits on it before and
+  after torque); `robotd`'s refusal and its mid-walk stop have not yet run against a real servo.

@@ -2,6 +2,9 @@
 
 Status: idea · Date: 2026-12-02
 
+**Where our own fifteen are (2026-12-08):** §2 is done for all of them, the ranking and the final IDs
+included; §8 is the checklist for what comes next: assembly, zero, directions.
+
 Before fifteen Feetech HD-1910-C001s go on the co-processor's bus, each needs its bus ID, its
 protections and its zero set, and a record kept of what it holds. The microduck-replica project
 (`fanhao375/microduck-replica`, here **R/**) has done this for a full robot; this page is what it
@@ -101,8 +104,8 @@ joint 2026-09-20; an earlier note of four reversed joints was superseded).
 | 13 | right_knee | 13 | −1 |
 | 14 | right_ankle | 14 | −1 |
 
-`JOINT_DIR` in `feetech_config.h` stays +1 until our own build is checked joint by joint (the
-one-servo bench reads the sign); then −1 goes in where it is measured, not copied.
+`JOINT_DIRECTION` in `feetech_config.h` stays +1 until our own build is checked joint by joint (the
+§8 step 5 reads the sign); then −1 goes in where it is measured, not copied.
 
 ## 5. Registers not to write
 
@@ -140,3 +143,89 @@ The speed unit (phase reg 18: 1 or 50 steps/s), the current unit (6.5 mA/LSB is 
 unverified on the replica), the gain unit's mapping to `robotd`'s kp, the factory over-temperature
 limit (70 °C in the tester, 80 °C in the notes) — all on the one-servo bench first
 (`coproc-firmware/README.md`).
+
+## 8. Checklist: assembly, zero, directions
+
+Everything here is done with **torque off**; nothing moves unless a hand moves it. Steps 3 and 4 run
+on a PC through the URT-2's USB with microduck-maker's `servo-debug`; steps 5 to 8 on the Nano. One
+at a time: only one of the two may talk on the bus. Tick each step before the next.
+
+1. **Power, before anything is closed up.** 16–18 AWG from the pack, XT30/XT60, 1000–2200 µF at the
+   input (§6). Twelve loose servos drew about 3 A and pulled the pack from 7.6 V to under 6.4 V
+   through the bench's wiring (`coproc-firmware/README.md`, the twelve-servo break-in). Every power
+   cycle below is a **true** one: pack and USB both out, 10 s, pack first.
+2. **Mount.** Match the **letter** and the ID to the joint in the table below. IDs 11/12 and 21/22
+   are the easy ones to swap: hip roll and hip pitch sit side by side.
+   - *The horn's angle does not matter.* Zeroing (step 4) puts 2048 wherever the horn was mounted.
+     The replica parks each servo at 2048 first (R/调试记录.md:271); that is tidier, not needed. What
+     could have made it matter is the encoder's own 4095→0 step falling inside a joint's travel.
+     Servo I has an offset of 1970, which puts that step at +0.12 rad, and it was swept ±1.5 rad
+     across it on every cycle with the same tracking error as the other eleven
+     (`bench/2026-12-07-sweep12*/run.json`, joint 3). One servo, firmware 3.46.
+   - Leave slack in every lead for the full range in the table, the hips and neck first.
+3. **All fifteen answer.** `python3 tools/servo-debug/audit.py --port /dev/ttyUSB0 --ids 1-34`: fifteen
+   pass, no ID missing or extra, status 0, about 8 V.
+4. **Zero** (§3 says what the pose is and why 0x0B). Trunk supported, legs hanging free or held in
+   microduck-maker's `zero-fixture` (it locates, it does not carry the robot; read its README on parts
+   05/06 before printing). Legs straight columns, feet flat, neck vertical, head level and facing
+   forward, **beak just shut** — shut is 0, and the runtime's −5° then squeezes past it on purpose
+   (`MOUTH_CLOSED`, `duck-control/src/model.rs`).
+   - Per joint, in `servo-debug`: torque off → hold the joint at zero → "当前位置设为零位". It backs up,
+     sends 0x0B, reads back near 2048 and leaves torque off. The neck and head fall when let go: hold
+     them until the read-back.
+   - Not the stance: hip pitch, ankle, neck and head are 20–26° away from zero when the robot stands.
+   - `servo-debug` zeroes to 2048 only. The folded method of §3 needs targets other than 2048, which is
+     the replica's `servo-web`.
+   - True power cycle, put the robot back in the pose, read all fifteen: each within a few counts of
+     2048. A large offset in `audit.py` is expected now, not a fault.
+5. **Directions.** Flash the read-only build with all fifteen, which refuses torque whatever a host
+   asks, and read each joint while moving it by hand:
+   ```sh
+   P=/dev/ttyACM0
+   coproc-firmware/tools/cross_compile.sh --build-path /tmp/coproc-build-ro15 \
+     --define COPROC_BUS_FEETECH=1 --define COPROC_FEETECH_PRESENT=0x7FFF
+   arduino-cli upload --fqbn arduino:mbed_nano:nano33ble -p $P --input-dir /tmp/coproc-build-ro15
+   python3 coproc-firmware/tools/coproc_tool.py stats --port $P --seconds 20   # feetech-ro, replies = 15 × cycles
+   python3 coproc-firmware/tools/coproc_tool.py watch --port $P --joint 0 --open-session   # then 1 … 14
+   ```
+   Move the joint the way the table's *positive* column says. The angle **falls** → direction −1; it
+   **grows** → +1. Fifteen −1s are expected (§4). One joint that differs from the rest is more likely
+   a swapped servo or a wrong hand movement than a real exception: check the letter, repeat it.
+6. **Write the directions** into `JOINT_DIRECTION` (`coproc-firmware/core/feetech_config.h`), in joint
+   index order; `JOINT_ZERO_STEPS` stays 0. Rebuild read-only and repeat step 5: every positive
+   movement now grows, and the zero pose reads 0 ± 0.02 rad on all fifteen.
+7. **Travel.** Still by hand: move each joint slowly to both ends of its range and write down where a
+   part touches or a lead pulls. Shorter than the table is normal; what this body reaches is what the
+   firmware's limits should become (the core clamps at ±π today).
+8. **The board's place.** Fix the Nano in the trunk so it cannot shift, stand the robot upright in the
+   zero pose, `coproc_tool.py watch --imu`, and set `IMU_BOARD_TO_TRUNK` (`core/imu_config.h`) so
+   gravity reads `[0,0,-1]`; a forward lean must then read +x and a lean to the left +y. The replica's
+   IMU sat 8.5° off and the policy ran backwards until it was corrected (R/踩坑记录.md:507-510), so check it again after any fall.
+9. **Weigh it**, complete with battery: the training needs our own mass
+   ([`hd1910-policy.md`](hd1910-policy.md) §4.2).
+
+Torque comes after all nine, as its own session with the owner at the bench and the robot hung up.
+
+**The joints.** The positive directions were computed from the training model (`robot_walk.xml` in
+R/software/training, each joint turned +0.3 rad from the all-zero pose), so they are what the policy
+means, not what a servo does. Left and right are the robot's own. Pitch, knee and ankle are mirrored
+between the legs; yaw and roll are not. The mouth is not in that model: its row is `model.rs`'s.
+Ranges are the model's software limits (R/调试记录.md:281-292); the counts assume direction −1.
+
+| joint index | joint | ID | servo | a **positive** angle means | range, ° | counts at −1 |
+|---|---|---|---|---|---|---|
+| 0 | left_hip_yaw | 20 | G | toes turn to the robot's right | -25 … +30 | 1707 … 2332 |
+| 1 | left_hip_roll | 21 | N | foot swings to the robot's left | -22 … +22 | 1798 … 2298 |
+| 2 | left_hip_pitch | 22 | D | thigh swings back | -90 … +90 | 1024 … 3072 |
+| 3 | left_knee | 23 | A | shin swings forward | -90 … +90 | 1024 … 3072 |
+| 4 | left_ankle | 24 | E | toes go down | -90 … +90 | 1024 … 3072 |
+| 5 | neck_pitch | 30 | C | neck leans back | -90 … +60 | 1365 … 3072 |
+| 6 | head_pitch | 31 | M | beak goes down | -90 … +90 | 1024 … 3072 |
+| 7 | head_yaw | 32 | B | beak turns to the robot's left | -170 … +170 | 114 … 3982 |
+| 8 | head_roll | 33 | K | top of the head tips to the robot's left | -25 … +25 | 1764 … 2332 |
+| 9 | mouth | 34 | O | beak opens | -5 … +30 | 1707 … 2105 |
+| 10 | right_hip_yaw | 10 | H | toes turn to the robot's right | -30 … +25 | 1764 … 2389 |
+| 11 | right_hip_roll | 11 | L | foot swings to the robot's left | -22 … +22 | 1798 … 2298 |
+| 12 | right_hip_pitch | 12 | J | thigh swings forward | -90 … +90 | 1024 … 3072 |
+| 13 | right_knee | 13 | I | shin swings back | -90 … +90 | 1024 … 3072 |
+| 14 | right_ankle | 14 | F | toes go up | -90 … +90 | 1024 … 3072 |
