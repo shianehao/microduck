@@ -104,10 +104,10 @@ impl DetectorKind {
 /// Every detector this build knows. The first is the one an unnamed `detector.*` call means.
 ///
 /// **Only the duck is seeded at install** (`scripts/seed-detector.sh`, pinned by
-/// `[workspace.metadata.detector]`): the postinstall hook runs under a timeout the policies
-/// already spend most of, and a second download there would be paid on every update by every
-/// robot for a detector most never switch on. The others are fetched from their repo by
-/// `robotctl detector update <name>` the first time somebody wants one.
+/// `[workspace.metadata.detector]`), as a floor for a board that has never been online: the
+/// postinstall hook runs under a timeout the policies already spend most of. Every row is then
+/// kept on its repo's newest version by `updaterd` at each start (`Engine::refresh_detectors`),
+/// which is how the others arrive at all.
 pub const DETECTORS: &[DetectorKind] = &[
     DetectorKind {
         name: "duck",
@@ -1141,6 +1141,11 @@ pub struct ChoraleParams {
     /// Whether this robot may sing with others at all. `false` — and it is derived rather than
     /// written out, so that the default cannot be changed by editing one word.
     pub accept: bool,
+    /// Where downloaded pieces are read from (`robotctl chorale download`). Absent is the board's
+    /// `/var/lib/robot/chorale`; it must match `chorale_library` in `updater.toml`, which writes
+    /// it. Set only by the simulator, whose ducks cannot write there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<std::path::PathBuf>,
 }
 
 /// `[idle]` — the robot looking around while nothing is happening (`robotd/src/idle_head.rs`).
@@ -1926,6 +1931,11 @@ pub struct PickupParams {
     /// fixed pose, from tipping before the policy has it back — at the price of more false
     /// resumes in the hand.
     pub resume_threshold: f32,
+    /// Watch in roller mode too. **On, and a trial:** the classifier was trained on the walking
+    /// policy only and has never seen wheels; if it pauses a robot rolling normally, this is the
+    /// switch. Paused on wheels, the robot holds its
+    /// roller stance (home) rather than the walking one.
+    pub roller: bool,
 }
 
 impl Default for PickupParams {
@@ -1935,6 +1945,7 @@ impl Default for PickupParams {
             model: None,
             pause_threshold: 0.8,
             resume_threshold: 0.35,
+            roller: true,
         }
     }
 }
@@ -2034,7 +2045,7 @@ impl Default for MapParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            path: PathBuf::from("/var/lib/mapd/map.json"),
+            path: PathBuf::from("/var/lib/robot/mapd/map.json"),
             autosave_s: 60,
             state_hz: 25,
             tof_latency_ms: 60.0,
@@ -2386,8 +2397,17 @@ pub struct PolicyParams {
     /// normal update ships them; point one elsewhere to try a build without cutting a
     /// release. The literal `"none"` disables a slot outright — the prototype's convention.
     pub walk: Option<PathBuf>,
-    /// Standing policy. Without one the walking policy runs at every velocity.
+    /// Standing policy. Without one the walking policy runs at every velocity. In roller mode
+    /// this slot is the get-up network instead: see `roller_getup`.
     pub stand: Option<PathBuf>,
+    /// Roller mode gets up after a fall with the walking gait. The roller network was never
+    /// trained to stand up, and the velstand gait stands a robot on wheels up as it does one on
+    /// feet, so in roller mode `stand` defaults to `roller_stand_up.onnx` — a frozen copy of
+    /// `velstand.onnx` from set v11, so a velstand retrain does not change how a roller gets
+    /// up — and is run only to get up —
+    /// never selected by command magnitude, never by body pose. Off, a fallen roller parks at
+    /// the home pose until somebody stands it on its feet.
+    pub roller_getup: bool,
     /// Commanded sit↔stand (posture flag in the twist `vx` slot). Sit toggle and the shutdown
     /// sit both need it.
     pub sitstand: Option<PathBuf>,
@@ -2412,12 +2432,12 @@ pub struct PolicyParams {
     /// `gain` and `action_scale` presets in [`Self::resolved_with`].
     #[serde(skip)]
     pub bus_servos: Option<ServoFamily>,
-    /// Skills `robotd` will not offer on this bus, as `(name, reason)`: their manifest names the
-    /// other servo family. Set by `robotd` once the family is known, never read from the file,
-    /// and dropped from [`Self::resolved_skills`] — nothing is deleted from disk or from
+    /// Skills `robotd` will not offer on this bus, by name: their manifest names the other servo
+    /// family. Set by `robotd` once the family is known (it keeps the reasons), never read from the
+    /// file, and dropped from [`Self::resolved_skills`] — nothing is deleted from disk or from
     /// `[[policy.skill]]`, so the entry comes back on a bus it fits.
     #[serde(skip)]
-    pub refused_skills: Vec<(String, String)>,
+    pub refused_skills: Vec<String>,
     /// First-order low-pass on the head joint targets, `1.0` = pass-through. Default 0.5
     /// in both modes — the value the alpha policies are *trained* with, so it must match
     /// or transfer degrades. (The roller preset used to ship it off; the prototype rebased
@@ -2514,8 +2534,36 @@ pub struct SkillDef {
     ///
     /// Head and body stay zeroed either way. Every one-shot published so far declares them
     /// unused, and a skill that wanted them live would be a different shape than this.
+    ///
+    /// **The default, not the only value**: `robot.do` may carry a `command` that replaces this
+    /// for one run, which is how a policy reading its twist as a place is aimed. A pad button
+    /// never does, so this is always what a press runs on.
     #[serde(default)]
     pub command: [f64; 3],
+
+    /// The least a `robot.do` `command` may be on each axis, with `command_max` the most. Both
+    /// or neither.
+    ///
+    /// **Absent — every skill before these existed — is a skill that takes no `robot.do`
+    /// command at all.** A kick or the roulade was trained on one constant, and a twist it never
+    /// saw is not something to find out about on the robot; a skill says what it can be asked by
+    /// saying its range, and until it does it runs on `command` above and nothing else.
+    ///
+    /// **A request outside the range is refused, not clamped.** The twist of a policy that reads
+    /// it as a place is where the thing is, and a detector that is 40 cm off should not produce
+    /// a grasp at the edge of what the policy can reach; the object grasp falls over on a place
+    /// a metre ahead. An axis the policy never saw anything on but one value — its third — has
+    /// that value as both bounds.
+    ///
+    /// Only what a request gives is checked. `command` above is this file's own choice and runs
+    /// as written, though one outside its own range is named in the journal at startup. See
+    /// [`Self::command_range`] for what a malformed pair does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_min: Option<[f64; 3]>,
+
+    /// See `command_min`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_max: Option<[f64; 3]>,
 
     /// The twist fed for `unwind_s` after the window, before handing back.
     ///
@@ -2650,7 +2698,131 @@ pub struct SkillOverrides {
     pub gain_ratio: Option<f64>,
 }
 
+/// The range a skill's trigger-time command must lie in, inclusive on every axis — a
+/// [`SkillDef`]'s `command_min` and `command_max`, checked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommandRange {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl CommandRange {
+    /// The names a refusal gives the three slots: what they are in the twist, since what they
+    /// mean is the policy's own business.
+    pub const AXES: [&'static str; 3] = ["x", "y", "z"];
+
+    /// A range from its two ends, or why they are not one: finite, and `min <= max` on every
+    /// axis.
+    pub fn new(min: [f64; 3], max: [f64; 3]) -> Result<Self, String> {
+        for axis in 0..3 {
+            let (lo, hi) = (min[axis], max[axis]);
+            if !(lo.is_finite() && hi.is_finite()) {
+                return Err(format!(
+                    "the command range is not finite on {}: {lo} to {hi}",
+                    Self::AXES[axis]
+                ));
+            }
+            if lo > hi {
+                return Err(format!(
+                    "the command range is empty on {}: min {lo} is above max {hi}",
+                    Self::AXES[axis]
+                ));
+            }
+        }
+        Ok(Self { min, max })
+    }
+
+    /// Why `command` is outside the range, naming the first axis that is, its value and what it
+    /// may be — or `None` when it is inside. The bounds themselves are inside.
+    pub fn refusal(&self, command: [f64; 3]) -> Option<String> {
+        (0..3).find_map(|axis| {
+            let (value, lo, hi) = (command[axis], self.min[axis], self.max[axis]);
+            // Written so that a NaN is outside, whatever the caller checked first.
+            (!(value >= lo && value <= hi)).then(|| {
+                if lo == hi {
+                    format!(
+                        "command {} is {value}, and must be exactly {lo}",
+                        Self::AXES[axis]
+                    )
+                } else {
+                    format!(
+                        "command {} is {value}, outside the allowed {lo} to {hi}",
+                        Self::AXES[axis]
+                    )
+                }
+            })
+        })
+    }
+}
+
+/// [`SkillDef::command_refusal`] for a range already read from the definition — what a caller
+/// holding only [`SkillDef::command_range`]'s answer asks.
+///
+/// Refused when the numbers are not finite, when the skill gives no range (it then takes no
+/// command), when its range is malformed, and when the command is outside it.
+pub fn command_refusal(
+    range: &Result<Option<CommandRange>, String>,
+    command: [f64; 3],
+) -> Option<String> {
+    if !command.iter().all(|v| v.is_finite()) {
+        return Some(format!("command {command:?} is not three finite numbers"));
+    }
+    match range {
+        Ok(Some(range)) => range.refusal(command),
+        Ok(None) => Some(
+            "it declares no command range, so it takes no command: give it one with \
+             `robotctl policy add ... --command-min X,Y,Z --command-max X,Y,Z`"
+                .to_owned(),
+        ),
+        Err(reason) => Some(format!(
+            "it takes no command until its config entry is fixed: {reason}"
+        )),
+    }
+}
+
 impl SkillDef {
+    /// The range a `robot.do` `command` must lie in: `Ok(None)` when the entry gives none.
+    ///
+    /// `Ok(None)` is not "anything goes": a skill with no range takes no command, see
+    /// [`Self::command_refusal`].
+    ///
+    /// `Err` is an entry that gives half a range or an impossible one, with why. **That is not a
+    /// reason to refuse the file** — a `robotd` that will not start over a skill nobody pressed
+    /// is the worse failure — so it fails closed where it matters instead: the caller refuses
+    /// every trigger-time command for this skill until the entry is fixed, and the skill still
+    /// runs on its stored constant.
+    pub fn command_range(&self) -> Result<Option<CommandRange>, String> {
+        match (self.command_min, self.command_max) {
+            (None, None) => Ok(None),
+            (Some(min), Some(max)) => CommandRange::new(min, max).map(Some),
+            (Some(_), None) => Err("it has a command_min and no command_max".to_owned()),
+            (None, Some(_)) => Err("it has a command_max and no command_min".to_owned()),
+        }
+    }
+
+    /// Why a `robot.do` `command` cannot be this skill's twist for a run, or `None` when it can.
+    ///
+    /// **The one rule, asked twice**: by `robot.do` at the door, so the caller hears why, and by
+    /// the control loop when the skill actually starts, against the definition the controller
+    /// then holds — which is the one that counts, since a reload can land between the two.
+    pub fn command_refusal(&self, command: [f64; 3]) -> Option<String> {
+        command_refusal(&self.command_range(), command)
+    }
+
+    /// What is wrong with this entry's command range, for the journal at startup: a malformed
+    /// pair, or a stored `command` that its own range would refuse from a client.
+    pub fn command_range_problem(&self) -> Option<String> {
+        match self.command_range() {
+            Err(reason) => Some(format!(
+                "{reason}; robot.do will refuse a command for it until that is fixed"
+            )),
+            Ok(Some(range)) => range
+                .refusal(self.command)
+                .map(|reason| format!("its stored {reason}; it runs on it all the same")),
+            Ok(None) => None,
+        }
+    }
+
     /// The file this skill runs, resolved the way every other policy path resolves.
     pub fn resolved_path(&self) -> Option<PathBuf> {
         match &self.path {
@@ -2958,9 +3130,41 @@ fn builtin_skills(manifest: Option<&SetManifest>) -> Vec<SkillDef> {
     fallback_skills()
 }
 
-/// The three skills every robot has had since the prototype, for a board whose set says nothing
-/// about itself — and the timing a skill slot borrows when it names one the set left out.
+/// Is `path` one of the files the installed set itself supplies?
+///
+/// Asked of a configured skill before its file is judged. Retuning a built-in writes an entry that
+/// names the release's own `.onnx` — or no path at all, which resolves to one — and that file not
+/// loading is a broken bundle, not a board whose config points at something gone.
+///
+/// By what the set declares rather than by being under [`POLICY_DIR`]: an entry naming a file there
+/// that no set ships any more is a stale config line like any other.
+pub fn is_release_policy(path: &std::path::Path, manifest: Option<&SetManifest>) -> bool {
+    let listed = manifest.is_some_and(|m| {
+        m.policies
+            .iter()
+            .any(|p| PathBuf::from(POLICY_DIR).join(&p.file) == path)
+    });
+    listed
+        || builtin_skills(manifest)
+            .iter()
+            .any(|s| s.resolved_path().as_deref() == Some(path))
+}
+
+/// The skills the pinned set ships, for a board whose set says nothing about itself: the two kicks.
+///
+/// The roulade was the third until set v12 dropped it from the official set; a default naming a
+/// file the set no longer carries would leave every board without a manifest unhealthy.
 fn fallback_skills() -> Vec<SkillDef> {
+    known_skills()
+        .into_iter()
+        .filter(|s| s.name != "roulade")
+        .collect()
+}
+
+/// The three skills every robot has had since the prototype, with their numbers: the timing a
+/// skill slot borrows when it names one the set left out — `robotctl policy load roulade <file>`
+/// still gets a one-second, chaining roll.
+fn known_skills() -> Vec<SkillDef> {
     let kick = |name: &str, file: &str| SkillDef {
         name: name.to_owned(),
         // The kick files are `ball_kick_*.onnx`, which is not `<name>.onnx` — the names are the
@@ -2971,6 +3175,8 @@ fn fallback_skills() -> Vec<SkillDef> {
         chain: false,
         entry_pose: EntryPose::Standing,
         command: [0.0; 3],
+        command_min: None,
+        command_max: None,
         unwind: [0.0; 3],
         unwind_s: 0.0,
         params: SkillOverrides::default(),
@@ -2986,6 +3192,8 @@ fn fallback_skills() -> Vec<SkillDef> {
             chain: true,
             entry_pose: EntryPose::Standing,
             command: [0.0; 3],
+            command_min: None,
+            command_max: None,
             unwind: [0.0; 3],
             unwind_s: 0.0,
             params: SkillOverrides::default(),
@@ -2996,7 +3204,7 @@ fn fallback_skills() -> Vec<SkillDef> {
 }
 
 fn fallback_skill(name: &str) -> Option<SkillDef> {
-    fallback_skills().into_iter().find(|s| s.name == name)
+    known_skills().into_iter().find(|s| s.name == name)
 }
 
 /// One policy slot, named — the seven `[policy]` path keys as a value rather than a field name.
@@ -3092,6 +3300,9 @@ pub struct ResolvedPolicy {
     pub kick_right: Option<PathBuf>,
     pub roulade: Option<PathBuf>,
     pub action_scale: f64,
+    /// The scale the get-up runs at in roller mode: the walking mode's, since it is the walking
+    /// gait getting up as it does walking.
+    pub getup_action_scale: f64,
     pub standing_action_scale: f64,
     pub standing_gain_ratio: f64,
     pub gain: u16,
@@ -3110,9 +3321,6 @@ pub struct ResolvedPolicy {
     pub sitstand_ramp_s: f64,
     /// The one-shot skills, config merged over the built-ins, in priority order.
     pub skills: Vec<SkillDef>,
-    /// Skills left out of `skills` because their manifest names the other servo family, with the
-    /// reason each is refused by when asked for.
-    pub refused_skills: Vec<(String, String)>,
     pub voltage_adapt: bool,
     pub nominal_voltage: f64,
 }
@@ -3206,7 +3414,7 @@ impl PolicyParams {
         // removed without a second mechanism for it.
         resolved.retain(|s| s.resolved_path().is_some());
         // A skill whose manifest names the other servo family is not offered on this bus.
-        resolved.retain(|s| self.refused_skills.iter().all(|(name, _)| *name != s.name));
+        resolved.retain(|s| !self.refused_skills.contains(&s.name));
         resolved
     }
 
@@ -3285,9 +3493,13 @@ impl PolicyParams {
             // unloaded, deliberately: the prototype loads the standing network in roller
             // mode and then skips every standing transition while `roller_mode` is set, so
             // it never runs — not loading it is the same robot without the dead session.
+            //
+            // With `roller_getup`, the standing slot holds the walking gait, for the one thing
+            // it does in roller mode: get the robot up after a fall. Its own file, a frozen copy
+            // of velstand, so a walking retrain does not move the roller's get-up with it.
             Mode::Roller => (
                 "roller.onnx",
-                None,
+                self.roller_getup.then_some("roller_stand_up.onnx"),
                 Some("alpha_sitstand.onnx"),
                 Some("roller_crouch.onnx"),
             ),
@@ -3337,6 +3549,10 @@ impl PolicyParams {
                     Mode::Walk => 0.9,
                     Mode::Roller => 0.8,
                 }),
+            getup_action_scale: self
+                .action_scale
+                .or(self.bus_servos.and_then(ServoFamily::default_action_scale))
+                .unwrap_or(0.9),
             standing_action_scale: self.standing_action_scale,
             standing_gain_ratio: self.standing_gain_ratio,
             gain: self.gain_resolved(),
@@ -3371,7 +3587,6 @@ impl PolicyParams {
             sitstand_rise_s: seat.map_or(DEFAULT_SITSTAND_RISE_S, |t| t.rise_s),
             sitstand_ramp_s: seat.map_or(DEFAULT_SITSTAND_RAMP_S, |t| t.ramp_s),
             skills,
-            refused_skills: self.refused_skills.clone(),
             voltage_adapt: self.voltage_adapt,
             nominal_voltage: self.nominal_voltage,
         }
@@ -3460,6 +3675,7 @@ impl Default for PolicyParams {
             mode: Mode::Walk,
             walk: None,
             stand: None,
+            roller_getup: true,
             sitstand: None,
             ground_pick: None,
             kick_left: None,
@@ -4288,6 +4504,8 @@ const SKILL_KEYS: &[&str] = &[
     "path",
     "duration",
     "command",
+    "command_min",
+    "command_max",
     "unwind",
     "unwind_s",
     "chain",
@@ -4957,6 +5175,26 @@ mod tests {
         );
     }
 
+    /// What counts as the release's own file is what the set declares, not what sits in its
+    /// directory: an entry still naming a file the set stopped shipping is a stale config line.
+    #[test]
+    fn a_release_policy_is_one_the_set_declares() {
+        let in_set = |file: &str| PathBuf::from(POLICY_DIR).join(file);
+        assert!(is_release_policy(&in_set("ball_kick_left.onnx"), None));
+        assert!(is_release_policy(&in_set("ball_kick_right.onnx"), None));
+        // Dropped from the set in v12: a line still naming it is stale config, not the release.
+        assert!(!is_release_policy(&in_set("roulade.onnx"), None));
+        assert!(!is_release_policy(&in_set("retired.onnx"), None));
+        assert!(!is_release_policy(
+            std::path::Path::new("/srv/roulade.onnx"),
+            None
+        ));
+
+        let manifest: SetManifest =
+            serde_json::from_str(r#"{"policies": [{"file": "velstand.onnx"}]}"#).unwrap();
+        assert!(is_release_policy(&in_set("velstand.onnx"), Some(&manifest)));
+    }
+
     /// The pruner's list of skill keys is every field serde knows, and nothing else — or a key a
     /// build *does* understand would be pruned, or one it does not would still be fatal.
     #[test]
@@ -4966,6 +5204,8 @@ mod tests {
             path: Some(PathBuf::from("/x.onnx")),
             duration: 1.0,
             command: [1.0; 3],
+            command_min: Some([0.0; 3]),
+            command_max: Some([2.0; 3]),
             unwind: [1.0; 3],
             unwind_s: 1.0,
             chain: true,
@@ -5031,13 +5271,15 @@ mod tests {
         assert!(!pad.bind("triangle", "x"), "and nothing else is");
     }
 
-    /// **Absence resolves to the three a robot has always had.** A board updating onto this
-    /// writes no config and runs no migration, and still has its kicks and its roulade.
+    /// **Absence resolves to the kicks.** A board updating onto this writes no config and runs
+    /// no migration, and still has them. The roulade left the official set in v12, so it is no
+    /// longer a default: naming a file the set does not ship would leave the board unhealthy.
     #[test]
-    fn no_configured_skills_means_the_built_in_three() {
+    fn no_configured_skills_means_the_built_in_kicks() {
         let resolved = super::PolicyParams::default().resolved();
         let names: Vec<&str> = resolved.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["roulade", "kick_left", "kick_right"]);
+        assert_eq!(names, vec!["kick_left", "kick_right"]);
+        assert_eq!(resolved.roulade, None, "no roulade slot by default");
         assert!(
             resolved.skills.iter().all(|s| s.resolved_path().is_some()),
             "each names a file"
@@ -5069,16 +5311,16 @@ mod tests {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        assert_eq!(names, ["roulade", "kick_left", "kick_right", "polite-bow"]);
+        assert_eq!(names, ["kick_left", "kick_right", "polite-bow"]);
     }
 
     /// Naming a built-in changes it and keeps its place in the priority order — a retuned
-    /// roulade must not become the last thing the cascade considers.
+    /// kick must not become the last thing the cascade considers.
     #[test]
     fn naming_a_built_in_retunes_it_in_place() {
         let params = super::PolicyParams {
             skills: vec![super::SkillDef {
-                name: "roulade".into(),
+                name: "kick_left".into(),
                 path: None,
                 duration: 2.5,
                 chain: false,
@@ -5092,10 +5334,10 @@ mod tests {
         };
 
         let resolved = params.resolved();
-        assert_eq!(resolved.skills[0].name, "roulade", "still first");
+        assert_eq!(resolved.skills[0].name, "kick_left", "still first");
         assert_eq!(resolved.skills[0].duration, 2.5);
         assert_eq!(resolved.skills[0].params.action_scale, Some(0.7));
-        assert_eq!(resolved.skills.len(), 3, "and nothing was added");
+        assert_eq!(resolved.skills.len(), 2, "and nothing was added");
     }
 
     /// The `"none"` sentinel removes a built-in, so taking one away needs no second mechanism —
@@ -5121,19 +5363,23 @@ mod tests {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        assert_eq!(names, ["roulade", "kick_right"]);
+        assert_eq!(names, ["kick_right"]);
     }
 
     /// A skill with no path runs `<name>.onnx` from this robot's own set, so a built-in needs no
     /// path written and a fetched one carries what `policy load` recorded.
     #[test]
     fn a_skill_without_a_path_runs_its_own_name() {
-        let resolved = super::PolicyParams::default().resolved();
-        let roulade = &resolved.skills[0];
+        let bow = super::SkillDef {
+            name: "polite-bow".into(),
+            path: None,
+            ..Default::default()
+        };
         assert_eq!(
-            roulade.resolved_path().unwrap(),
-            std::path::Path::new(super::POLICY_DIR).join("roulade.onnx")
+            bow.resolved_path().unwrap(),
+            std::path::Path::new(super::POLICY_DIR).join("polite-bow.onnx")
         );
+        let resolved = super::PolicyParams::default().resolved();
         // The kicks are the exception the built-ins spell out: their files are named for the
         // training run, not the role.
         let kick = resolved
@@ -5174,6 +5420,15 @@ mod tests {
         };
         assert_eq!(file("roulade"), Some(PathBuf::from("/srv/roll.onnx")));
         assert_eq!(file("kick_left"), Some(PathBuf::from("/srv/left.onnx")));
+        // The set no longer ships a roulade, so a loaded one borrows the prototype's numbers:
+        // one second, chaining while X is held.
+        let roulade = resolved
+            .skills
+            .iter()
+            .find(|s| s.name == "roulade")
+            .unwrap();
+        assert_eq!(roulade.duration, 1.0);
+        assert!(roulade.chain);
         assert!(
             file("kick_right")
                 .unwrap()
@@ -5224,7 +5479,7 @@ mod tests {
         };
         let resolved = params.resolved();
         let names: Vec<&str> = resolved.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["roulade", "kick_left"]);
+        assert_eq!(names, ["kick_left"]);
         assert_eq!(resolved.kick_right, None, "and the report says so");
     }
 
@@ -5256,6 +5511,150 @@ mod tests {
         assert_eq!(flamingo.command, [1.0, 1.0, 0.0]);
         assert_eq!(flamingo.unwind, [0.0, 1.0, 0.0]);
         assert_eq!(flamingo.unwind_s, 3.0);
+    }
+
+    /// **A command range is both ends or neither, and it refuses rather than clamps.** Inside,
+    /// bounds included, is no refusal; outside names the axis, the value and what it may be; an
+    /// axis whose bounds are equal — the object grasp's third — says "exactly".
+    #[test]
+    fn a_command_range_names_the_axis_that_is_outside_it() {
+        let range = CommandRange::new([0.05, -0.05, 0.0], [0.15, 0.05, 0.0]).expect("a range");
+        for inside in [
+            [0.10, 0.0, 0.0],
+            [0.05, -0.05, 0.0],
+            [0.15, 0.05, 0.0],
+            [0.11, -0.02, 0.0],
+        ] {
+            assert_eq!(range.refusal(inside), None, "{inside:?}");
+        }
+        for (outside, says) in [
+            (
+                [1.0, 0.0, 0.0],
+                "command x is 1, outside the allowed 0.05 to 0.15",
+            ),
+            (
+                [0.04, 0.0, 0.0],
+                "command x is 0.04, outside the allowed 0.05 to 0.15",
+            ),
+            (
+                [0.10, 0.5, 0.0],
+                "command y is 0.5, outside the allowed -0.05 to 0.05",
+            ),
+            (
+                [0.10, -0.06, 0.0],
+                "command y is -0.06, outside the allowed -0.05 to 0.05",
+            ),
+            ([0.10, 0.0, 0.2], "command z is 0.2, and must be exactly 0"),
+            ([f64::NAN, 0.0, 0.0], "command x is NaN"),
+        ] {
+            let reason = range.refusal(outside).expect("outside");
+            assert!(reason.contains(says), "{outside:?}: {reason}");
+        }
+
+        assert!(
+            CommandRange::new([0.2, 0.0, 0.0], [0.1, 0.0, 0.0])
+                .unwrap_err()
+                .contains("min 0.2 is above max 0.1")
+        );
+        assert!(CommandRange::new([0.0; 3], [f64::INFINITY, 0.0, 0.0]).is_err());
+    }
+
+    /// **One rule for whether a skill takes a twist, and it fails closed.** No range is no
+    /// command, a malformed range is no command, numbers that are not numbers are no command —
+    /// and inside a declared range is the only yes. A pinned axis takes minus zero and nothing
+    /// else, however near.
+    #[test]
+    fn a_skill_takes_a_command_only_inside_a_range_it_declares() {
+        let skill = |min: Option<[f64; 3]>, max: Option<[f64; 3]>| SkillDef {
+            name: "object-grasp".into(),
+            duration: 3.0,
+            command: [0.10, 0.0, 0.0],
+            command_min: min,
+            command_max: max,
+            ..Default::default()
+        };
+        let ranged = skill(Some([0.05, -0.05, 0.0]), Some([0.15, 0.05, 0.0]));
+        assert_eq!(ranged.command_refusal([0.11, -0.02, 0.0]), None);
+        assert_eq!(ranged.command_refusal([0.11, -0.02, -0.0]), None);
+        assert!(
+            ranged
+                .command_refusal([0.11, -0.02, 1e-9])
+                .unwrap()
+                .contains("exactly 0")
+        );
+        assert!(
+            ranged
+                .command_refusal([0.11, -0.02, -1e-9])
+                .unwrap()
+                .contains("exactly 0")
+        );
+        assert!(
+            ranged
+                .command_refusal([1.0, 0.0, 0.0])
+                .unwrap()
+                .contains("command x")
+        );
+        assert!(
+            ranged
+                .command_refusal([f64::NAN, 0.0, 0.0])
+                .unwrap()
+                .contains("finite")
+        );
+        assert!(
+            ranged
+                .command_refusal([0.1, f64::NEG_INFINITY, 0.0])
+                .unwrap()
+                .contains("finite")
+        );
+
+        // No range: not even the skill's own stored twist, and never the all-zero one.
+        let plain = skill(None, None);
+        for command in [[0.10, 0.0, 0.0], [0.0; 3], [1.0, 0.5, 0.3]] {
+            let reason = plain.command_refusal(command).expect("refused");
+            assert!(reason.contains("declares no command range"), "{reason}");
+        }
+        let half = skill(Some([0.05, -0.05, 0.0]), None);
+        assert!(
+            half.command_refusal([0.10, 0.0, 0.0])
+                .unwrap()
+                .contains("until its config entry is fixed")
+        );
+    }
+
+    /// The range is read from a `[[policy.skill]]` entry, absent is none, and half of one is a
+    /// skill that loads — the file is never refused over it — but says what is wrong with it.
+    #[test]
+    fn a_skill_entry_carries_its_command_range() {
+        let parse = |extra: &str| -> SkillDef {
+            toml::from_str(&format!(
+                "name = \"object-grasp\"\nduration = 3.0\ncommand = [0.10, 0.0, 0.0]\n{extra}"
+            ))
+            .expect("a skill entry")
+        };
+        let plain = parse("");
+        assert_eq!(plain.command_range(), Ok(None));
+        assert_eq!(plain.command_range_problem(), None);
+        assert!(!toml::to_string(&plain).unwrap().contains("command_m"));
+
+        let ranged = parse("command_min = [0.05, -0.05, 0.0]\ncommand_max = [0.15, 0.05, 0.0]\n");
+        assert_eq!(
+            ranged.command_range(),
+            Ok(Some(CommandRange {
+                min: [0.05, -0.05, 0.0],
+                max: [0.15, 0.05, 0.0],
+            }))
+        );
+        assert_eq!(ranged.command_range_problem(), None);
+
+        let half = parse("command_min = [0.05, -0.05, 0.0]\n");
+        assert!(half.command_range().unwrap_err().contains("no command_max"));
+        assert!(half.command_range_problem().unwrap().contains("refuse"));
+
+        // A stored constant its own range would refuse still runs, and is named.
+        let outside = parse("command_min = [0.2, 0.0, 0.0]\ncommand_max = [0.3, 0.0, 0.0]\n");
+        assert!(outside.command_range().unwrap().is_some());
+        let problem = outside.command_range_problem().unwrap();
+        assert!(problem.contains("stored command x is 0.1"), "{problem}");
     }
 
     /// And the common case declares none of it. A zero command with no unwind is what every
@@ -6181,6 +6580,27 @@ mod tests {
         assert_eq!(with(Some(Xl330), Some(120), Some(0.7)), (120, 0.7));
     }
 
+    /// The roller's get-up runs the walking gait at the walking scale, and on an HD-1910 bus that
+    /// is the family's preset rather than the XL330's 0.9.
+    #[test]
+    fn the_roller_getup_scale_follows_the_servo_family() {
+        use super::ServoFamily::{Hd1910, Xl330};
+        let scale = |family, scale| {
+            super::PolicyParams {
+                mode: super::Mode::Roller,
+                bus_servos: family,
+                action_scale: scale,
+                ..Default::default()
+            }
+            .resolved()
+            .getup_action_scale
+        };
+        assert_eq!(scale(None, None), 0.9);
+        assert_eq!(scale(Some(Xl330), None), 0.9);
+        assert_eq!(scale(Some(Hd1910), None), 0.83);
+        assert_eq!(scale(Some(Hd1910), Some(0.7)), 0.7);
+    }
+
     /// `bus.coproc` selects the co-processor backend, so a mistyped one must fail at load with its
     /// key named rather than as a serial error every tick: a relative path (it would resolve
     /// against the unit's working directory) and a zero baud are refused; empty is no
@@ -6444,7 +6864,8 @@ mod tests {
         assert_eq!(p.ground_pick_period, 4.0);
         assert_eq!(p.ground_pick_action_scale, 1.0);
         assert_eq!(p.ground_pick_gain_ratio, 1.0);
-        // The three one-shots and their numbers, which used to be four flat keys here.
+        // The one-shots and their numbers, which used to be four flat keys here. The roulade
+        // left the set in v12 and is no default any more (`no_configured_skills_means_the_built_in_kicks`).
         let skill = |name: &str| {
             p.skills
                 .iter()
@@ -6453,13 +6874,8 @@ mod tests {
         };
         assert_eq!(skill("kick_left").duration, 0.5);
         assert_eq!(skill("kick_right").duration, 0.5);
-        assert_eq!(
-            skill("roulade").duration,
-            1.0,
-            "one roll, the measured time"
-        );
-        assert!(skill("roulade").chain, "holding the button chains rolls");
         assert!(!skill("kick_left").chain);
+        assert!(p.skills.iter().all(|s| s.name != "roulade"));
         assert!(p.voltage_adapt, "on by default since 2026-09-14");
         assert_eq!(p.nominal_voltage, 7.4);
         assert!(
@@ -6484,7 +6900,7 @@ mod tests {
         );
         assert_eq!(name(&p.kick_left).as_deref(), Some("ball_kick_left.onnx"));
         assert_eq!(name(&p.kick_right).as_deref(), Some("ball_kick_right.onnx"));
-        assert_eq!(name(&p.roulade).as_deref(), Some("roulade.onnx"));
+        assert_eq!(p.roulade, None, "not in the set from v12");
     }
 
     /// Command smoothing matches the prototype's `--cmd-alpha` / `--head-alpha`.
@@ -6495,12 +6911,24 @@ mod tests {
         assert_eq!(c.head_alpha, 0.2);
     }
 
+    /// `roller_getup = false` leaves the standing slot empty: a fallen roller parks.
+    #[test]
+    fn roller_getup_off_loads_no_standing_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "[policy]\nmode = \"roller\"\nroller_getup = false\n",
+        );
+        let p = Params::load(&path, true).unwrap().policy.resolved();
+        assert_eq!(p.stand, None);
+    }
+
     /// One line — `mode = "roller"` — must reproduce the prototype's whole roller preset,
     /// which its installer rebased on the alpha defaults: the roller policy and its tuning
     /// (kp 200, scale 0.8, the crouch on the ground-pick trigger at 3 s / 0.8), and
     /// everything else exactly as walking mode has it — sit/stand, kicks, roulade, the
-    /// trained low-pass. Only the standing network stays out (the prototype loads it and
-    /// then skips every standing transition in roller mode, so it never runs).
+    /// trained low-pass. The standing slot holds the walking gait, for getting up after a fall
+    /// (`roller_getup`), at the walking mode's scale.
     #[test]
     fn roller_mode_resolves_to_the_prototype_roller_preset() {
         let dir = tempfile::tempdir().unwrap();
@@ -6510,9 +6938,11 @@ mod tests {
         assert_eq!(p.mode, Mode::Roller);
         assert_eq!(p.walk, PathBuf::from(POLICY_DIR).join("roller.onnx"));
         assert_eq!(
-            p.stand, None,
-            "the prototype never runs standing in roller mode"
+            p.stand,
+            Some(PathBuf::from(POLICY_DIR).join("roller_stand_up.onnx")),
+            "the roller gets up with the walking gait, its own frozen copy"
         );
+        assert_eq!(p.getup_action_scale, 0.9);
         assert!(
             p.sitstand
                 .as_ref()
@@ -6532,7 +6962,7 @@ mod tests {
                 .unwrap()
                 .ends_with("ball_kick_right.onnx")
         );
-        assert!(p.roulade.as_ref().unwrap().ends_with("roulade.onnx"));
+        assert_eq!(p.roulade, None, "not in the set from v12");
         assert!(
             p.ground_pick
                 .as_ref()

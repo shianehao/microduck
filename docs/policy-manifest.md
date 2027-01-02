@@ -47,6 +47,26 @@ Only a constant-command `episodic` policy can be a generic one-shot. A `phase` o
 policy is refused by `policy add` and belongs in the slot the daemon drives (`policy load
 ground_pick …`, `policy load sitstand …`). The daemon guards this on the encoding, not the name.
 
+**The constant is the default, not the only value.** `policy add --command X,Y,Z` stores the
+twist a skill runs on; `robot.do` may carry a `command` of its own — `robotctl robot do <name>
+--command X,Y,Z` — which replaces it for that one run. That is how a policy that reads its twist
+as *where* is aimed: an object grasp fed `[x, y, 0]`, the object's place on the floor in metres
+from the trunk, x ahead and y left. The twist is still constant for the whole window, written
+once when the move starts, so nothing about the manifest changes; `idle`, on the way back, is
+never replaced. A `phase` or `posture_flag` slot refuses a `command`, since its slots are already
+spoken for.
+
+**A skill takes a `command` only inside a range it was given.** `policy add --command-min X,Y,Z
+--command-max X,Y,Z` stores, per axis, the least and the most a `robot.do` `command` may be, as
+`command_min` and `command_max` in the skill's `[[policy.skill]]` entry. A request outside it on
+any axis is refused, naming the axis, the value and the range — refused, not clamped, because an
+aim that is 40 cm off is not an aim at the edge of the policy's reach. **Without a range the
+skill takes no `command` at all**, only its stored constant: every one-shot published before
+this was trained on one twist. So say the trained range in `command.twist` and the README — it
+is what whoever adds the skill types, and without it the skill cannot be aimed. For the object grasp that is x 0.05 to 0.15 m, y −0.05 to 0.05 m and a
+third value of exactly 0 — trained on x 0.07 to 0.13 and y ±0.03, with the few centimetres beyond
+that it tolerates. The manifest carries no range of its own; this is the robot's config.
+
 ## Fields
 
 Everything is optional except `file` inside a set. Absent fields are not evidence: a robot refuses
@@ -76,6 +96,7 @@ a policy only on a claim that is present and wrong.
 | `command.idle` | [3] | skills | the twist that means "stop doing the thing" |
 | `command.period_s`, `command.end_phase` | float | ground pick | the phase cycle |
 | `command.sit`, `command.stand`, `command.slot` | | display | the flag's values and where it rides |
+| `mouth` | str | fetch | who writes the mouth servo: `robot` (default) or `policy`; refused if `policy` on a 14-action network, or anything else |
 | `command.twist`, `command.head`, `command.body`, `command.mouth` | prose | display | what each block means to a person; `mouth` only in the mouth family |
 | `training` | object | display | `task_id`, `repo`, `commit`, `branch`, `dirty`, `run`, `checkpoint`, `exported` |
 | `eval` | object | display | free-form: what was checked, in what sim, how it did |
@@ -92,16 +113,19 @@ HD-1910-C001). `robotd` knows its bus's family: the Dynamixel bus is `xl330`; a 
 - **Present, in the vocabulary, and different** from the bus: refused, naming both ("its manifest
   says robot.servos is hd1910, and this robot's bus has xl330 servos"). At **fetch**
   (`robotctl policy add` and `load`, in `updaterd`, beside `robot.model`) and at **load**
-  (`robot.loadPolicy`, in `robotd`, from the `manifest.json` beside the file: the set's, or the
+  (`robot.loadPolicy` and `robot.setSkill`, in `robotd`, from the `manifest.json` beside the file: the set's, or the
   one a fetch keeps next to what it downloaded).
 - **At startup, once the bus family is known**, `robotd` holds what the config and the installed set
-  name to the same rule (and again on every `[policy]` reload). A slot override that fails falls
+  name to the same rule (and again on every reload, load and reset). A slot override that fails falls
   back to the robot's own policy, the reason is in `robot.policies` and `robot.health` shows
   degraded, and an ERROR names both families. A slot whose own (installed set) policy fails keeps
   running, with the ERROR: there is nothing else to run. A **skill** that fails, whether from
-  `robotctl policy add`, a `[[policy.skill]]` entry or the installed set, is not offered and
-  `robot.do` refuses it with the same message. Nothing is deleted from disk or config, so it
-  returns on a bus it fits.
+  `robotctl policy add`, a `[[policy.skill]]` entry or the installed set, is not offered:
+  `robot.do` and `pad.bind` refuse it with the same message, and `robot.skills` carries it as the
+  entry's `error`, as for a skill that would not load
+  ([`policy-channel-design.md`](design/policy-channel-design.md) §5). A configured entry also shows
+  as degraded; the installed set's own does not, since no config line is at fault. Nothing is
+  deleted from disk or config, so it returns on a bus it fits.
 - **Absent**: accepted. A policy that says nothing is not evidence, so every XL330 policy whose
   manifest omits it behaves as before. Words outside the vocabulary are a note for a person and
   read as absent.
@@ -110,7 +134,10 @@ HD-1910-C001). `robotd` knows its bus's family: the Dynamixel bus is `xl330`; a 
 **Two families, told apart by shape.** `61`/`14` is every policy published before 2026-12: the
 mouth is not in it, and the robot drives the mouth itself. `65`/`15` is the mouth family: the
 mouth is a policy joint and its target is the last observation slot — closed (−5°) when nobody
-asks, and live in every slot, skills and the ground pick included. `robotd` reads the family off
+asks, and live in every slot, skills and the ground pick included. **The robot still drives the
+mouth servo unless the policy declares otherwise**: `mouth: "policy"` here, and `mouth = "policy"`
+in the ONNX metadata, which is the one `robotd` acts on. Without it the network observes the mouth
+and its mouth output is discarded ([`robotd-design.md`](design/robotd-design.md) §2.2). `robotd` reads the family off
 the network's own input and output widths, so the manifest's pair is a claim it checks, not a
 switch it reads; a mixed pair (`65`/`14`, `61`/`15`) is refused at fetch and at load. The layouts
 are [`robotd-design.md`](design/robotd-design.md) §2.2's.

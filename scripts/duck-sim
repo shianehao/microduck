@@ -257,12 +257,15 @@ sitstand = "$POLICIES/alpha_sitstand.onnx"
 ground_pick = "$POLICIES/alpha_ground_pick.onnx"
 kick_left = "$POLICIES/ball_kick_left.onnx"
 kick_right = "$POLICIES/ball_kick_right.onnx"
-roulade = "$POLICIES/roulade.onnx"
+roulade = "none"
 
 # Singing is opt-in, and a room full of ducks that will not sing together is a poor demonstration
 # of a room full of ducks. On a real robot this is a decision someone makes; here it is the point.
 [chorale]
 accept = true
+# Where downloaded pieces are read from. The board's /var/lib/robot/chorale is unwritable here; one
+# directory for every twin, matching \`chorale_library\` in each updater config below.
+library = "$STATE/chorale"
 
 [audio]
 bank = "$STATE/sounds/DUCK"
@@ -375,6 +378,10 @@ robot_socket = "$STATE/$name.sock"
 # the board's and is unwritable here — every fetch against a twin refused with \`Permission denied
 # (os error 13)\` naming a path no simulator should have been given.
 policy_library = "$STATE/$name/policies"
+
+# Where \`chorale.download\` stores pieces — shared by every twin, and read by robotd through
+# \`[chorale] library\` above.
+chorale_library = "$STATE/chorale"
 
 # Nothing in a simulator applies a release behind your back. The default is "mandatory", which is
 # right for a fleet and wrong for a laptop somebody is working on.

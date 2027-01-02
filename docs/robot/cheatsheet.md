@@ -254,7 +254,7 @@ journalctl -u mediad -b | grep streaming
 ### Policies and skills
 
 A **slot** is what the robot runs by default — the walking gait, the standing network. A
-**skill** is what it runs when asked: a kick, the roulade, a bow. Both are files on the Hub, both
+**skill** is what it runs when asked: a kick, a bow. Both are files on the Hub, both
 change without a daemon release, and nothing below needs a restart.
 
 What this robot is running right now:
@@ -268,7 +268,6 @@ Two tables: the seven slots, then the skills — what runs by default, and what 
 ```text
    SKILL        RUNS FOR  POLICY
    kick_left       0.5 s  ball_kick_left.onnx
-   roulade           1 s  roulade.onnx
  * polite-bow        4 s  fffiloni/microduck-polite-bow-b1d864/main/policy.onnx
    ground_pick         —  driven by the robot itself
    sit_toggle          —  driven by the robot itself
@@ -314,9 +313,12 @@ sudo robotctl detector update [duck|person]
 ```
 
 Same shape as the policy pair — `--version <tag>` names one, and `check` changes nothing; no name
-is the duck. **The duck's is installed with the daemon; the person detector is not** — run
-`sudo robotctl detector update person` once, before following people. `update` restarts `mediad`,
-which drops the console's video for a moment. Whether a detector then runs all the time, for the
+is the duck. **You rarely need `update`: `updaterd` moves every detector to the newest version on
+the Hub a minute after it starts** — after each install of a release and each boot — and fetches the
+person detector the first time. It then restarts `mediad`, waiting until nobody is watching the
+camera. A detector from another repo, or a model loaded by hand, is left alone; a version chosen
+with `--version` is moved up at the next start. On the read-only shipping OS detectors come with
+the OS instead. `update` restarts `mediad` at once, which drops the console's video for a moment. Whether a detector then runs all the time, for the
 console's boxes, is `[duck_detector] enabled` / `[person_detector] enabled` in `robotctl configure`;
 [following](#follow-a-duck-or-a-person) runs the ones it needs whatever those say.
 `robotctl duck-detector` still works, as the old name of `robotctl detector`.
@@ -390,6 +392,52 @@ sudo robotctl policy add flamingo RemiFabre/microduck-flamingo-cycle --hold 5 --
 an all-zero command and being selected *is* the trigger. A policy that reads its twist as
 something else — flamingo's is `[flag, side, 0]` — needs it spelled out, and its README says
 what the slots mean.
+
+The same flag on `robot do` gives the twist for that one run instead, leaving the stored one
+alone. It is for a policy whose twist says *where* — the object grasp reads `[x, y, 0]`, the
+object's place on the floor in metres from the trunk, x ahead and y left.
+
+A twist the policy was never trained on can put the robot on the floor — the object grasp falls
+over reaching for something a metre away — so a skill takes one only inside a range it was given
+when it was added:
+
+```
+sudo robotctl policy add object-grasp apirrone/microduck-object-grasp --command 0.10,0,0 --command-min 0.05,-0.05,0 --command-max 0.15,0.05,0
+```
+
+```
+robotctl robot do object-grasp --command 0.11,-0.02,0
+```
+
+Without `--command` the skill runs on what `policy add --command` stored, as a pad button always
+does. `ground_pick`, `sit_toggle` and the emotions take no `--command` and say so. It needs a
+robot on this release or later; an older one refuses the request naming `command`.
+
+`--command-min` and `--command-max` go together, lowest and highest per slot; the same number in
+both pins a slot, as the third is here. A `robot do --command` outside the range is refused,
+saying which slot and what it may be — never moved to the nearest allowed value, because a
+position that far off is wrong, not nearly right:
+
+```
+$ robotctl robot do object-grasp --command 1.0,0,0
+error: object-grasp: command x is 1, outside the allowed 0.05 to 0.15
+```
+
+**A skill added without a range takes no `--command` at all** — the kicks were
+trained on one constant, and are refused any other:
+
+```
+$ robotctl robot do kick_left --command 0.1,0,0
+error: kick_left: it declares no command range, so it takes no command: give it one with `robotctl policy add ... --command-min X,Y,Z --command-max X,Y,Z`
+```
+
+Adding a skill again — to point it at a newer file, say — keeps the range it already has, and
+says so; the new `--command` has to be inside it. `--command-min` and `--command-max` replace
+it, and `--no-command-range` takes it off.
+
+A request the robot accepted either runs on the twist it gave or does not run. If the skill's
+range changed before the move started, or the skill is a chaining one already running on another
+twist, the start is dropped and `journalctl -u robotd` says `aimed skill refused` with why.
 
 `sudo robotctl policy remove <name>` takes one out. A skill this robot's release ships comes back
 when you do, since removing the entry only removes the override.
@@ -489,6 +537,13 @@ A keyframe with `"skill": "sit"` sits the robot down (devastated); it stays seat
 toggle stands it up. The directory is read once at startup, so new files need the restart;
 `[emotions] dir` moves it, and in the simulator it is the checkout's `robotd/emotions/`.
 
+Each duck sings them in its own voice. The shipped sounds were made in one duck's voice, and their
+files say so (`"voice_seed": 4145077059` in the json); at startup robotd sings every such sound
+again in this duck's voice (`/run/robotd/emotion-voice/`), same timing and melody, its own pitch
+and timbre. A file of yours without `voice_seed` plays exactly as it is; with one, it is re-voiced
+the same way. To hear one in another voice on a laptop:
+`sounds revoice sad.wav out.wav --from 4145077059 --seed 21`.
+
 #### Putting it all back
 
 ```
@@ -523,7 +578,8 @@ points elsewhere.
   back to this robot's own policy, `robotctl health` reports *degraded* and names the file, and
   `policy reset <slot>` clears it. An official policy that will not load is still **unhealthy** —
   that is a broken release, and the update reports it stuck (or rolls it back, with
-  `auto_rollback` on).
+  `auto_rollback` on). A skill you added works the same way: it costs that skill, `policy list`
+  says why, and `policy remove <skill>` clears it.
 
 `none` switches a slot off — every slot except `walk`, which is what the others fall back to and
 cannot be empty. Some policies need that: one that does its own standing wants the standing
@@ -609,7 +665,8 @@ A robot picked up mid-walk notices: about 0.2 s after it is lifted the legs sett
 stance and stay there, however you hold it — by the body or the head, upside down, spun round — and
 about 0.2 s after it is set down on its feet the policy takes it back. `[pickup] enabled = false`
 (`sudo robotctl configure`, then let it restart `robotd`) turns it off, and the legs keep walking in
-your hand until you press Start, as they used to.
+your hand until you press Start, as they used to. Roller mode is watched too — a trial,
+since the model was trained on walking alone; `[pickup] roller = false` turns just that off.
 
 ```
 journalctl -u robotd -f | grep -E 'picked up|put down|pickup'
@@ -653,7 +710,7 @@ duck back out. On a robot signed in to Hugging Face (`robotctl account login`), 
 publishes the book to a **public** dataset on that account, `<user>/<robot name>-vetbook`, and the
 page shows a link to its card on the `microduck-vetbook` Space, with a QR code to open it on a
 phone. The card is one of eight designs, drawn at random each share, in a palette the duck's name
-picks, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
+picks, on the duck's own shell colour and stickers when its owner chose them in the app, with a seasonal skin around Halloween, in December and for Valentine's; it carries the
 duck's mood (from "Feeling great!" to "Vet time!"), its rarest badges and its most remarkable fun
 facts. A 1080 × 1920 story for Instagram and TikTok sits beside it; the Space's page has the buttons to
 post it, and a pasted link unfurls as the card. Diary notes stay on the robot. Renaming the duck
@@ -661,7 +718,8 @@ shares to a new dataset; the old one stays. The Space's source is `spaces/vetboo
 
 **Life**: hours awake, with torque, walking, standing, sitting, held in hands and on the floor —
 walking is the gait being asked to move, so velstand standing still counts as standing; metres
-walked (contact odometry, only while walking); falls, soft landings, pickups,
+walked (contact odometry, only while walking); falls (from standing, with torque on and out of
+hands, and one per tumble: it has to stand for a second before the next one counts), soft landings, pickups,
 pets, ground picks, sit-downs, stand-ups, songs and every skill by name; boots, updates and
 guessed charges; the hottest servo and board and the battery's range. **Motors**: per joint, the
 torque hours, shaft travel, current carried and heat of the servo in it now; every
@@ -723,11 +781,11 @@ an idle pad sends zero velocities that cancel these.
 
 At 0% `robotd` sits the robot down and powers off by itself (on a robot: its unit passes `--allow-poweroff`); from 2% on the test stops driving so as
 not to fight that, and only logs. Every row is on disk as it is written, so after the reboot the run
-is in `/var/lib/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
+is in `/var/lib/robot/endurance/<hostname>-<time>/` — `samples.csv`, `events.csv`, `meta.json`. Copy it
 off and draw it on your machine:
 
 ```
-scp -r microduck@<duck>:/var/lib/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
+scp -r microduck@<duck>:/var/lib/robot/endurance/ . && uv run scripts/endurance-plot.py endurance/<run>
 ```
 
 `stop` leaves the robot standing. `--dry-run` logs without moving — the idle-drain baseline — and
@@ -785,6 +843,10 @@ the thumb:
 | **Select**, held 2 s | rest (`robot.rest`), at once, without waiting for the release — the robot sitting down says the two seconds are up: a driving robot sits, eases into the rest pose, then torque goes off and every servo reboots — also the way back from a tripped overload without pulling the battery. A robot not driving is rebooted where it is. Start stands it up again |
 | **Select**, held 4 s | power off (`robot.shutdown`): kept by the robot until the rest it started at 2 s has ended, then the board switches off (a `robotd` without `--allow-poweroff`, such as a bench one, stays limp instead). The release afterwards does nothing more |
 
+**Picking things up.** The duck has no arm or hand: it grasps with its beak. **B** / circle, the
+ground pick, sends the beak to the floor and closes it on what it reaches — the answer to "can it
+grab, grasp or pick up an object?". The triggers open the beak again.
+
 **One move at a time.** A kick, a pick or a sit is refused while another is running, and a
 seated robot only accepts A (stand up) — and a seated skill, which a standing robot refuses. Stopping the policy while it sits keeps it seated; cutting
 torque or rebooting the servos forgets the seat entirely.
@@ -841,6 +903,10 @@ taken them off:
 duckctl call robot.setMode '{"mode":"roller"}'
 ```
 
+The app sends the same call over Bluetooth, and the `roller_skating_mode` / `walk_mode` tags make
+the same switch.
+
+Laser tracking, soccer and the duck on its own go off first (not when it is already in that mode).
 The robot quacks once for walking or twice for roller, returns to its home pose, loads that mode's
 policies there and drives again — a few seconds, torque on throughout, no restart, and the pad's
 stick shaping follows within a second. `robotd.toml` is not touched, so a reboot comes back in the
@@ -985,9 +1051,60 @@ The conductor picks the piece per performance, and after the last note and a bre
 straight on to the next one with the same ensemble. Alone, it goes back to listening.
 `robotctl chorale --piece 2` pins what this robot picks **if it conducts** (a follower sings
 what the beacon names, so set it on every duck to guarantee the song); unknown ids are
-refused with the robot's catalogue. Ids: 1 wistful, 2 duck-strut, 3 outer-wilds (test asset,
-not for release). `DUCK_CHORALE_PIECE=<id>` in `robotd`'s environment is the standing
-fallback — note it must be on **robotd**, not on the `robotctl` command line.
+refused with the robot's catalogue, and `robotctl chorale list` prints it. Built-in ids:
+1 wistful, 2 duck-strut, 3 outer-wilds (test asset, not for release). `DUCK_CHORALE_PIECE=<id>`
+in `robotd`'s environment is the standing fallback — note it must be on **robotd**, not on the
+`robotctl` command line.
+
+#### Pieces from the Hub
+
+```
+robotctl chorale list                              # every piece, with the id --piece takes
+robotctl chorale download <org>/<name>             # the dataset's one .mid
+robotctl chorale download <org>/<name>@v2:song.mid # a revision, and a file when there are several
+robotctl chorale remove <id>
+```
+
+A piece is a MIDI file — what MuseScore exports — in a Hugging Face **dataset**. `updaterd` fetches
+it (so a private dataset works once the robot is signed in, `robotctl account login`), checks that
+it parses and runs at most ten minutes, and stores it in `/var/lib/robot/chorale/<org>--<name>.mid`.
+A part that leaves the range a duck sings well in (bass A2–A3, tenor E3–E4, alto A3–A4, soprano
+D4–D5) is printed as a note and sung anyway — a low bass or a squeal above the soprano can be the
+point of an arrangement.
+
+```
+piece 162 — ducks--strut from ducks/strut@main (strut.mid)
+  bass · tenor · alto · soprano, 126 bpm, 57 s
+  every duck that should sing it needs it too; then `robotctl chorale --piece 162`
+```
+
+**The id is the file.** A downloaded piece's id is 128 or more, from a hash of the file's bytes, so
+every duck that downloaded the same file has the same id with nothing to coordinate. `robotctl
+chorale list` shows it whenever you need it again:
+
+```
+  1  wistful       built in     58 bpm   59 s  SATB
+  2  duck-strut    built in    126 bpm   57 s  SATB
+162  ducks--strut  downloaded  126 bpm   57 s  SATB
+```
+
+Download it on each duck, then pin it on the one that should conduct (or on all of them):
+
+```
+robotctl chorale --piece 162
+```
+
+A downloaded piece is only sung when pinned; the conductor's own pick stays among the built-in
+pieces, which every duck has. A duck without the piece keeps listening, as it does for any piece it
+does not know. A running chorale notices a download within two seconds, no restart. Downloading the
+dataset again after it changed gives a **new** id (the download says which it replaced) — download it
+again on every duck. Two different files landing on the same id on **one** duck is refused at
+download, naming the piece already holding it; `robotctl chorale remove <id>` makes room.
+
+Across ducks, the beacon carries sixteen more bits of the file's hash beside the id, so a duck
+holding a *different* file that happens to share the id does not join — it keeps listening rather
+than singing its own song in time with yours. Every duck singing a downloaded piece needs a build
+from v76 with this; an older one simply never joins it.
 
 To hear the arrangement without any ducks, one machine can render the whole ensemble:
 
@@ -1094,7 +1211,7 @@ others). If neither is known, the readout says so instead of guessing.
 ### Follow a duck or a person
 
 ```
-sudo robotctl detector update person     # once, to follow people
+robotctl detector check person           # installed by updaterd a minute after it starts
 sudo robotctl configure                  # [follow] enabled = true; target any | duck | person
 robotctl monitor --json --hz 2 | jq -c .follow   # what it sees and does
 ```

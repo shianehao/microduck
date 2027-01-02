@@ -479,20 +479,42 @@ index   width
 64        1   mouth command: target, rad from home (home = 0), clamped to −5°..+30°; closed by default
 ```
 
-Its action 9 drives the mouth like any other joint: home + scale × action.
+Its action 9 is home + scale × action like any other joint — but whether it reaches the servo is
+a separate claim, below.
 
 **The family is read off the network's own shape** at load — `(61, 14)` or `(65, 15)`, anything
 else refused, a mix like `(65, 14)` included — and kept per network, so a legacy walk and a
 mouth-family skill can be loaded side by side and every tick builds the layout of the network
 about to run (`duck_control::obs::Family`). No config says which is which.
 
+**Who writes the mouth servo is declared, not read off the shape.** The shape says the network
+observes the mouth and has an output for it; whether the robot uses that output is the export's
+claim, the ONNX metadata key `mouth` (`duck_control::obs::MouthOwner`):
+
+| `mouth` | the servo gets | the network |
+| --- | --- | --- |
+| absent, or `robot` | the loop's mouth target, exactly as under a legacy network | observes the target as its mouth command; its action 9 is discarded |
+| `policy` | the network's action 9 | is commanded through `obs[64]` and tracks it itself |
+
+Absent is every export to date, `velstand_prod` included. Letting the network track the command
+itself put its own lag and overshoot between a quack and the beak, and moved the beak on
+its own while walking; a network has to be trained for that job, and say so, before it gets it.
+`policy` on a network with no mouth output, or any other value, is refused at load.
+
+**A mouth the network does not own is still observed honestly.** The command it sees is the target
+the loop writes, and the last action fed back for the mouth is that target over the action scale,
+not the network's discarded action 9 — the observation a network tracking its command perfectly
+would get, which is inside what it trained on. Pinning the command closed while the loop opened
+the beak would not be: command, joint and last action would disagree, which no training episode
+shows it.
+
 **The mouth has one source either way.** Whatever moves the mouth — a chorale that is up, a
 theremin that is up, `robot.mouth` (the pad's triggers, `autod`'s quack, an emotion's keyframes), the
-idle yawn, in that precedence — makes one target each tick. Under a legacy network the loop writes
-it to the servo, exactly as before. Under a mouth-family network it is the next tick's mouth
-command instead (20 ms stale, like the chorale's head sway) and the servo target is the network's
-own action 9; the loop does not touch the mouth. A swap between families changes who applies the
-target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
+idle yawn, in that precedence — makes one target each tick. Unless the network owns the mouth, the
+loop writes it to the servo, exactly as before. It is also the next tick's mouth command (20 ms
+stale, like the chorale's head sway); under a network that owns the mouth that command is the
+only way it reaches the servo, through the network's action 9, and the loop does not touch the
+mouth. A swap between networks changes who applies the target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
 triggers let go — is **closed**, −5°, under both families: past shut on purpose, so the beak
 squeezes what it holds. One-shot skills and the ground pick get the live mouth command too —
 every mouth-family env trains on a random one, and a pick has to close on what it reaches for —
@@ -574,6 +596,12 @@ standing, gliding down, seated, rising — as a byte each tick, and the door rea
 down and the rise were exactly where a bool used to say "queued" for a request the loop then
 dropped. What is left is one queue hop: a `sit_toggle` and a move sent back to back, before the
 loop has ticked in between — 20 ms, not two seconds.
+
+**A roller does not sit when asked.** The seat is the sitstand network's, trained on feet, and on
+wheels the robot cannot take it. `robot.do sit_toggle` on a standing roller is refused at the door
+in those words, and the controller refuses it too, for what does not come through `robot.do` — an
+emotion that sits. A roller that is somehow seated may still stand up. The shutdown and rest sits
+are not asked through `sit_toggle` and are unchanged.
 
 The seat survives a deliberate stop and nothing else. Disabling the policy ends the move in
 flight and, on a seated robot, holds the seat where it is rather than sending the standing home
@@ -724,6 +752,18 @@ the home pose with the policy off — `driving` false (§1.4), as for a pick-up 
 upright and still for `limp_fall_standup_resume_ms` (1 s), which is somebody standing it on its
 feet and letting go, and then the policy takes it back. Start twice also ends the park.
 
+Roller mode gets up with the walking gait. The roller network was never trained to stand up, and
+handing it a robot on the floor is a risk to the robot; velstand gets a robot on wheels up as it
+gets one on feet. So with `[policy] roller_getup` (on by default) the roller's standing slot holds
+`roller_stand_up.onnx` — a frozen copy of `velstand.onnx`, so a walking retrain does not change
+how a roller gets up — reserved: command magnitude never selects it and body pose never reaches it. The
+hand-back after the landing — or an enable on a robot lying down — runs it at a zero command, the
+client's twist, head and body withheld, at the walking mode's action scale and full gain, under the
+same stand-up watch, retries and park as walking. "Up" is held for a second rather than
+`limp_fall_arm_ms`, because on a roller it switches networks: the roller network takes the robot
+back, with the client's command, only once the stand-up has finished. With `roller_getup` off the
+sequence parks straight after the landing, and the watch does not run.
+
 It runs off the policy's path by construction: `driving` is false for the whole sequence
 (§1.4), so the targets come from the sequence rather than the controller, and they reach the
 motors through `apply` like anything else — no exemption, no back door. Nothing in `safety`
@@ -759,7 +799,10 @@ It watches only the walking and standing networks in walk mode. A skill, a sit, 
 disable or the shutdown sit owns the robot outright; any of them ends a pause and empties the
 window, and the next verdict waits for a full second of fresh history — the model was only shown
 complete windows, and one padded at startup paused a simulated robot a tenth of a second after
-boot. Roller mode is not watched at all: the model has never seen wheels.
+boot. Roller mode is watched while `[pickup] roller` is on (the default): the model has never
+seen wheels, so on a roller it is a trial — it may pause a robot rolling normally or miss
+one lifted. A roller pause holds home, the roller's own stance, rather than the walking pause
+pose.
 
 The model is trained entirely in simulation, in `microduck_rl` (`pickup/`, `scripts/pickup_*.py`):
 the deployed velstand walks, stands and falls under the training randomisation while a simulated
@@ -989,7 +1032,7 @@ robot.
 
 | method | answer |
 |---|---|
-| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1; its counters live since API 76, from a periodic `stats`, §3.2.3), with how old the readings the loop used were (`coproc.ages`, §4) and, since API 77, the torque the servos read back (`coproc.torque_read`, §3.2.1; reported; judged only by `robot.enable`'s refusal and the loop's mid-walk stop) |
+| `robot.health` | **the loop is meeting its deadline** — from achieved rate and missed-deadline count — plus a description of the robot the verdict never consults: loop, bus, IMU, battery, servo and board temperature, the board's clock ceiling, and on a co-processor robot what the co-processor reported (`coproc`, [`coproc.md`](coproc.md) §3.2.1; its counters live since API 83, from a periodic `stats`, §3.2.3), with how old the readings the loop used were (`coproc.ages`, §4) and, since API 84, the torque the servos read back (`coproc.torque_read`, §3.2.1; reported; judged only by `robot.enable`'s refusal and the loop's mid-walk stop) |
 | `robot.safeToRestart` | false while the policy is enabled and the robot is moving |
 | `robot.modelApi` | constant |
 
@@ -1185,8 +1228,8 @@ intents the loop already arbitrates.
 | `laser.rs` | a laser dot from `mediad`'s `media.laser` (a ray, not a pixel) → a place on the floor through head FK, IMU and odometry → a head pose and a twist, each taken only while no client wants that half | the module header; the detector is `mediad/src/laser.rs` |
 | `soccer.rs` | soccer mode's two switches (`robot.soccer`, read back in `robot.mode` for the pads); autonomous play: the purple ball from `media.ball`, projected as the laser's dot but a radius above the floor → walk to it, line a foot up, queue the kick | the module header; the detector is `mediad/src/ball.rs`, the pad's half `pad-map/src/mapper.rs` |
 | `follow.rs` | following a duck or a person: boxes from `mediad`'s `media.detect` with the rays of their centre and foot → the foot projected onto the floor as the laser's dot → locked on one target (nearest to where it was, until it is gone) → a head pose on its centre and a twist to `stop_m` from it | the module header; the detectors are `mediad/src/detect.rs`, which ones exist `robotd_params::DETECTORS` |
-| `chorale.rs` | several ducks singing one piece: every singer advertises its performance, the lowest conductor id wins, the conductor owns the seating, `btd` carries the beacons and does no thinking; `chorale/sim.rs` is a room on a bad radio | the module header |
-| `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends | the module header |
+| `chorale.rs` | several ducks singing one piece: every singer advertises its performance, the lowest conductor id wins, the conductor owns the seating, `btd` carries the beacons and does no thinking; `chorale/sim.rs` is a room on a bad radio. Pieces downloaded from the Hub (`chorale.download`, served by `updaterd`) are read from `/var/lib/robot/chorale` under ids 128 and up, hashed from the file, and joined only when the beacon's 16-bit `piece_check` (more of the same hash) matches too — `sounds::chorale::library` | the module header |
+| `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends; a wav that names the voice it was made in is sung again in this duck's voice at startup (`sounds::revoice`) | the module header |
 | `pet-detect/` | a ~20 KB CNN over a 40-band log-mel window from the onboard mic, in its own worker | the crate header |
 | `vetbook.rs` | the robot's lifetime record: a tally the tick adds to without a lock, handed to the shared book once a second with `try_lock`, saved atomically once a minute; plus a 1-byte read of each servo's latched alerts every 10 s | the module header, and `duck_ipc_proto::vetbook` for the record |
 

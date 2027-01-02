@@ -202,10 +202,19 @@ enabled = true
 # robot to the roller is this one line plus `systemctl restart robotd`. The roller preset
 # is the prototype launcher's, rebased on the alpha defaults as its installer now is:
 # roller.onnx as the locomotion policy, the crouch on the ground-pick trigger (3.0 s, 0.8),
-# action_scale 0.8 — and everything else as walking has it: sit/stand, kicks, roulade, the
-# trained low-pass. Only the standing network stays out: the prototype loads it in roller
-# mode and then never runs it, standing transitions being skipped on wheels.
+# action_scale 0.8 — and everything else as walking has it: sit/stand, kicks, the
+# trained low-pass. The standing slot holds roller_stand_up.onnx — the walking gait, a frozen
+# copy of velstand.onnx — run only to get up after a fall (roller_getup below), never selected
+# by speed, never by body pose.
 mode = "walk"
+
+# Roller mode gets up after a fall with the walking gait, as walking mode does: the roller
+# network was never trained to stand up, and velstand gets a robot on wheels up as it gets one
+# on feet. While it gets up the client's commands are not passed on (velstand asked to move on
+# wheels would try to walk); the roller network takes the robot back, with them, once it has
+# been upright for a second. Off, a fallen roller parks at the home pose until somebody stands
+# it on its feet. Walking mode ignores it.
+# roller_getup = true
 
 # Policy files. Unset means the mode's default in /opt/robot/policies/current, which is
 # deliberately *outside* the release: a gait retrain should not need a daemon release, and a
@@ -230,7 +239,7 @@ mode = "walk"
 # ground_pick = "alpha_ground_pick.onnx" A-button pick
 # kick_left   = "ball_kick_left.onnx"
 # kick_right  = "ball_kick_right.onnx"
-# roulade     = "roulade.onnx"           X-button forward roll
+# roulade     = "none"                   not in the set from v12; name a forward-roll file to add it
 
 # Requires ONNX Runtime on the board. It is dlopened, not linked, so a missing library is
 # a startup failure rather than a build one — robotd reports it through robot.health and
@@ -476,6 +485,11 @@ mode = "walk"
 # pause_threshold = 0.8
 # resume_threshold = 0.35
 
+# Watch in roller mode too. **On, and a trial:** the classifier was trained on the
+# walking policy only and has never seen wheels, so it may pause a robot rolling normally or miss
+# one lifted. Paused on wheels, the robot holds its roller stance (home), not the walking one.
+# roller = true
+
 [theremin]
 # The ToF theremin: a hand's distance in front of the beak becomes a note, and the mouth
 # opens with the pitch. Picked up with `robotctl theremin` (or `robot.theremin`) — this
@@ -659,7 +673,7 @@ mode = "walk"
 # floor, and only takes another once it has been out of sight for `memory_ms`. Ducks following ducks
 # each take the nearest one ahead, so several form a line.
 #
-# The detectors come from the Hub: `sudo robotctl detector update person` once, before following people.
+# The detectors come from the Hub, and `updaterd` keeps each on its newest version at every start.
 # enabled = true
 
 # What to follow: "any" (duck or person, whichever is found first), "duck", "person".
@@ -728,8 +742,8 @@ mode = "walk"
 
 [person_detector]
 # The same, for people: Ultralytics' COCO yolo11n cut to its person class
-# (pollen-robotics/microduck-person-detector). Not seeded at install — fetch it once with
-# `sudo robotctl detector update person`. Off by default; `[follow]` runs it itself when it needs it.
+# (pollen-robotics/microduck-person-detector). Not in the release: `updaterd` fetches it from the Hub
+# a minute after it starts. Off by default; `[follow]` runs it itself when it needs it.
 # enabled = true
 # model = "/home/microduck/my_person_detector.rknn"
 # hz = 2.0
@@ -763,7 +777,7 @@ mode = "walk"
 # stream at state_hz while it runs. Turn it on, then `sudo systemctl restart mapd`. The duck on its
 # own ([autonomous]) maps whatever this says.
 # enabled = false
-# path = "/var/lib/mapd/map.json"
+# path = "/var/lib/robot/mapd/map.json"
 # Seconds between saves while the map changes, and so what a power cut can lose. Also saved when
 # mapd stops.
 # autosave_s = 60
@@ -787,6 +801,10 @@ mode = "walk"
 #
 # Needs [audio] on, since a duck with no voice has nothing to sing with.
 # accept = false
+#
+# Where pieces from `robotctl chorale download` are read. Must match `chorale_library` in
+# updater.toml, which writes them. Only the simulator moves it.
+# library = "/var/lib/robot/chorale"
 
 [idle]
 # The robot looking around while nothing is happening: after `after_s` with no motion asked for
