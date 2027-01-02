@@ -315,8 +315,8 @@ and `PROTOCOL` did not move for it: an added member of this result is ignored by
 `refused`, `stale`, `present`, and the read-back members above (`ctl_reads`, `ctl_replies`,
 `ctl_known`, `torque_read`, `ctl_mismatch`, `kp_read`, `kd_read`, `limit_read`); `imu`'s `driver`,
 `state`, `last_error`, `ready`, `samples`, `missed`, `i2c_errors`, `init_failures`, `restarts`, `saturated` — with when they arrived, and `robot.health`
-carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 73; API 74 added §4's `ages`; API 76
-the live counters and `present`; API 77 the read-back, below) beside what the host counts on
+carries them as `coproc` (`duck_ipc_proto::CoprocHealth`, API 80; API 81 added §4's `ages`; API 83
+the live counters and `present`; API 84 the read-back, below) beside what the host counts on
 the link itself: lines it could not read, refusals, unprompted `hello`s, links opened. Each member
 is read on its own and every field is optional: a firmware without them, or with a member whose
 shape changed, costs that member and nothing else. `robotctl health` prints them and says, in a
@@ -422,7 +422,7 @@ and IMU together — so positions and orientation describe the same moment.
 | `torque` | bool or `null` | no | whether torque is on, as the co-processor last got it onto the bus. `null` is unknown — its boot state (§6.1) and after a servo `reboot`; absent (a protocol 1 co-processor) reads as unknown. Once `applied` reaches the `cmd` that set a torque, a reported torque that disagrees is logged once, and again when they agree |
 | `slow.volts` | number, V | no | supply voltage — the robot's only battery measurement |
 | `slow.temps_c` | 15 × number, °C | with `slow` | per-joint case temperature |
-| `slow.torque_read` | integer, a bit per joint | no | torque enable (register 40) **as the servos hold it**, read back (§6.5; protocol 5, firmware 0.18): bit *j* set is joint *j* holding torque. Sent only when every present joint has been read back since the last control write — absent is unknown, not off. The host keeps it (`CoprocIo::read_back_torque`) and logs once when two `slow`s running disagree with `torque` for the present joints, and again when they agree; `robot.health` carries it (§3.2.1, API 77) |
+| `slow.torque_read` | integer, a bit per joint | no | torque enable (register 40) **as the servos hold it**, read back (§6.5; protocol 5, firmware 0.18): bit *j* set is joint *j* holding torque. Sent only when every present joint has been read back since the last control write — absent is unknown, not off. The host keeps it (`CoprocIo::read_back_torque`) and logs once when two `slow`s running disagree with `torque` for the present joints, and again when they agree; `robot.health` carries it (§3.2.1, API 84) |
 | `hw` | 15 × integer | no | latched hardware error bits per joint, in the XL330's `Hardware Error Status` layout where a bit has a meaning there |
 | `age_us.servo` | integer, µs | no | how old the **oldest** present servo reading in this frame is as the line goes to the link: from its sampling instant (§4) to emission, on the board's clock |
 | `age_us.imu` | integer, µs | no | the same for the IMU sample the orientation was last updated with. Absent while the IMU has no sample (starting, restarting, failed: `imu_ready` false) |
@@ -577,7 +577,7 @@ state: the board's `servo` and `imu` ages of the frame used, `|servo − imu|`, 
 frames' `arrival` spacing. Each is a fixed histogram — 0.1 ms buckets to 10 ms, 1 ms to 100 ms —
 with exact min, mean and max, a few additions a read. A frame read by two ticks counts twice (it is
 what both used) and as a repeat. `robot.health` carries them as `coproc.ages`
-(`duck_ipc_proto::CoprocAges`, API 74), live, refreshed once a second with the slow sensors; they
+(`duck_ipc_proto::CoprocAges`, API 81), live, refreshed once a second with the slow sensors; they
 are reported and never judged.
 
 ### 4.2 How to read it
@@ -1570,7 +1570,7 @@ as spinning, not work. The answer read before the run is inside the run (a hello
   HD-1910 driver reads torque enable (40), the torque limit and the running gains back as well,
   round-robin, and reports them as `slow.torque_read` and `bus`' read-back members (§6.5). The
   host logs a disagreement and `robot.health` carries the read-back (`coproc.torque_read`,
-  `torque_read_agrees` and the bus' `ctl_*` members, §3.2.1; API 77, `robotctl health`'s `torque read
+  `torque_read_agrees` and the bus' `ctl_*` members, §3.2.1; API 84, `robotctl health`'s `torque read
   back` line). One thing acts on it: `robot.enable` turning the policy on is refused, as an ordinary
   `IntentResult` refusal (no API change), when the read-back is present, no older than 3 s
   (`TORQUE_READ_MAX_AGE_MS`; older is unknown) and says a present joint holds no torque while the

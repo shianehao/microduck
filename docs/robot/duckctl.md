@@ -142,12 +142,16 @@ the exit status are ssh's own. The account is `--user`, else `DUCK_BOARD_USER` f
 — the variable [`dev-push.sh`](dev-push.md) reads, so a laptop set up for pushing is set up for this
 — else `microduck`. Words after `--` run on the robot instead of opening a shell.
 
-A shipping image answers ssh only on the head's USB-C link (`microduck@192.168.42.1`), never on
-wifi (microduck_yocto#110), so over wifi `duckctl ssh` stops with "refused ssh" before ssh would.
-That is deliberate, and there is no way to change it from Bluetooth: a shell on wifi takes hands
-on the robot. Holding the face button for 5 s (a pin through the hole) opens it for 30 minutes, with a honk,
-and the network LED blinks blue while it is open; holding again restarts the 30 minutes. Over the
-USB link, `sudo touch /run/microduck-ssh-wifi` opens it until the next reboot. Either way a reboot
+A shipping image refuses ssh on wifi (microduck_yocto#110), so over wifi `duckctl ssh` stops with
+"refused ssh" before ssh would. That is deliberate, and there is no way to change it from Bluetooth:
+a shell on wifi takes hands on the robot. From the outside, use the face's RESET pinhole, the small
+hole at the bottom left of the face when you look at the duck head-on: holding it for 5 s with a pin
+opens ssh on wifi for 30 minutes, with a honk, and the network LED blinks blue while it is open;
+holding again restarts the 30 minutes.
+
+ssh also always answers on the head's USB-C link (`microduck@192.168.42.1`), but that port is inside
+the head: reaching it means opening the head, which is for developers, not for a customer's duck.
+Over that link, `sudo touch /run/microduck-ssh-wifi` opens wifi ssh until the next reboot. Either way a reboot
 closes it, and sessions already open outlive the 30 minutes. Or flash the dev image, which keeps
 ssh open on wifi.
 
@@ -192,6 +196,12 @@ the fix is over the radio and has to be — `net.connect` is refused over WebRTC
 A robot that has never been renamed calls itself `duck-` plus four characters derived from its
 serial, so `duck-c51b`. Either half of a robot reported under two names at once — macOS shows
 `radxa-zero3 [duck-c51b]` — works as `--name`.
+
+That first name is the one on the robot's label, and it keeps working as `--name` after a rename:
+`scan` lists the robot as `First! … first name duck-7bf7`, and `--name duck-7bf7` reaches it. The
+robot needs a daemon newer than 0.23.1 for this. A Mac can take up to 10 seconds to hear it, so if
+`scan` shows no `first name` on a renamed robot, scan again; if it still shows none, use the name it
+advertises.
 
 A robot that scanned as `duck-c51b` and then, after one connection, only as `radxa-zero3` is on a
 release that gave its name to the advertisement but not to the adapter, and the client cached the
@@ -332,11 +342,19 @@ terminal app, and a refusal stays refused until it is allowed in System Settings
 Security › Camera.
 
 `duckctl ssh` needs no code, since the address comes from the advertisement — so a robot already on
-a network is where to copy it from. The text under the QR works too, label serial and all. Given
-`--name` (or `DUCK_ROBOT`) that differs from the id in the code, `add` files it under both, and
-`duckctl name` files it under the new name; `setup-code list` shows what is held and `setup-code
-remove <name>` forgets one. The file is `~/.config/duckctl/setup-codes`, mode `0600`, and it is a
-credential: whoever copies it can talk to the robot.
+a network is where to copy it from. The text under the QR works too, label serial and all.
+
+The code is stored under the robot's first name, the one on its label. A renamed robot is still
+found by that name, and the code is filed under its new name the first time a scan sees it — on
+a daemon newer than 0.23.1. On an older robot, file the code under its new name yourself:
+
+```bash
+duckctl --name 'First!' setup-code add
+```
+
+`setup-code list` shows what is held and `setup-code remove <name>` forgets one. The file is
+`~/.config/duckctl/setup-codes`, mode `0600`, and it is a credential: whoever copies it can talk to
+the robot.
 
 A wrong key is a silence, not a refusal — the robot drops the link — so a stale code shows up as a
 failed handshake that names both causes: the wrong code, or a robot with no code at all.
@@ -495,6 +513,45 @@ ssh microduck@$(duckctl --name <robot-name> ip)
 ```bash
 journalctl -u robotd -f
 ```
+
+## Sending a report
+
+When a duck is not doing what it should and you want Pollen Robotics to look:
+
+```bash
+duckctl --name <robot-name> report -m "falls to the left when it walks"
+```
+
+```
+· reading its health
+· …
+· reading the robotd log
+· sending
+Sent. Quote this ID when you ask for help:
+MD-7K3Q9X
+```
+
+It reads the robot's health, services, software and wifi status, whether its Hugging Face account
+is signed in (never which account), its vet book, its policies, mode and gamepads, the log of
+every installed daemon, and `robotd`'s log from the boot before (what it said before a crash or a
+reboot), and sends them with your note to the microduck reports drop box
+([`pollen-robotics/microduck-reports`](https://huggingface.co/spaces/pollen-robotics/microduck-reports)),
+which keeps them private to the team. It is the same report the app's **Get help** sends, so the
+README there describes both. A part the robot cannot answer goes into the report as an error
+rather than stopping it.
+
+The ID is the only thing on stdout. To look before sending, or to keep a copy:
+
+```bash
+duckctl --name <robot-name> report --no-send > report.json
+```
+
+```bash
+duckctl --name <robot-name> report -m "…" --out report.json
+```
+
+The report holds the robot's name, serial, wifi network and IPv4 address. The wifi MAC, the IPv6
+address and the account name are left out.
 
 ## Updates
 
@@ -673,7 +730,7 @@ differs between robots and there is no list to assume — read it before offerin
 Run one:
 
 ```bash
-duckctl do roulade
+duckctl do kick_left
 ```
 
 **The robot has to be driving.** Press Start on the pad first, or it answers saying so. It needs
